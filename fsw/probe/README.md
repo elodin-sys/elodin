@@ -20,17 +20,18 @@ Pins are in [bsp.h](bsp.h) and come from `modules/Debugger/Debugger.zen`.
 From the repository root:
 
 ```sh
-./firmware/probe/build.sh
-./firmware/probe/flash.sh dfu dap   # over USB-C; a blank part boots to ROM DFU
-./firmware/probe/tests/run.sh       # host-model tests
+nix shell nixpkgs#dfu-util nixpkgs#openocd nixpkgs#probe-rs-tools
+./fsw/probe/build.sh
+./fsw/probe/tests/run.sh            # host-model tests; no hardware access
+./fsw/probe/flash.sh dfu dap        # over USB-C; a blank part boots to ROM DFU
 ```
 
-The build writes both images to `firmware/probe/build/`. It uses a system
+The build writes both images to `fsw/probe/build/`. It uses a system
 `arm-none-eabi-gcc` (GCC 13 or later), or downloads the toolchain on
 Apple-silicon macOS and x86-64/AArch64 Linux. USB DFU uses `dfu-util`. SWD
 (`flash`, `rtt`, `info`, `optbytes`) uses OpenOCD with an external CMSIS-DAP
 probe on the bottom pads TP1 (SWCLK) and TP2 (SWDIO) plus GND. The probe's NRST
-is not brought out. Run `./firmware/probe/flash.sh help` for every command.
+is not brought out. Run `./fsw/probe/flash.sh help` for every command.
 
 ## Using it
 
@@ -62,7 +63,7 @@ and USART4/5 have no FIFO, so per-transfer flicker stays on the GPIO LED.
 
 ## Recovery
 
-- `./firmware/probe/flash.sh dfu dap` detaches a running `dap` into the ROM,
+- `./fsw/probe/flash.sh dfu dap` detaches a running `dap` into the ROM,
   downloads the image and waits for the probe to return. `detach` enters the
   ROM without flashing. The ROM's USB ID is `0483:df11`.
 - A blank part boots the ROM through FLASH_ACR.EMPTY, which only a power

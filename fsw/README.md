@@ -44,7 +44,40 @@ Bring-up for revision 6. Built images are in `fc-firmware.zip`.
 | [selftest](selftest/README.md) | H747 self-test and ExpressLRS passthrough |
 | [elrs](elrs/) | ExpressLRS 4.1.0 for the onboard ESP32-C3 (`./elrs/build.sh`, `./elrs/flash.sh`) |
 
-Flash the probe (`./probe/flash.sh dfu dap`), then the self-test (`./selftest/flash.sh`), then ExpressLRS. Probe host tests: `./probe/tests/run.sh`.
+For factory boards that remain stacked, connect the Orin Ethernet-gadget and
+FC/debug USB-C cables, one board at a time, then run:
+
+```sh
+./bringup-stacked.sh
+```
+
+This keeps both cables attached through G0 DFU, the stack-safe H747 test, ELRS,
+and post-flash verification. It trusts factory testing for CAN,
+connector/microSD shorts, and carrier translators. Afterwards, deploy the Orin
+with the standard Aleph flow:
+
+```sh
+cd ../aleph
+./deploy.sh root@10.224.0.1
+```
+
+For development, build from this checkout rather than using the prebuilt zip.
+From this `fsw` directory:
+
+```sh
+nix shell nixpkgs#dfu-util nixpkgs#openocd nixpkgs#probe-rs-tools nixpkgs#esptool
+./probe/build.sh
+./probe/tests/run.sh
+./probe/flash.sh dfu dap
+./selftest/build.sh
+./selftest/flash.sh
+./elrs/build.sh
+./elrs/flash.sh UART3_PORT UART6_PORT [PROBE_SERIAL]
+```
+
+The last command leaves the self-test on the H747. Flash the normal flight
+firmware afterwards. Follow each linked README for hardware setup and pass
+criteria.
 
 ## Other
 

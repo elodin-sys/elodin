@@ -6,12 +6,28 @@ prints one line per check.
 
 ## Run it
 
-Flash the debug probe first (`firmware/probe`), then, from the repository root:
+Disconnect the flight-controller board from the Orin carrier and every external
+peripheral before running this test. It deliberately drives connector and
+microSD pins and validates unloaded carrier-translator outputs.
+
+Flash the debug probe first (`fsw/probe`), then, from the repository root:
 
 ```sh
-./firmware/selftest/build.sh
-./firmware/selftest/flash.sh
+nix shell nixpkgs#probe-rs-tools
+./fsw/selftest/build.sh
+./fsw/selftest/flash.sh
 ```
+
+For a board that must remain stacked, flash the separately built safe image and
+run the automated two-console checker:
+
+```sh
+./fsw/selftest/flash.sh --stacked
+./fsw/selftest/check.py UART3_PORT UART6_PORT --stacked
+```
+
+Stack-safe mode never drives CAN, connector/microSD pins, or the carrier
+translator inputs. Those checks require the isolated-board flow above.
 
 Open the probe's `Aleph FC UART3` console at 115200 8N1 (for example
 `screen /dev/cu.usbmodem*3 115200`) and press `r` to rerun. The blue LED is lit

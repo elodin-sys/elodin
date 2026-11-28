@@ -3,7 +3,7 @@
 Run the complete suite from the repository root:
 
 ```sh
-./firmware/probe/tests/run.sh
+./fsw/probe/tests/run.sh
 ```
 
 The script builds and runs five sanitizer-enabled tests:
@@ -25,7 +25,7 @@ The script builds and runs five sanitizer-enabled tests:
 Set `CC` and `CXX` to select another compiler:
 
 ```sh
-CC=gcc CXX=g++ ./firmware/probe/tests/run.sh
+CC=gcc CXX=g++ ./fsw/probe/tests/run.sh
 ```
 
 Keep tests deterministic and focused on externally visible behavior. Avoid

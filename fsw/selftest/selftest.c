@@ -1478,6 +1478,7 @@ static void test_adc(void) {
 
 // ---- CAN transceivers: TXD dominant must come back on RXD ----
 
+#ifndef STACKED_SAFE
 static void can_echo(const char *name, Pin tx, Pin rx, Pin other_rx, const char *other) {
     pin_input(rx, PullNone);
     pin_input(other_rx, PullNone);
@@ -1502,6 +1503,7 @@ static void test_can(void) {
     can_echo("CAN1 (U13, PH13/PH14)", CAN1_TX, CAN1_RX, CAN2_RX, "CAN2");
     can_echo("CAN2 (U12, PB6/PB5)", CAN2_TX, CAN2_RX, CAN1_RX, "CAN1");
 }
+#endif
 
 // ---- UART6: the probe's second console, checked against a host responder ----
 
@@ -1586,6 +1588,7 @@ static void test_eeprom_rw(void) {
 
 // ---- Connector and microSD pins: shorts to rails, ground or each other ----
 
+#ifndef STACKED_SAFE
 static void ext_all(uint32_t pull) {
     for (unsigned i = 0; i < EXT_PIN_COUNT; i++) pin_input(EXT_PINS[i].pin, pull);
     delay_us(50);
@@ -1649,6 +1652,7 @@ static void test_carrier_translators(void) {
     }
     check(driven == 4, "Carrier translators U8/U10", "%d of 4 outputs driven (needs P1V8 and OE)", driven);
 }
+#endif
 
 // ---- LEDs: one at a time, for the eye ----
 
@@ -1665,6 +1669,7 @@ static void test_leds(void) {
 // ---- ExpressLRS ESP32-C3: reset it and read its ROM boot line on UART4 ----
 
 #define ELRS_UART UART4
+#define ELRS_RESET_LOW_MS 100u
 
 // Captures UART4 for `window_ms` after releasing CHIP_EN and returns the
 // "rst:...,boot:..." line the ESP32-C3 ROM prints at 115200 (esptool docs).
@@ -1673,7 +1678,9 @@ static bool elrs_boot_line(bool download, char *line, int cap, uint32_t window_m
     int n = 0;
     pin_output(ELRS_BOOT, !download, true);  // open drain; receiver pull-ups
     pin_output(ELRS_EN, false, true);
-    delay_ms(20);  // 1 kOhm into 1 uF: CHIP_EN well below threshold
+    // Factory hardware showed intermittent strap sampling with a 20 ms pulse.
+    // Hold CHIP_EN low well beyond the RC discharge time before each boot.
+    delay_ms(ELRS_RESET_LOW_MS);
     uart_drain(ELRS_UART);
     pin_write(ELRS_EN, true);  // 10 kOhm / 1 uF releases it about 10 ms later
     uint32_t start = now_ms();
@@ -1714,10 +1721,18 @@ static void test_elrs(void) {
     uart_init(ELRS_UART, ELRS_TX, ELRS_RX, ELRS_AF, 115200);
     char line[96];
 
-    bool got = elrs_boot_line(true, line, sizeof(line), 500);
+    bool got = elrs_boot_line(true, line, sizeof(line), 1000);
+    if (!got) {
+        info("ELRS download strap retry", "first reset produced no boot line");
+        got = elrs_boot_line(true, line, sizeof(line), 1000);
+    }
     check(got && contains(line, "DOWNLOAD"), "ELRS download strap (PG5)", got ? "%s" : "no ROM boot line on UART4", line);
 
-    got = elrs_boot_line(false, line, sizeof(line), 500);
+    got = elrs_boot_line(false, line, sizeof(line), 1000);
+    if (!got) {
+        info("ELRS normal boot retry", "first reset produced no boot line");
+        got = elrs_boot_line(false, line, sizeof(line), 1000);
+    }
     check(got && contains(line, "SPI_FAST_FLASH_BOOT"), "ELRS reset + UART4 (PG6)",
           got ? "%s" : "no ROM boot line on UART4 (check PG6, UART4, receiver 3.3 V)", line);
 
@@ -1741,7 +1756,7 @@ static void elrs_bridge(bool download) {
     uart_init(ELRS_UART, ELRS_TX, ELRS_RX, ELRS_AF, baud);
     pin_output(ELRS_BOOT, !download, true);
     pin_output(ELRS_EN, false, true);
-    delay_ms(20);
+    delay_ms(ELRS_RESET_LOW_MS);
     pin_write(ELRS_EN, true);
     // BOOT stays low in download mode: a blank part resets itself (RTC watchdog
     // after "invalid header") and must land back in the loader every time.
@@ -1778,7 +1793,11 @@ static void elrs_bridge(bool download) {
 static void run(void) {
     passes = fails = warnings = 0;
     leds(false, false, true);
+#ifdef STACKED_SAFE
+    con_puts("\n=== Aleph Flight Controller self-test (stack-safe) ===\n");
+#else
     con_puts("\n=== Aleph Flight Controller self-test ===\n");
+#endif
     test_identity();
     test_reset_cause();
     test_supply();
@@ -1790,14 +1809,24 @@ static void run(void) {
     test_ins();
     test_adc();
     test_elrs();
+#ifndef STACKED_SAFE
     test_can();
+#endif
     test_uart6();
     test_eeprom_rw();
+#ifndef STACKED_SAFE
     test_ext_pins();
     test_carrier_translators();
+#else
+    con_puts("[INFO] Stack-safe exclusions: CAN drive, connector/microSD drive, carrier-translator checks\n");
+#endif
     test_leds();
     con_printf("=== %u passed, %u failed, %u warnings ===\n", passes, fails, warnings);
+#ifdef STACKED_SAFE
+    con_puts("Not covered in stack-safe mode: CAN, connector/microSD shorts, carrier translators, USB, P5V_AUX voltage.\n");
+#else
     con_puts("Not covered: USB, CAN bus traffic, microSD cards, P5V_AUX voltage, connector opens.\n");
+#endif
     con_puts("Press 'r' to run again, 'p' for ELRS flashing passthrough, 'c' for ELRS CRSF passthrough,\n");
     con_puts("'i' for the IMX-6 deep test, 's' for live IMX-6 data, 'x' for IMX-6 SET_DATA checks. ('g' tries to enable G9 data ready: crashes firmware 3.1.1.0)\n");
     leds(fails != 0u, fails == 0u, false);
