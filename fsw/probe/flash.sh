@@ -49,8 +49,9 @@ usage:
 DFU, or uses the ROM directly (a blank part boots to it). SWD commands need an
 external CMSIS-DAP probe on TP1 (SWCLK), TP2 (SWDIO) and GND; the probe's NRST
 is not brought out. `blinky` has no USB, so flashing it over DFU leaves only
-SWD to get back. With more than one probe on the bus, set DAP_SERIAL to pick
-one (both paths honour it).
+SWD to get back. With more than one probe on the bus, set DAP_SERIAL. SWD and
+a running dap image use it. The ROM does not keep that serial, so a board
+already in DFU is flashed only when it is the only ROM device.
 
 env:
   OPENOCD=openocd        OpenOCD executable
@@ -186,19 +187,21 @@ require_dfu_util() {
     fi
 }
 
+# $3 "filter" applies DAP_SERIAL. Omit it for ROM DFU: the ROM keeps the USB
+# port, not that serial.
 dfu_list() {
     "$DFU_UTIL" -l -d "$1" 2>/dev/null | grep -i "found $2" |
-        { if [ -n "$DAP_SERIAL" ]; then grep "serial=\"$DAP_SERIAL\""; else cat; fi; }
+        { if [ "${3:-}" = filter ] && [ -n "$DAP_SERIAL" ]; then grep "serial=\"$DAP_SERIAL\""; else cat; fi; }
 }
 
 dfu_present() {
-    [ -n "$(dfu_list "$1" "$2")" ]
+    [ -n "$(dfu_list "$1" "$2" "${3:-}")" ]
 }
 
 # The ROM keeps the USB port but not the serial, so the port path selects the
 # board in both modes.
 dap_path() {
-    list=$(dfu_list "$DAP_DEVICE" runtime)
+    list=$(dfu_list "$DAP_DEVICE" runtime filter)
     if [ "$(printf '%s\n' "$list" | grep -c .)" -gt 1 ]; then
         echo "several dap images on the bus; set DAP_SERIAL to one of:" >&2
         printf '%s\n' "$list" | sed -n 's/.*serial="\([^"]*\)".*/  \1/p' >&2
@@ -224,7 +227,7 @@ dfu_download() {
 dfu_wait_dap() {
     tries=0
     while [ $tries -lt 50 ]; do
-        if dfu_present "$DAP_DEVICE" runtime; then
+        if dfu_present "$DAP_DEVICE" runtime filter; then
             echo "dap image back at $DAP_DEVICE" >&2
             return 0
         fi
@@ -243,12 +246,21 @@ dfu() {
     bin=$(require_bin "$target")
     require_dfu_util
 
-    if dfu_present "$DAP_DEVICE" runtime; then
+    if dfu_present "$DAP_DEVICE" runtime filter; then
         path=$(dap_path)
         echo "dap image at $DAP_DEVICE port $path: detaching into ROM DFU" >&2
         dfu_download "$DAP_DEVICE,$DFU_DEVICE" "$path"
     elif dfu_present "$DFU_DEVICE" dfu; then
-        dfu_download "$DFU_DEVICE" ""
+        path=""
+        if [ -n "$DAP_SERIAL" ]; then
+            list=$(dfu_list "$DFU_DEVICE" dfu)
+            if [ "$(printf '%s\n' "$list" | grep -c .)" -gt 1 ]; then
+                echo "several ROM DFU devices; the ROM does not keep the runtime serial. Leave one board in DFU." >&2
+                exit 1
+            fi
+            path=$(printf '%s\n' "$list" | sed -n 's/.*path="\([^"]*\)".*/\1/p')
+        fi
+        dfu_download "$DFU_DEVICE" "$path"
     else
         echo "no dap image at $DAP_DEVICE and no ROM DFU at $DFU_DEVICE" >&2
         exit 1
@@ -262,7 +274,7 @@ dfu() {
 detach() {
     require_dfu_util
 
-    if ! dfu_present "$DAP_DEVICE" runtime; then
+    if ! dfu_present "$DAP_DEVICE" runtime filter; then
         echo "no dap image at $DAP_DEVICE" >&2
         exit 1
     fi
