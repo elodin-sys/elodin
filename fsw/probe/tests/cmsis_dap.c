@@ -17,6 +17,12 @@ static bool hal_time_expired_us(U32 start, U32 duration) {
     return (U32)(hal_now_us() - start) >= duration;
 }
 
+static U32 watchdog_feeds;
+
+static void hal_watchdog_feed(void) {
+    watchdog_feeds++;
+}
+
 #define SWD_H
 enum {
     SwdAck_Ok = 1u,
@@ -202,8 +208,10 @@ static void swd_nreset_write(Swd *swd, bool released) {
     else swd->pins &= (U8)~(1u << 7);
 }
 
+static U8 pins_read_or;
+
 static U8 swd_pins_read(Swd const *swd) {
-    return swd->pins;
+    return (U8)(swd->pins | pins_read_or);
 }
 
 static void swd_pins_write(Swd *swd, U8 value, U8 select) {
@@ -301,6 +309,16 @@ static void test_basic_commands(CmsisDap *dap) {
     CHECK(response[1] == CmsisDapStatus_Ok && response[2] == 1u);
     CHECK(dap->swd.nreset_released);
     CHECK(fake_time_us - before_reset == 10000u);
+
+    // nRESET stays high, so a request to drive it low has to wait out the command.
+    pins_read_or = 1u << 7;
+    watchdog_feeds = 0u;
+    U8 pins[] = {CmsisDapCommand_SwjPins, 0u, 1u << 7, 0xC0u, 0xC6u, 0x2Du, 0u};
+    CHECK(execute(dap, pins, sizeof(pins), response) == 2u);
+    CHECK(response[0] == CmsisDapCommand_SwjPins);
+    CHECK((response[1] & (1u << 7)) != 0u);
+    CHECK(watchdog_feeds != 0u);
+    pins_read_or = 0u;
 }
 
 static void test_memory_transfers(CmsisDap *dap) {

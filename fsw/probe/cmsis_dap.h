@@ -508,7 +508,9 @@ static U16 cmsis_dap__swj_pins(CmsisDap *dap, U8 const *request, U16 request_siz
     U8 compare = select & supported;
     if (wait_us != 0u && compare != 0u) {
         U32 start = hal_now_us();
+        // The main loop feeds the watchdog, and this wait can span its period.
         while ((swd_pins_read(&dap->swd) & compare) != (value & compare)) {
+            hal_watchdog_feed();
             if (hal_time_expired_us(start, wait_us)) break;
         }
     }
