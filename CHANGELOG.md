@@ -1,6 +1,12 @@
 # Changelog
 
 ## unreleased
+
+## v0.21
+
+### v0.21.1
+- **(feat)** Add revision 6 flight-controller bring-up: a G0 debug probe with CMSIS-DAP and the UART3 and UART6 consoles, an H747 self-test, and ExpressLRS 4.1 flashing for the onboard ESP32-C3. Stacked factory boards use `bringup-stacked.sh`. (#1011)
+- **(perf)** Speed up dense plots and cold seeks in the browser editor. A line plot keeps one envelope per pixel column, and a seek leaves in-flight prefetch for playback-only series in place. (#1009)
 - **(feat)** Export a versioned passive model ABI for C++ programs that own their own loop: typed component metadata, named row interfaces, caller-owned time/reset, static and shared CMake targets, build provenance and runtime SBOM, a composition-only C++17 wrapper with typed reads and writes, and an optional caller-driven native-hook loader. `package.py --cpu native|generic` compiles the step on the machine that packages, so a model exported elsewhere builds on RHEL 8 with Rust and Python 3.11 alone. `elodin determinism inspect` exposes validated witness schemas to outside runtimes.
 - **(feat)** Run a simulation from C or C++ without Python: `JaxSim.export_model` writes its step as StableHLO and as an object compiled ahead of time by the Cranelift backend, and `libs/elodin-model` packages it as a shared library with a C header and a CMake package, linking the precompiled step (`aot`) or compiling it when opened (`jit`).
 - **(feat:examples)** Add a ball-cpp example: the ball simulation stepped by a standalone C++ program built with CMake, verified tick for tick against the ball example run in Elodin.
@@ -40,8 +46,6 @@
 - **(fix)** In the browser editor, a seek drops series reads that are still waiting to be sent, so the reads for the new position go out first.
 - **(fix)** In the browser editor, playback skips a gap only where every series it shows was read and found empty, so opening a recording or clicking the timeline while playing no longer jumps toward the end.
 - **(feat)** The browser editor loads up to sixteen terrain tiles at once and shares one terrain-provider sign-in between them. A host page can deliver prepared terrain package files itself through `globalThis.elodinFetchPackage`; see the browser editor README.
-
-## v0.21
 
 ### v0.21.0
 
