@@ -199,8 +199,8 @@
             </a>
             <span>
                 <select name="version" class="version-select" disabled>
-                    <option value="v0.21.0" selected>
-                        v0.21.0
+                    <option value="v0.21.1" selected>
+                        v0.21.1
                     </option>
                 </select>
             </span>
@@ -325,6 +325,11 @@
                     <a href="/releases/changelog/#v0-21">v0.21</a>
                     
                     <ul>
+                        
+                        <li>
+                            <a href="/releases/changelog/#v0-21-1">v0.21.1</a>
+                            
+                        </li>
                         
                         <li>
                             <a href="/releases/changelog/#v0-21-0">v0.21.0</a>
@@ -795,6 +800,50 @@
               <main class="docs-content col-lg-11 col-xxl-10">
                   <h1>Changelog</h1>
                    <h2 id="v0-21">v0.21</h2>
+<h3 id="v0-21-1">v0.21.1</h3>
+<ul>
+<li><strong>(feat)</strong> Add revision 6 flight-controller bring-up: a G0 debug probe with CMSIS-DAP and the UART3 and UART6 consoles, an H747 self-test, and ExpressLRS 4.1 flashing for the onboard ESP32-C3. Stacked factory boards use <code>bringup-stacked.sh</code>. (#1011)</li>
+<li><strong>(perf)</strong> Speed up dense plots and cold seeks in the browser editor. A line plot keeps one envelope per pixel column, and a seek leaves in-flight prefetch for playback-only series in place. (#1009)</li>
+<li><strong>(feat)</strong> Export a versioned passive model ABI for C++ programs that own their own loop: typed component metadata, named row interfaces, caller-owned time/reset, static and shared CMake targets, build provenance and runtime SBOM, a composition-only C++17 wrapper with typed reads and writes, and an optional caller-driven native-hook loader. <code>package.py --cpu native|generic</code> compiles the step on the machine that packages, so a model exported elsewhere builds on RHEL 8 with Rust and Python 3.11 alone. <code>elodin determinism inspect</code> exposes validated witness schemas to outside runtimes.</li>
+<li><strong>(feat)</strong> Run a simulation from C or C++ without Python: <code>JaxSim.export_model</code> writes its step as StableHLO and as an object compiled ahead of time by the Cranelift backend, and <code>libs/elodin-model</code> packages it as a shared library with a C header and a CMake package, linking the precompiled step (<code>aot</code>) or compiling it when opened (<code>jit</code>).</li>
+<li><strong>(feat:examples)</strong> Add a ball-cpp example: the ball simulation stepped by a standalone C++ program built with CMake, verified tick for tick against the ball example run in Elodin.</li>
+<li><strong>(feat)</strong> <code>World.to_jax(workers=)</code> traces systems as <code>World.run(workers=)</code> runs them on the Cranelift backend, and <code>export_model</code> then compiles the step's independent calls to run on worker threads; <code>libs/elodin-model</code> starts them, with <code>elodin_model_set_workers</code> to choose the count and <code>elodin_model_component_rows</code>, <code>elodin_model_entity_name</code> and <code>elodin_model_entity_id</code> to find each row's entity.</li>
+<li><strong>(docs)</strong> Add a Custom C++ Runtimes reference page: export a simulation as a native library, run it and its flight software from your own C++ program, and prove the program reproduces the Elodin run with deterministic witnesses. The Python API reference adds <code>World.to_jax</code>, <code>JaxSim</code> with <code>export_model</code>, and the witness file layout.</li>
+<li><strong>(feat:examples)</strong> Add a many-agents-cpp example: the many-agents SITL as one C++ program, with C++ flight software in-process or as one UDP process per agent and Elodin's tick loop. It writes Elodin's deterministic witness format, so <code>elodin determinism compare</code> proves it identical to the Elodin run byte for byte, repeatable, independent of its thread count, and replayable through the original native hook.</li>
+<li><strong>(docs)</strong> Add a SITL &amp; HITL reference page: the post-step and pre-commit bridge styles, when to use each, measured costs, and SITL and HITL layouts with examples.</li>
+<li><strong>(feat:examples)</strong> Add a many-agents example: one world steps 24 agents at 1 kHz, each with its own controller process, through prepared batches and a native <code>pre_commit</code> hook, while a sensor camera watches from above.</li>
+<li><strong>(feat)</strong> Add <code>pre_commit</code> hooks to <code>World.run</code>. With handles from <code>World.prepare_component</code> and <code>World.prepare_batch</code>, a hook reads each tick's result and writes into the world before the commit, without going through the DB.</li>
+<li><strong>(feat)</strong> Add <code>el.NativeStepHook</code>, a <code>pre_commit</code> hook in a shared library that runs without the GIL and can split its rows across worker threads.</li>
+<li><strong>(feat)</strong> Let <code>pre_commit</code> hooks read committed DB history and queue writes for after the commit: <code>World.prepare_component_history</code> and <code>World.prepare_message_history</code> with <code>WorldStepContext.read_at</code> (exact or at-or-before), and <code>World.prepare_timestamped_writer</code> with <code>WorldStepContext.defer_write</code>. A failing hook stops later hooks and its cycle's commit, and the receipt names it.</li>
+<li><strong>(feat)</strong> Add <code>synchronous_commits=</code> to <code>World.run</code>, to have each commit in the DB before the next cycle without a <code>post_step</code>.</li>
+<li><strong>(feat)</strong> Add deterministic witnesses of lockstep runs: <code>World.prepare_witness</code> and <code>World.run(determinism_trace=el.DeterminismTrace(...))</code> record the exact bytes of chosen batches and hook channels at every tick as a BLAKE3 digest tree, and with a reference witness, report the first differing tick, stage, hook, entity and byte in the receipt. <code>elodin determinism compare</code> and <code>el.determinism.compare</code> compare two witnesses; <code>World.replay_pre_commit</code> and <code>elodin determinism replay-hook</code> replay the hooks from a witness without the simulation. Native hooks get their batch's witness channels as extra columns; the ABI stays at version 1.</li>
+<li><strong>(feat:examples)</strong> many-agents records a witness with <code>ELODIN_MANY_AGENT_WITNESS_PATH</code>, replays it with <code>ELODIN_MANY_AGENT_REPLAY</code>, and has <code>bit-flip</code>, <code>completion-race</code> and <code>causal-token</code> fault modes; <code>benchmark.py</code> adds <code>--witness</code>, <code>--compare-witness</code>, <code>--replay-witness</code>, <code>--fault-mode</code> and <code>--assert-bitwise</code>. Controller replies now end with the controller's service time.</li>
+<li><strong>(feat)</strong> Add <code>workers=</code> to <code>World.run</code> and <code>World.build</code>: on Cranelift, entity chunks of <code>@el.map</code> systems and the calls of <code>@el.map_seq</code> run on that many threads, with results that do not depend on the count above one.</li>
+<li><strong>(feat)</strong> Add run receipts with exact phase percentiles, DB sync counters, and backend and hook statistics, through <code>on_receipt=</code>, <code>Exec.last_receipt()</code> and <code>ELODIN_SIM_SUMMARY_JSON</code>. <code>timing=el.Timing.systems()</code> adds the time of each compiled system without debug artifacts.</li>
+<li><strong>(feat)</strong> Add <code>recording=</code> to <code>el.Component</code>: record every <code>n</code>th commit, on request, or once.</li>
+<li><strong>(feat)</strong> Name systems with <code>@el.system(name=...)</code>, <code>@el.map(name=...)</code> and <code>@el.map_seq(name=...)</code>. By default a system carries its module-qualified function name in compiled code and timing.</li>
+<li><strong>(perf)</strong> Synchronize the simulation with its database by change. A tick reads only what other writers appended and commits only the components systems or hooks wrote; commits are appended on a writer thread when no <code>pre_step</code> or <code>post_step</code> reads them back; <code>wait_for_write</code> wakes on the write instead of polling every millisecond.</li>
+<li><strong>(perf)</strong> Compute <code>sin</code> and <code>cos</code> of large tensors with AVX2 on x86 hosts that have it, with the same results.</li>
+<li><strong>(perf)</strong> Run Cranelift simulations faster and compile large ones sooner: repeated expressions, tiny helper functions and redundant copies are removed at compile time, small data moves run inline, and large elementwise operations, gathers and broadcasts use faster kernels.</li>
+<li><strong>(perf)</strong> Cut the per-tick cost of exchanging components between the simulation and its database, which grew with the number of components per entity: components that did not change are no longer copied or compared, and tick outputs are no longer copied into the world.</li>
+<li><strong>(perf)</strong> Speed up multi-entity Cranelift simulations by copying slices, broadcasts and concatenations in contiguous runs, without allocating.</li>
+<li><strong>(perf)</strong> On Cranelift, <code>@el.map_seq</code> compiles its function once and calls it for each entity, which is faster than <code>@el.map</code> for large per-entity systems such as filter updates.</li>
+<li><strong>(fix)</strong> Correct Cranelift loops in functions that use a tensor of more than 64 elements when the body passes one loop variable on to a later one, as in <code>x, x_prev = f(x), x</code>: <code>x_prev</code> received the updated <code>x</code>.</li>
+<li><strong>(fix)</strong> Compile multi-entity Cranelift simulations that use <code>lax.cond</code> around a large lookup table, which exhausted memory, or <code>jnp.linalg.solve</code>, which failed to compile. An intermediate too large for the simulation thread's stack is now a compile error.</li>
+<li><strong>(fix)</strong> Compile Cranelift systems whose helper returns the same value for more than one output.</li>
+<li><strong>(fix)</strong> Cranelift integer division and remainder by zero (<code>//</code>, <code>lax.div</code>, <code>lax.rem</code>) return XLA's values instead of crashing the simulation. With several entities this includes lanes that a <code>jnp.where</code> discards.</li>
+<li><strong>(fix)</strong> Cranelift compiles linear algebra across entities: <code>jnp.linalg</code> SVD, <code>eigh</code> and QR, which failed to compile or gave wrong results, and LAPACK-backed calls such as an inverse in systems with tensors over 64 elements, which failed to compile.</li>
+<li><strong>(fix)</strong> A Cranelift lowering that produces the wrong number of values for a result is a compile error naming the op, instead of a crash or wrong values further on.</li>
+<li><strong>(fix)</strong> Real-time simulations with a pacing lead start at wall-clock speed instead of sprinting through the lead interval.</li>
+<li><strong>(fix)</strong> The render server no longer warns every second that a sensor camera that does not move has a stale pose. Its pose is recorded only when it changes, so its last sample stays current.</li>
+<li><strong>(feat)</strong> A new database copies only its source <code>assets/</code> folder's schematics and the files they reference, and later schematic stores copy their own missing references, instead of copying the whole folder. A recording from the repository root no longer carries 3 GB of unused terrain.</li>
+<li><strong>(fix)</strong> Recording looks for assets in <code>./assets</code>, then the simulation's own <code>assets/</code>, then the nearest <code>assets/</code> above it, so assets such as the Falcon 9 map overlays load when the simulation runs from the repository root. Earlier folders win when a file exists in several.</li>
+<li><strong>(doc)</strong> Note in the quickstart that the macOS CLI needs Homebrew's <code>ffmpeg@8</code> at runtime.</li>
+<li><strong>(fix)</strong> The editor queues database requests while all 255 request IDs are in use instead of dropping them, so a recording opened with many reads in flight no longer stays without vehicle positions or plot data. A request that cannot be sent fails like a refused one and is retried.</li>
+<li><strong>(fix)</strong> In the browser editor, a seek drops series reads that are still waiting to be sent, so the reads for the new position go out first.</li>
+<li><strong>(fix)</strong> In the browser editor, playback skips a gap only where every series it shows was read and found empty, so opening a recording or clicking the timeline while playing no longer jumps toward the end.</li>
+<li><strong>(feat)</strong> The browser editor loads up to sixteen terrain tiles at once and shares one terrain-provider sign-in between them. A host page can deliver prepared terrain package files itself through <code>globalThis.elodinFetchPackage</code>; see the browser editor README.</li>
+</ul>
 <h3 id="v0-21-0">v0.21.0</h3>
 <ul>
 <li><strong>(breaking:aleph)</strong> Remove the root flake's <code>aleph</code> input; downstream flakes must declare Aleph separately with <code>dir=aleph</code>. (#950)</li>
