@@ -34,9 +34,7 @@ def test_yaw_headroom_preserves_roll_pitch(monkeypatch, yaw, expected_thrust):
     sim = world.build(motors.motor_input_to_pwm, simulation_rate=300.0, backend="jax-cpu")
     sim.run(1)
     pwm = np.asarray(sim.history(["motors.motor_pwm"])["motors.motor_pwm"].to_list())[-1]
-    actuator = (pwm - params.MOT_PWM_THST_MIN) / (
-        params.MOT_PWM_THST_MAX - params.MOT_PWM_THST_MIN
-    )
+    actuator = (pwm - params.MOT_PWM_THST_MIN) / (params.MOT_PWM_THST_MAX - params.MOT_PWM_THST_MIN)
     # Undo the thrust linearization so expected values express motor authority.
     thrust = 0.65 * actuator**2 + 0.35 * actuator
     np.testing.assert_allclose(thrust, expected_thrust, atol=1e-6)
