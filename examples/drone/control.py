@@ -311,7 +311,7 @@ def attitude_control(
                 params.ATC_RAT_YAW_FLTT,
             ]
         ),
-        Config.GLOBAL.dt,
+        1.0 / Config.GLOBAL.dt,
     )
     ang_vel_body = t_filter.apply(prev_ang_vel_sp, ang_vel_body)
     return ang_vel_body
