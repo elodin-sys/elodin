@@ -119,6 +119,21 @@ mod tests {
             other => panic!("expected read-only error response, got {other:?}"),
         }
 
+        let config = SetDbConfig {
+            recording: Some(false),
+            metadata: [("ui.theme".to_string(), "dark".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        client.send((&config).with_request_id(9)).await.0.unwrap();
+        let err = client.recv::<DumpMetadataResp>(9).await.unwrap_err();
+        match err {
+            impeller_stellar::Error::Response(response) => {
+                assert!(response.description.contains("read-only"), "{response}");
+            }
+            other => panic!("expected read-only error response, got {other:?}"),
+        }
+
         let mut packet = LenPacket::table([1, 0], 16).with_request_id(8);
         packet.extend_from_slice(&9u64.to_le_bytes());
         packet.extend_aligned(&[42i64]);

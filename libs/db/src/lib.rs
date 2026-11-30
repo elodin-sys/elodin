@@ -2498,8 +2498,12 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
             let update = m.parse::<SetDbConfig>()?;
             // A rejected patch (read-only follower guarding its replicated
             // asset pointers) is logged but must not drop the connection; the
-            // echoed config lets the client observe the actual state.
+            // echoed config lets the client observe the actual state. A fully
+            // read-only database reports `Error::ReadOnly` like other writes.
             if let Err(err) = db.apply_set_db_config_from_client(update) {
+                if matches!(err, Error::ReadOnly) {
+                    return Err(err);
+                }
                 tracing::warn!(?err, "rejected db config patch");
             }
             tx.send_msg(&db.client_db_config()).await?;
