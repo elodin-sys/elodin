@@ -64,7 +64,7 @@ def motor_input_to_pwm(inputs: MotorInput) -> MotorPwm:
     # clamp yaw to fit in the remaining range after pitch and roll
     out = roll * roll_factor + pitch * pitch_factor
     room = out + throttle_best_rpy
-    room = jnp.where(jnp.positive(yaw * yaw_factor), 1.0 - room, room)
+    room = jnp.where(yaw * yaw_factor > 0.0, 1.0 - room, room)
     yaw_allowed = jnp.min(jnp.clip(room, 0.0) / jnp.abs(yaw_factor))
     yaw = jnp.clip(yaw, -yaw_allowed, yaw_allowed)
     out += yaw * yaw_factor
