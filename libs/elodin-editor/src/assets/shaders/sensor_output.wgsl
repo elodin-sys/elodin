@@ -40,6 +40,8 @@ const PI: f32 = 3.141592653589793;
 // TEMP_MAP_MIN_C / TEMP_MAP_MAX_C in sensor_camera.rs.
 const TEMP_MAP_MIN_C: f32 = -60.0;
 const TEMP_MAP_MAX_C: f32 = 140.0;
+const THERMAL_MASK_MIN_C: f32 = -100.0;
+const THERMAL_MASK_MAX_C: f32 = 3000.0;
 
 fn hash(value: vec2<f32>) -> f32 {
     var p3 = fract(vec3<f32>(value.xyx) * 0.1031);
@@ -133,54 +135,127 @@ fn apply_depth(uv: vec2<f32>) -> vec4<f32> {
     return vec4(vec3(1.0 - normalized), 1.0);
 }
 
-fn mask_temperature(uv: vec2<f32>) -> f32 {
+struct ThermalMaskSample {
+    temperature_c: f32,
+    emissivity: f32,
+    coverage: f32,
+}
+
+fn thermal_mask_sample(uv: vec2<f32>) -> ThermalMaskSample {
     let dimensions = vec2<i32>(textureDimensions(thermal_mask));
     let coord = clamp(
         vec2<i32>(uv * vec2<f32>(dimensions)),
         vec2<i32>(0),
         dimensions - vec2<i32>(1),
     );
-    let encoded = textureLoad(thermal_mask, coord, 0).r;
-    if encoded <= 0.0 {
-        return -10000.0;
+    let encoded = textureLoad(thermal_mask, coord, 0);
+    let coverage = clamp(encoded.a, 0.0, 1.0);
+    if coverage <= 1e-6 {
+        return ThermalMaskSample(0.0, 0.0, 0.0);
     }
-    return encoded * 500.0 - 100.0;
+    // The authored red channel is normalized temperature times emissivity.
+    // Normal alpha blending makes R an emissivity-weighted temperature
+    // numerator and G the effective thermal weight. Dividing R by G recovers
+    // the correct temperature even where particles overlap.
+    let effective_weight = clamp(encoded.g, 0.0, 1.0);
+    if effective_weight <= 1e-6 {
+        return ThermalMaskSample(0.0, 0.0, coverage);
+    }
+    let temperature_normalized = clamp(encoded.r / effective_weight, 0.0, 1.0);
+    let emissivity = clamp(encoded.g / coverage, 0.0, 1.0);
+    let temperature_c = mix(
+        THERMAL_MASK_MIN_C,
+        THERMAL_MASK_MAX_C,
+        temperature_normalized,
+    );
+    return ThermalMaskSample(temperature_c, emissivity, coverage);
 }
 
 fn pseudo_temperature(uv: vec2<f32>) -> f32 {
     let raw_depth = raw_depth_at(uv);
+    var scene_temperature: f32;
     if raw_depth <= 1e-7 {
-        return sky_temperature(uv);
+        scene_temperature = sky_temperature(uv);
+    } else {
+        let color = textureSampleLevel(screen_texture, texture_sampler, uv, 0.0);
+        let lit_luminance = luminance(color.rgb);
+        let surface_temperature =
+            settings.thermal.z + settings.thermal.w * (lit_luminance - 0.5) * 2.0;
+        let distance = view_distance(raw_depth);
+        let transmission_distance = max(settings.range.x * 1000.0, 1.0);
+        let transmission = exp(-distance / transmission_distance);
+        scene_temperature = mix(settings.thermal.x, surface_temperature, transmission);
     }
 
     if (settings.mode.z & FLAG_THERMAL_MASK) != 0u {
-        let tagged_temperature = mask_temperature(uv);
-        if tagged_temperature > -1000.0 {
-            return tagged_temperature;
-        }
+        let tagged = thermal_mask_sample(uv);
+        let weight = clamp(tagged.coverage * tagged.emissivity, 0.0, 1.0);
+        scene_temperature = mix(scene_temperature, tagged.temperature_c, weight);
     }
-
-    let color = textureSampleLevel(screen_texture, texture_sampler, uv, 0.0);
-    let lit_luminance = luminance(color.rgb);
-    let surface_temperature =
-        settings.thermal.z + settings.thermal.w * (lit_luminance - 0.5) * 2.0;
-    let distance = view_distance(raw_depth);
-    let transmission_distance = max(settings.range.x * 1000.0, 1.0);
-    let transmission = exp(-distance / transmission_distance);
-    return mix(settings.thermal.x, surface_temperature, transmission);
+    return scene_temperature;
 }
 
-fn apply_lwir(uv: vec2<f32>) -> vec4<f32> {
-    let is_sky = raw_depth_at(uv) <= 1e-7;
+fn thermal_mask_effective_weight(uv: vec2<f32>) -> f32 {
+    if (settings.mode.z & FLAG_THERMAL_MASK) == 0u {
+        return 0.0;
+    }
+    let tagged = thermal_mask_sample(uv);
+    return tagged.coverage * tagged.emissivity;
+}
+
+fn optically_softened_thermal_weight(uv: vec2<f32>) -> f32 {
     let pixel = 1.0 / settings.viewport.xy;
-    let center = pseudo_temperature(uv);
+    let center = thermal_mask_effective_weight(uv);
+    let left = thermal_mask_effective_weight(clamp(uv - vec2(pixel.x, 0.0), vec2(0.0), vec2(1.0)));
+    let right = thermal_mask_effective_weight(clamp(uv + vec2(pixel.x, 0.0), vec2(0.0), vec2(1.0)));
+    let up = thermal_mask_effective_weight(clamp(uv - vec2(0.0, pixel.y), vec2(0.0), vec2(1.0)));
+    let down = thermal_mask_effective_weight(clamp(uv + vec2(0.0, pixel.y), vec2(0.0), vec2(1.0)));
+    let cross_average = (left + right + up + down) * 0.25;
+    return mix(center, cross_average, clamp(settings.sensor.x, 0.0, 1.0));
+}
+
+fn is_untagged_sky(uv: vec2<f32>) -> bool {
+    if raw_depth_at(uv) > 1e-7 {
+        return false;
+    }
+    // Optical MTF spreads a hot particle into adjacent detector pixels. Those
+    // pixels are part of the same pre-AGC thermal scene even when their own
+    // depth sample is sky, so the AGC sky mask must follow the softened
+    // effective thermal weight instead of alpha coverage alone. In particular,
+    // a fully covered zero-emissivity particle must remain sky to the AGC.
+    return optically_softened_thermal_weight(uv) <= 1e-6;
+}
+
+// Temperature after the calibrated optical MTF, before AGC and DDE. The AGC
+// statistics attachment must observe this same detector field; otherwise a
+// thin, very hot source can bloom in the displayed image while remaining
+// artificially sub-pixel in the histogram that controls its gain response.
+fn neighbor_cross_temperature(uv: vec2<f32>) -> f32 {
+    let pixel = 1.0 / settings.viewport.xy;
     let left = pseudo_temperature(clamp(uv - vec2(pixel.x, 0.0), vec2(0.0), vec2(1.0)));
     let right = pseudo_temperature(clamp(uv + vec2(pixel.x, 0.0), vec2(0.0), vec2(1.0)));
     let up = pseudo_temperature(clamp(uv - vec2(0.0, pixel.y), vec2(0.0), vec2(1.0)));
     let down = pseudo_temperature(clamp(uv + vec2(0.0, pixel.y), vec2(0.0), vec2(1.0)));
-    let cross_average = (left + right + up + down) * 0.25;
+    return (left + right + up + down) * 0.25;
+}
 
-    let optically_softened = mix(center, cross_average, clamp(settings.sensor.x, 0.0, 1.0));
+fn optically_softened_temperature(uv: vec2<f32>) -> f32 {
+    return mix(
+        pseudo_temperature(uv),
+        neighbor_cross_temperature(uv),
+        clamp(settings.sensor.x, 0.0, 1.0),
+    );
+}
+
+fn apply_lwir(uv: vec2<f32>) -> vec4<f32> {
+    let is_sky = is_untagged_sky(uv);
+    let center = pseudo_temperature(uv);
+    let cross_average = neighbor_cross_temperature(uv);
+    let optically_softened = mix(
+        center,
+        cross_average,
+        clamp(settings.sensor.x, 0.0, 1.0),
+    );
     let detailed = optically_softened + settings.agc.w * (center - cross_average);
     let span = max(settings.agc.y - settings.agc.x, 1e-3);
     var signal = clamp((detailed - settings.agc.x) / span, 0.0, 1.0);
@@ -238,9 +313,11 @@ fn fragment(in: FullscreenVertexOutput) -> SensorFragmentOutput {
         }
         case EFFECT_LWIR: {
             out.color = apply_lwir(in.uv);
-            let is_sky = raw_depth_at(in.uv) <= 1e-7;
+            // A thermal particle against depthless sky is scene content: it
+            // must enter the AGC histogram instead of being discarded as sky.
+            let is_sky = is_untagged_sky(in.uv);
             let temp_norm = clamp(
-                (pseudo_temperature(in.uv) - TEMP_MAP_MIN_C)
+                (optically_softened_temperature(in.uv) - TEMP_MAP_MIN_C)
                     / (TEMP_MAP_MAX_C - TEMP_MAP_MIN_C),
                 0.0,
                 1.0,

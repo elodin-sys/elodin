@@ -1742,6 +1742,89 @@ pub struct Thruster {
     /// (that is a pure bevy_hanabi asset).
     #[serde(default)]
     pub light: Option<ThrusterLight>,
+    /// Optional apparent-temperature profile for sensor-camera rendering.
+    ///
+    /// Temperatures describe the particle effect's LWIR appearance, not a
+    /// radiometric measurement of the physical exhaust. One profile applies
+    /// to every visual effect layer on this thruster. Use separate thruster
+    /// nodes when layers need different thermal profiles.
+    #[serde(default)]
+    pub thermal: Option<ThrusterThermal>,
+}
+
+/// Apparent-temperature profile for thermally rendered thruster particles.
+#[derive(Debug, Serialize, Clone, Copy, PartialEq)]
+pub struct ThrusterThermal {
+    /// Apparent temperature at particle birth, in degrees Celsius.
+    pub temperature_c: f32,
+    /// Apparent temperature at the end of the particle lifetime, in degrees
+    /// Celsius. The value interpolates linearly over normalized particle age.
+    pub end_temperature_c: f32,
+    /// Effective LWIR emissivity in the inclusive range 0..=1.
+    pub emissivity: f32,
+}
+
+impl ThrusterThermal {
+    pub const MIN_TEMPERATURE_C: f32 = -100.0;
+    pub const MAX_TEMPERATURE_C: f32 = 3000.0;
+
+    pub fn new(
+        temperature_c: f32,
+        end_temperature_c: Option<f32>,
+        emissivity: f32,
+    ) -> Result<Self, &'static str> {
+        let thermal = Self {
+            temperature_c,
+            end_temperature_c: end_temperature_c.unwrap_or(temperature_c),
+            emissivity,
+        };
+        thermal.validate()?;
+        Ok(thermal)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.temperature_c.is_finite()
+            || !(Self::MIN_TEMPERATURE_C..=Self::MAX_TEMPERATURE_C).contains(&self.temperature_c)
+        {
+            return Err("temperature_c must be finite and between -100 and 3000 degrees Celsius");
+        }
+        if !self.end_temperature_c.is_finite()
+            || !(Self::MIN_TEMPERATURE_C..=Self::MAX_TEMPERATURE_C)
+                .contains(&self.end_temperature_c)
+        {
+            return Err(
+                "end_temperature_c must be finite and between -100 and 3000 degrees Celsius",
+            );
+        }
+        if !self.emissivity.is_finite() || !(0.0..=1.0).contains(&self.emissivity) {
+            return Err("emissivity must be finite and between 0 and 1");
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for ThrusterThermal {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Repr {
+            temperature_c: f32,
+            #[serde(default)]
+            end_temperature_c: Option<f32>,
+            #[serde(default = "default_thermal_emissivity")]
+            emissivity: f32,
+        }
+
+        let repr = Repr::deserialize(deserializer)?;
+        Self::new(repr.temperature_c, repr.end_temperature_c, repr.emissivity)
+            .map_err(de::Error::custom)
+    }
+}
+
+fn default_thermal_emissivity() -> f32 {
+    1.0
 }
 
 /// Bevy light attached to a thruster: a point light, or — when `spot_angle`
@@ -2519,6 +2602,29 @@ mod tests {
         assert!(config.camera_model.is_none());
         assert!(config.lens_hfov_degrees.is_none());
         assert!((config.frustums_face_alpha - default_frustums_face_alpha()).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn thruster_thermal_deserialize_defaults_end_temperature_and_emissivity() {
+        let profile: ThrusterThermal =
+            serde_json::from_value(serde_json::json!({"temperature_c": 1800.0})).unwrap();
+        assert_eq!(profile.temperature_c, 1800.0);
+        assert_eq!(profile.end_temperature_c, 1800.0);
+        assert_eq!(profile.emissivity, 1.0);
+    }
+
+    #[test]
+    fn thruster_thermal_deserialize_rejects_invalid_values() {
+        for value in [
+            serde_json::json!({"temperature_c": 3001.0}),
+            serde_json::json!({"temperature_c": 100.0, "end_temperature_c": -101.0}),
+            serde_json::json!({"temperature_c": 100.0, "emissivity": 1.01}),
+        ] {
+            assert!(serde_json::from_value::<ThrusterThermal>(value).is_err());
+        }
+        assert!(ThrusterThermal::new(f32::NAN, None, 1.0).is_err());
+        assert!(ThrusterThermal::new(100.0, Some(f32::INFINITY), 1.0).is_err());
+        assert!(ThrusterThermal::new(100.0, None, f32::NAN).is_err());
     }
 
     #[test]

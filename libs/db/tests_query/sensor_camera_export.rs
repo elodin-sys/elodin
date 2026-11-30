@@ -124,6 +124,26 @@ fn sensor_camera_rgba_msg_log_exports_to_mp4() {
     let sps = Sps::parse_with_emulation_prevention(Cursor::new(sps)).expect("parse SPS");
     assert_eq!(sps.width(), camera.width as u64);
     assert_eq!(sps.height(), camera.height as u64);
+
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(out_path.join("video-timestamps.json")).expect("read timestamp manifest"),
+    )
+    .expect("parse timestamp manifest");
+    assert_eq!(manifest["schema"], "ElodinVideoTimestampManifestV1");
+    let stream = &manifest["streams"][0];
+    assert_eq!(stream["message_name"], camera.camera_name);
+    assert_eq!(stream["output_file"], "drone.fpv.mp4");
+    assert_eq!(stream["frame_count"], 5);
+    assert_eq!(stream["first_timestamp_us"], 1_000_000);
+    assert_eq!(stream["last_timestamp_us"], 1_133_332);
+    assert_eq!(
+        stream["source_timestamp_us"],
+        serde_json::json!([1_000_000, 1_033_333, 1_066_666, 1_099_999, 1_133_332])
+    );
+    assert_eq!(stream["source_frame_count"], 5);
+    assert_eq!(stream["skipped_leading_frames"], 0);
+    assert_eq!(stream["skipped_malformed_frames"], 0);
+    assert_eq!(stream["skipped_missing_frames"], 0);
 }
 
 #[test]
@@ -194,6 +214,12 @@ fn malformed_sensor_camera_frames_do_not_leave_mp4() {
         "malformed sensor_camera frames should not leave {}",
         mp4_path.display()
     );
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(out_path.join("video-timestamps.json")).expect("read timestamp manifest"),
+    )
+    .expect("parse timestamp manifest");
+    assert_eq!(manifest["schema"], "ElodinVideoTimestampManifestV1");
+    assert_eq!(manifest["streams"], serde_json::json!([]));
 }
 
 #[test]
@@ -267,4 +293,21 @@ fn sensor_camera_h264_skips_leading_non_idr_after_trim() {
     let sps = Sps::parse_with_emulation_prevention(Cursor::new(sps)).expect("parse SPS");
     assert_eq!(sps.width(), camera.width as u64);
     assert_eq!(sps.height(), camera.height as u64);
+
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(out_path.join("video-timestamps.json")).expect("read timestamp manifest"),
+    )
+    .expect("parse timestamp manifest");
+    let stream = &manifest["streams"][0];
+    assert_eq!(stream["frame_count"], 5);
+    assert_eq!(stream["source_frame_count"], 6);
+    assert_eq!(stream["skipped_leading_frames"], 1);
+    assert_eq!(stream["skipped_malformed_frames"], 0);
+    assert_eq!(stream["skipped_missing_frames"], 0);
+    assert_eq!(stream["first_timestamp_us"], 1_016_667);
+    assert_eq!(stream["last_timestamp_us"], 1_083_335);
+    assert_eq!(
+        stream["source_timestamp_us"],
+        serde_json::json!([1_016_667, 1_033_334, 1_050_001, 1_066_668, 1_083_335])
+    );
 }

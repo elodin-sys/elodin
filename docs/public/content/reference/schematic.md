@@ -253,6 +253,7 @@ viewport hdr=#true {
   - `emission_rate`: particles per second at intensity `1.0`. For presets, defaults to `400.0`. For `.effect` files, omit it to use the spawn rate authored inside the file (recommended — the tuning already happened in the authoring tool); setting it overrides the authored rate.
   - `cutoff`: intensity threshold below which the emitter is hidden, default `0.02`.
   - `effect` child nodes (optional, repeated): additional **effect layers** rendered from the same emitter — `effect "<path>.effect"` with a positional path. All layers share the node's position/direction/intensity, so one thruster node replaces duplicate emitter declarations. The standard recipe for volumetric plumes is a velocity-stretched core (the `effect=` property) plus a camera-facing halo layer: stretched sprites foreshorten into a flat fan wherever their divergence points at the viewer, and the billboarded halo is what holds the plume's volume from every angle. `emission_rate` overrides and the `light` child apply to the primary effect only; layers always use the rates authored in their files.
+  - `thermal` child node (optional): makes the particles contribute to LWIR sensor cameras as an apparent-temperature field before camera AGC. `temperature_c` is required; `end_temperature_c` defaults to the start temperature and is reached linearly over each particle's normalized lifetime; `emissivity` defaults to `1.0`. Both temperatures must be finite and in `-100..=3000` °C, and emissivity must be finite and in `0..=1`. These are effective apparent-temperature inputs, not radiometric measurements; an 8-bit sensor output remains a post-AGC display value rather than a direct Celsius mapping. The RGBA16F mask stores normalized temperature multiplied by emissivity in R, emissivity in G, and fractional particle coverage in A (B is reserved), so normal alpha blending retains the correct emissivity-weighted temperature where particles overlap. The profile applies to the primary effect and every stacked `effect` child. Declare separate thruster nodes at the same emitter when core, flame, and smoke need different profiles.
   - `light` child node (optional): a dynamic light at the nozzle whose luminous power tracks the same intensity signal as the particles. Additive plume particles emit no light of their own, so this is what illuminates the nozzle, vehicle structure, and ground. It is emitter-level configuration, deliberately **not** part of the `.effect` file (that is a pure bevy_hanabi asset) — the schema mirrors pyrotechnique's `LightConfig` so tuned values port 1:1.
     - `color`: required `(r, g, b)` linear RGB, 0-1 per channel.
     - `intensity`: required peak luminous power in **lumens** at intensity `1.0`. Illuminance at distance d is `lm / (4π d²)` lux; megalumens are normal for an engine that must read against a ~100 klx sun.
@@ -265,6 +266,7 @@ viewport hdr=#true {
 thruster name="DPS" effect="effects/apollo-lander/descent_plume.effect" body_frame=#true \
          position="(0, -1.9, 0)" direction="(0, -1, 0)" intensity="lander.main_thrust_viz[2]" {
     effect "effects/apollo-lander/descent_glow.effect"
+    thermal temperature_c=1800.0 end_temperature_c=1200.0 emissivity=0.95
     light color="(1.0, 0.95, 0.88)" intensity=3000000.0 range=40.0 offset=0.8 shadows=#true
 }
 ```
@@ -543,7 +545,12 @@ thruster = "thruster"
           [scale=float]
           [emission_rate=float]
           [cutoff=float]
-          { ("effect" string)* [light] }
+          { ("effect" string)* [thermal] [light] }
+
+thermal = "thermal"
+        temperature_c=float
+        [end_temperature_c=float]
+        [emissivity=float]
 
 light = "light"
       color=tuple3

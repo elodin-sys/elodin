@@ -117,6 +117,11 @@ def test_extended_typed_builders_roundtrip():
                     effect="effects/core.effect",
                     extra_effects=["effects/flame.effect"],
                     light=ui.thruster_light((1.0, 0.5, 0.1), 1_000_000.0),
+                    thermal=ui.thruster_thermal(
+                        1800.0,
+                        end_temperature_c=1200.0,
+                        emissivity=0.95,
+                    ),
                 )
             ],
             visibility=visibility,
@@ -133,6 +138,28 @@ def test_extended_typed_builders_roundtrip():
     )
     assert "fill=#false" in built.emit_kdl()
     assert ui.from_kdl(built.emit_kdl()) == built
+
+
+@pytest.mark.parametrize(
+    ("temperature_c", "end_temperature_c", "emissivity"),
+    [
+        (3001.0, None, 1.0),
+        (100.0, -101.0, 1.0),
+        (100.0, None, 1.01),
+        (float("nan"), None, 1.0),
+    ],
+)
+def test_thruster_thermal_rejects_invalid_values(
+    temperature_c: float,
+    end_temperature_c: float | None,
+    emissivity: float,
+):
+    with pytest.raises(ValueError):
+        ui.thruster_thermal(
+            temperature_c,
+            end_temperature_c=end_temperature_c,
+            emissivity=emissivity,
+        )
 
 
 def test_window_inline_children_roundtrip():
@@ -182,6 +209,21 @@ def test_viewport_frustums_up_marker_defaults_omitted():
     assert "frustums_up_marker" not in kdl
     generated = ui.to_python("viewport")
     assert "frustums_up_marker" not in generated
+
+
+def test_thruster_thermal_to_python_roundtrip():
+    source = """\
+object_3d rocket.world_pos {
+    sphere radius=0.1
+    thruster position="(-0.5, 0, 0)" direction="(-1, 0, 0)" intensity="rocket.thrust" {
+        thermal temperature_c=1800.0 end_temperature_c=1200.0 emissivity=0.95
+    }
+}
+"""
+    generated = ui.to_python(source)
+    namespace = {}
+    exec(compile(generated, "<thruster-thermal>", "exec"), namespace)
+    assert _canonical(namespace["build"]()) == _canonical(ui.from_kdl(source))
 
 
 def test_viewport_rejects_invalid_frustums_up_marker():
