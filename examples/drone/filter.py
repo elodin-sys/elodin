@@ -22,7 +22,8 @@ class LPF:
     def freq_response(self, freq: jax.typing.ArrayLike, sample_freq: float) -> jax.Array:
         alpha = self.alpha
         phi = jnp.exp(-1j * 2 * jnp.pi * freq / sample_freq)
-        return 1 / jnp.abs(1 - alpha * (1 - phi))
+        # y[n] = (1 - alpha) * y[n-1] + alpha * x[n]
+        return alpha / jnp.abs(1 - (1 - alpha) * phi)
 
 
 # Discrete-time second order recursive linear filter

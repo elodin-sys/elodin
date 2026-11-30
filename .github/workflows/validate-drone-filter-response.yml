@@ -1,0 +1,53 @@
+name: Validate drone filter response
+on:
+  push:
+    branches: [codex/drone-filter-response]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      JAX_PLATFORMS: cpu
+      JAX_ENABLE_X64: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.9'
+      - run: python -m pip install uv
+      - run: uv pip install --system elodin==0.21.0 jax==0.10.0 numpy==2.3.4 pytest==9.2.0 ruff
+      - name: Reproduce the original response mismatch
+        run: |
+          cp examples/drone/filter.py /tmp/fixed-filter.py
+          python - <<'PY'
+          from pathlib import Path
+          p = Path('examples/drone/filter.py')
+          s = p.read_text()
+          fixed = 'return alpha / jnp.abs(1 - (1 - alpha) * phi)'
+          assert s.count(fixed) == 1
+          p.write_text(s.replace(fixed, 'return 1 / jnp.abs(1 - alpha * (1 - phi))'))
+          PY
+          set +e
+          python -m pytest examples/drone/test_filter.py -q --junitxml=/tmp/before.xml
+          status=$?
+          set -e
+          test "$status" -eq 1
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          s = ET.parse('/tmp/before.xml').getroot().find('testsuite')
+          assert s.attrib['tests'] == '8', s.attrib
+          assert s.attrib['failures'] == '7', s.attrib
+          assert s.attrib['errors'] == '0', s.attrib
+          PY
+          cp /tmp/fixed-filter.py examples/drone/filter.py
+      - name: Check corrected response and existing drone tests
+        run: |
+          python -m pytest examples/drone -q
+          ruff format --check examples/drone/filter.py examples/drone/test_filter.py
+          ruff check examples/drone/filter.py examples/drone/test_filter.py
+          git diff --exit-code
+          sha256sum examples/drone/filter.py examples/drone/test_filter.py
