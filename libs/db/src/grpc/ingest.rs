@@ -124,6 +124,9 @@ impl IngestServiceImpl {
             ));
         }
         let messages = validate_schema(schema)?;
+        self.db
+            .ensure_writable()
+            .map_err(|_| Status::failed_precondition("database is read-only"))?;
 
         let reject = self
             .db
@@ -466,6 +469,9 @@ impl IngestServiceImpl {
     }
 
     fn apply_row(&self, session: &Session, row: &v1::Row) -> Result<(), ApplyRowFailure> {
+        self.db.ensure_writable().map_err(|_| {
+            ApplyRowFailure::Fatal(Status::failed_precondition("database is read-only"))
+        })?;
         let message = session.messages.get(&row.message_handle).ok_or_else(|| {
             ApplyRowFailure::Row(RowFailure {
                 component: String::new(),
@@ -1182,7 +1188,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn internal_status(error: DbError) -> Status {
-    Status::internal(format!("database ingest failed: {error}"))
+    match error {
+        DbError::ReadOnly => Status::failed_precondition("database is read-only"),
+        other => Status::internal(format!("database ingest failed: {other}")),
+    }
 }
 
 #[cfg(test)]

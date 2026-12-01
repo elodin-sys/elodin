@@ -85,7 +85,11 @@ struct RunArgs {
         help = "Log level (error, warn, info, debug, trace)"
     )]
     log_level: LogLevel,
-    #[clap(long, help = "Start timestamp in microseconds")]
+    #[clap(
+        long,
+        conflicts_with = "read_only",
+        help = "Start timestamp in microseconds"
+    )]
     start_timestamp: Option<i64>,
     #[clap(long, help = "Path to the configuration file")]
     pub config: Option<PathBuf>,
@@ -106,14 +110,18 @@ struct RunArgs {
         help = "Don't start the gRPC server or bind its port"
     )]
     no_grpc: bool,
-    #[clap(long, hide = true)]
+    #[clap(long, hide = true, conflicts_with = "read_only")]
     reset: bool,
     #[clap(
         long,
         help = "Source assets/ tree to ingest into the DB on creation (overrides ELODIN_ASSETS)"
     )]
     assets: Option<PathBuf>,
-    #[clap(long, help = "Follow another elodin-db instance, replicating all data")]
+    #[clap(
+        long,
+        conflicts_with = "read_only",
+        help = "Follow another elodin-db instance, replicating all data"
+    )]
     follows: Option<SocketAddr>,
     #[clap(
         long,
@@ -121,6 +129,12 @@ struct RunArgs {
         help = "Target packet size in bytes for follow streaming (data is buffered to this size before sending)"
     )]
     follow_packet_size: usize,
+    #[clap(
+        long,
+        conflicts_with_all = ["follows", "reset", "start_timestamp"],
+        help = "Open an existing database read-only and reject client writes"
+    )]
+    read_only: bool,
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -450,6 +464,7 @@ async fn main() -> miette::Result<()> {
             start_timestamp,
             follows,
             follow_packet_size,
+            read_only,
             ..
         }) => {
             let path = path.unwrap_or_else(|| {
@@ -473,8 +488,12 @@ async fn main() -> miette::Result<()> {
                     tracing::warn!("failed to remove existing data directory");
                 });
             }
-            info!(?path, "starting db");
-            let server = Server::new(&path, addr).into_diagnostic()?;
+            info!(?path, read_only, "starting db");
+            let server = if read_only {
+                Server::new_read_only(&path, addr).into_diagnostic()?
+            } else {
+                Server::new(&path, addr).into_diagnostic()?
+            };
             let follow_config = follows.map(|source_addr| elodin_db::follow::FollowConfig {
                 source_addr,
                 target_packet_size: follow_packet_size,
@@ -487,7 +506,7 @@ async fn main() -> miette::Result<()> {
                     .into_diagnostic()?;
             }
             #[cfg(feature = "axum")]
-            if follow_config.is_none() {
+            if follow_config.is_none() && !read_only {
                 let sources = assets.clone().map_or_else(
                     || elodin_db::assets::resolve_assets_roots(None),
                     |assets| vec![assets],
@@ -537,7 +556,7 @@ async fn main() -> miette::Result<()> {
             elodin_db::assets_http::spawn_assets_http(
                 &path,
                 addr,
-                follows.is_none(),
+                follows.is_none() && !read_only,
                 Some(server.db.clone()),
             )
             .into_diagnostic()?;
@@ -1081,6 +1100,66 @@ void send_log(SocketT& sock, const std::string_view log_name, LogLevel level, co
         id0 = set_msg_meta_id[0],
         id1 = set_msg_meta_id[1],
     ))
+}
+
+#[cfg(test)]
+mod read_only_cli_tests {
+    use super::*;
+
+    #[test]
+    fn read_only_opens_an_existing_database() {
+        let cli = Cli::try_parse_from([
+            "elodin-db",
+            "run",
+            "127.0.0.1:2240",
+            "/tmp/elodin-db-ro",
+            "--read-only",
+        ])
+        .unwrap();
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert!(args.read_only);
+    }
+
+    #[test]
+    fn read_only_conflicts_with_writers() {
+        assert!(
+            Cli::try_parse_from([
+                "elodin-db",
+                "run",
+                "127.0.0.1:2240",
+                "/tmp/elodin-db-ro",
+                "--read-only",
+                "--reset",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "elodin-db",
+                "run",
+                "127.0.0.1:2240",
+                "/tmp/elodin-db-ro",
+                "--read-only",
+                "--follows",
+                "127.0.0.1:2230",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "elodin-db",
+                "run",
+                "127.0.0.1:2240",
+                "/tmp/elodin-db-ro",
+                "--read-only",
+                "--start-timestamp",
+                "1",
+            ])
+            .is_err()
+        );
+    }
 }
 
 #[cfg(all(test, feature = "grpc"))]

@@ -1029,7 +1029,9 @@ pub async fn serve_assets(
     assets_dir: PathBuf,
     writable: bool,
 ) -> miette::Result<()> {
-    std::fs::create_dir_all(&assets_dir).into_diagnostic()?;
+    if writable {
+        std::fs::create_dir_all(&assets_dir).into_diagnostic()?;
+    }
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .into_diagnostic()?;
@@ -1044,7 +1046,11 @@ pub fn spawn_assets_http(
 ) -> io::Result<()> {
     let addr = assets_http_addr(tcp_addr);
     let assets_dir = assets_dir(db_path);
-    std::fs::create_dir_all(&assets_dir)?;
+    // A read-only server must not create `{db}/assets/` (that mutates an
+    // archive) and must still start when the tree is not writable.
+    if writable {
+        std::fs::create_dir_all(&assets_dir)?;
+    }
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -1180,6 +1186,28 @@ mod tests {
 
         let err = spawn_assets_http(dir.path(), tcp, true, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn spawn_assets_http_read_only_does_not_create_assets_dir() {
+        let dir = tempdir().unwrap();
+        let mut readonly = std::fs::metadata(dir.path()).unwrap().permissions();
+        let original = readonly.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(dir.path(), readonly).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let assets_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let tcp = SocketAddr::new(
+            assets_addr.ip(),
+            assets_addr.port() - ASSETS_HTTP_PORT_OFFSET,
+        );
+
+        let result = spawn_assets_http(dir.path(), tcp, false, None);
+        std::fs::set_permissions(dir.path(), original).unwrap();
+        result.unwrap();
+        assert!(!dir.path().join("assets").exists());
     }
 
     #[tokio::test]

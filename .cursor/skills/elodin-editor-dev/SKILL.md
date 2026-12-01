@@ -19,6 +19,9 @@ cargo watch --watch libs/elodin-editor \
 
 # Connect to a running database instead of a simulation
 cargo run --bin elodin editor 127.0.0.1:2240
+
+# Serve a recorded database read-only (no asset ingest, writes rejected)
+elodin editor --read-only /path/to/db
 ```
 
 ## Environment Variables
