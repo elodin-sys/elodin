@@ -188,6 +188,8 @@ effect_params |= {
 }
 camera_args = {
     **BOSON_640P,
+    # CI's software renderer takes ~45 ms per tick; 60 fps would drop frames.
+    "fps": 10.0,
     "entity": rig,
     "effect_params": effect_params,
     "near": 0.1,

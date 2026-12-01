@@ -94,8 +94,7 @@ fn world_view_ray(uv: vec2<f32>) -> vec3<f32> {
 }
 
 // Uniform in [-1, 1]. Hashing the wrapped cell keeps the noise seamless when
-// the CPU-side origin wraps. Period must be a power of two: the mask avoids
-// integer modulo, which software rasterizers like lavapipe scalarize.
+// the CPU-side origin wraps. Period must be a power of two for the mask.
 fn lattice_value(cell: vec3<i32>, period: i32) -> f32 {
     let wrapped = bitcast<vec3<u32>>(cell) & vec3(u32(period - 1));
     var h = (wrapped.x * 73856093u) ^ (wrapped.y * 19349663u) ^ (wrapped.z * 83492791u);
