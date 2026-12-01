@@ -42,7 +42,7 @@ use bevy_geo_frames::{GeoContext, GeoFrame, GeoPosition, GeoRotation};
 use bevy_hanabi::{
     AlphaMode, Attribute, CpuValue, EffectAsset, EffectMaterial, EffectProperties,
     EffectSimulation, EffectSimulationTime, EffectSpawner, Gradient, HanabiPlugin, Module,
-    ParticleEffect, SimulationSpace, SlotDimension, SpawnerSettings,
+    ParticleEffect, SimulationCondition, SimulationSpace, SlotDimension, SpawnerSettings,
     modifier::{
         ShapeDimension,
         attr::SetAttributeModifier,
@@ -70,6 +70,7 @@ use crate::plugins::kdl_document::InitialKdlPath;
 use crate::plugins::render_layer_alloc::{
     THERMAL_MASK_RENDER_LAYER, THRUSTER_PARTICLES_RENDER_LAYER,
 };
+use crate::sensor_camera::thermal_mask_rgba;
 use crate::ui::Paused;
 use crate::ui::timeline::LatestFollow;
 use crate::vector_arrow::component_value_tail_to_vec3;
@@ -147,29 +148,12 @@ impl ThermalEffectKey {
     }
 }
 
-/// Observable readiness state for editor and headless diagnostics. A failed
-/// source effect or texture is never silently reported as a cold camera.
+/// Asset readiness of spawned jets, read by the headless capture gate.
 #[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThrusterParticleDiagnostics {
-    /// The active schematic has completed thruster-rig discovery. A loaded
-    /// scene with no thrusters is complete with zero instances; a scene still
-    /// fetching/parsing is not ready even though all counters are zero.
-    pub discovery_complete: bool,
-    pub ready_instances: usize,
     pub pending_effects: usize,
     pub pending_textures: usize,
     pub failed_assets: usize,
-    pub thermal_instances: usize,
-}
-
-/// Lifecycle bridge set by the headless schematic loader. Keeping discovery
-/// explicit prevents its initial all-zero diagnostic snapshot from being
-/// mistaken for a genuinely thruster-free, fully loaded scene.
-#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ThrusterRigDiscovery {
-    #[default]
-    Discovering,
-    Settled,
 }
 
 impl FileEffectAssets {
@@ -316,11 +300,6 @@ struct KdlThrusterJet {
     cutoff: f32,
 }
 
-/// Marker for particle instances that render apparent temperature into the
-/// sensor-camera mask rather than visible color into the scene.
-#[derive(Component)]
-struct ThermalThrusterParticle;
-
 struct KdlThrusterEval {
     exhaust: Vec3,
     intensity: f32,
@@ -341,7 +320,6 @@ impl Plugin for ThrusterParticlesPlugin {
             .init_resource::<ThermalEffectAssets>()
             .init_resource::<FileImageAssets>()
             .init_resource::<SeekParticleReset>()
-            .init_resource::<ThrusterRigDiscovery>()
             .init_resource::<ThrusterParticleDiagnostics>()
             .add_systems(Startup, setup_thruster_effects)
             // Drive hanabi's EffectSimulation clock from the Impeller playhead
@@ -513,41 +491,22 @@ fn build_soft_particle_image() -> Image {
     )
 }
 
-fn encode_thermal_temperature(temperature_c: f32) -> f32 {
-    ((temperature_c - ThrusterThermal::MIN_TEMPERATURE_C)
-        / (ThrusterThermal::MAX_TEMPERATURE_C - ThrusterThermal::MIN_TEMPERATURE_C))
-        .clamp(0.0, 1.0)
-}
-
 /// Clone a visual effect and replace RGB over particle age with the thermal
-/// mask contract. Red stores normalized temperature multiplied by emissivity,
-/// green stores emissivity, and alpha remains the source effect's coverage.
-/// Normal alpha blending therefore accumulates an emissivity-weighted
-/// temperature numerator without losing the visual sprite's fractional
-/// coverage.
+/// mask encoding; alpha remains the source effect's coverage.
 fn build_thermal_effect(source: &EffectAsset, profile: ThrusterThermal) -> EffectAsset {
     let mut gradient = Gradient::<Vec4>::new();
     gradient.add_key(
         0.0,
-        Vec4::new(
-            encode_thermal_temperature(profile.temperature_c) * profile.emissivity,
-            profile.emissivity,
-            0.0,
-            1.0,
-        ),
+        thermal_mask_rgba(profile.temperature_c, profile.emissivity),
     );
     gradient.add_key(
         1.0,
-        Vec4::new(
-            encode_thermal_temperature(profile.end_temperature_c) * profile.emissivity,
-            profile.emissivity,
-            0.0,
-            1.0,
-        ),
+        thermal_mask_rgba(profile.end_temperature_c, profile.emissivity),
     );
 
     let mut thermal = source.clone();
     thermal.name = format!("{}_thermal", source.name);
+    thermal.simulation_condition = SimulationCondition::Always;
     thermal
         .with_alpha_mode(AlphaMode::Blend)
         .render(ColorOverLifetimeModifier {
@@ -608,6 +567,7 @@ fn build_dps_exhaust() -> EffectAsset {
     EffectAsset::new(16384, SpawnerSettings::rate(220.0.into()), module)
         .with_name("dps_exhaust")
         .with_simulation_space(SimulationSpace::Local)
+        .with_simulation_condition(SimulationCondition::Always)
         .with_alpha_mode(AlphaMode::Blend)
         .init(init_pos)
         .init(init_vel)
@@ -680,6 +640,7 @@ fn build_rcs_jet() -> EffectAsset {
     EffectAsset::new(16384, SpawnerSettings::rate(1100.0.into()), module)
         .with_name("rcs_jet")
         .with_simulation_space(SimulationSpace::Local)
+        .with_simulation_condition(SimulationCondition::Always)
         .with_alpha_mode(AlphaMode::Blend)
         .init(init_pos)
         .init(init_vel)
@@ -776,22 +737,6 @@ fn ensure_kdl_thrusters(
             // node can stack e.g. a camera-facing volume halo over a
             // velocity-stretched core instead of declaring duplicate emitters.
             for (layer_idx, effect) in config.effect_layers().enumerate() {
-                let intensity = eql
-                    .0
-                    .parse_str(&config.intensity)
-                    .map_err(crate::object_3d::CompileError::Parse)
-                    .and_then(compile_eql_expr)
-                    .inspect_err(|err| {
-                        if layer_idx == 0 {
-                            warn!(
-                                "unable to compile thruster intensity '{}' on {}: {err}",
-                                config.intensity, state.data.eql
-                            );
-                        }
-                    })
-                    .ok();
-                let mut jet = KdlThrusterJet::from_config(config, state.data.frame, intensity);
-                jet.base_rate = layer_base_rate(config, layer_idx);
                 let effect_is_file = Thruster::effect_path_is_file(effect);
                 let source_effect = if effect_is_file {
                     // Resolved like GLBs: `db:` keys hit the DB Asset Server;
@@ -807,113 +752,89 @@ fn ensure_kdl_thrusters(
                 } else {
                     assets.by_name(effect)
                 };
-                if effect_is_file {
-                    jet.pending_effect = Some(source_effect.clone());
-                }
                 let base_name = config
                     .name
                     .clone()
                     .unwrap_or_else(|| format!("thruster_{idx}"));
-                let name = if layer_idx == 0 {
-                    base_name.clone()
+                let layer_name = if layer_idx == 0 {
+                    base_name
                 } else {
                     format!("{base_name}_layer{layer_idx}")
                 };
-                let mut entity = commands.spawn((
-                    jet,
-                    KdlThrusterJetOf(object),
-                    ChildOf(object),
-                    Transform::default(),
-                    GlobalTransform::default(),
-                    Visibility::Hidden,
-                    // Explicit layer (not inherited): particles must stay on the
-                    // thruster layer even though the parent mesh is on layer 0.
-                    RenderLayers::layer(THRUSTER_PARTICLES_RENDER_LAYER),
-                    Name::new(name),
-                ));
-                if !effect_is_file {
+                // A thermal profile adds a twin jet that renders apparent
+                // temperature into the LWIR mask instead of visible color.
+                let variants = [(None, THRUSTER_PARTICLES_RENDER_LAYER)]
+                    .into_iter()
+                    .chain(config.thermal.map(|p| (Some(p), THERMAL_MASK_RENDER_LAYER)));
+                for (thermal, render_layer) in variants {
+                    // Each jet compiles its own expression: CompiledExpr owns
+                    // a closure and is not Clone.
+                    let intensity = eql
+                        .0
+                        .parse_str(&config.intensity)
+                        .map_err(crate::object_3d::CompileError::Parse)
+                        .and_then(compile_eql_expr)
+                        .inspect_err(|err| {
+                            if layer_idx == 0 && thermal.is_none() {
+                                warn!(
+                                    "unable to compile thruster intensity '{}' on {}: {err}",
+                                    config.intensity, state.data.eql
+                                );
+                            }
+                        })
+                        .ok();
+                    let mut jet = KdlThrusterJet::from_config(config, state.data.frame, intensity);
+                    jet.base_rate = layer_base_rate(config, layer_idx);
+                    jet.thermal_profile = thermal;
                     // Presets are ready immediately; file effects get their
                     // ParticleEffect + EffectMaterial in bind_file_effect_assets.
-                    entity.insert((
-                        ParticleEffect::new(source_effect.clone()),
-                        EffectMaterial {
-                            images: vec![assets.mask.clone()],
-                        },
+                    let preset_effect = if effect_is_file {
+                        jet.pending_effect = Some(source_effect.clone());
+                        None
+                    } else if let Some(profile) = thermal {
+                        thermal_effect_handle(
+                            &source_effect,
+                            profile,
+                            &mut effect_assets,
+                            &mut thermal_effects,
+                        )
+                    } else {
+                        Some(source_effect.clone())
+                    };
+                    let name = match thermal {
+                        Some(_) => format!("{layer_name}_thermal"),
+                        None => layer_name.clone(),
+                    };
+                    let mut entity = commands.spawn((
+                        jet,
+                        KdlThrusterJetOf(object),
+                        ChildOf(object),
+                        Transform::default(),
+                        GlobalTransform::default(),
+                        Visibility::Hidden,
+                        // Explicit layer (not inherited): particles must stay on
+                        // their layer even though the parent mesh is on layer 0.
+                        RenderLayers::layer(render_layer),
+                        Name::new(name),
                     ));
-                }
-                let jet_entity = entity.id();
-                // The light belongs to the nozzle, not to each layer.
-                if layer_idx == 0
-                    && let Some(light) = &config.light
-                {
-                    spawn_thruster_light(&mut commands, jet_entity, light);
-                }
-                jets.push(jet_entity);
-
-                let Some(profile) = config.thermal else {
-                    continue;
-                };
-                if let Err(error) = profile.validate() {
-                    warn!(
-                        "invalid thermal profile on thruster '{}': {error}",
-                        config.name.as_deref().unwrap_or("unnamed")
-                    );
-                    continue;
-                }
-
-                // The twin deliberately recompiles the same EQL expression:
-                // CompiledExpr owns a closure and is not Clone, while the two
-                // GPU simulations need independent ECS instances.
-                let thermal_intensity = eql
-                    .0
-                    .parse_str(&config.intensity)
-                    .map_err(crate::object_3d::CompileError::Parse)
-                    .and_then(compile_eql_expr)
-                    .ok();
-                let mut thermal_jet =
-                    KdlThrusterJet::from_config(config, state.data.frame, thermal_intensity);
-                thermal_jet.base_rate = layer_base_rate(config, layer_idx);
-                thermal_jet.thermal_profile = Some(profile);
-                if effect_is_file {
-                    thermal_jet.pending_effect = Some(source_effect.clone());
-                }
-                let thermal_name = if layer_idx == 0 {
-                    format!("{base_name}_thermal")
-                } else {
-                    format!("{base_name}_layer{layer_idx}_thermal")
-                };
-                let mut thermal_entity = commands.spawn((
-                    thermal_jet,
-                    ThermalThrusterParticle,
-                    KdlThrusterJetOf(object),
-                    ChildOf(object),
-                    Transform::default(),
-                    GlobalTransform::default(),
-                    Visibility::Hidden,
-                    RenderLayers::layer(THERMAL_MASK_RENDER_LAYER),
-                    Name::new(thermal_name),
-                ));
-                if !effect_is_file {
-                    if let Some(thermal_handle) = thermal_effect_handle(
-                        &source_effect,
-                        profile,
-                        &mut effect_assets,
-                        &mut thermal_effects,
-                    ) {
-                        thermal_entity.insert((
-                            ParticleEffect::new(thermal_handle),
+                    if let Some(handle) = preset_effect {
+                        entity.insert((
+                            ParticleEffect::new(handle),
                             EffectMaterial {
                                 images: vec![assets.mask.clone()],
                             },
                         ));
-                    } else {
-                        warn!(
-                            "built-in thruster effect '{}' was unavailable for thermal cloning",
-                            effect
-                        );
                     }
+                    let jet_entity = entity.id();
+                    // The light belongs to the nozzle, not to each layer.
+                    if layer_idx == 0
+                        && thermal.is_none()
+                        && let Some(light) = &config.light
+                    {
+                        spawn_thruster_light(&mut commands, jet_entity, light);
+                    }
+                    jets.push(jet_entity);
                 }
-                jets.push(thermal_entity.id());
             }
         }
 
@@ -1130,6 +1051,13 @@ fn bind_file_effect_assets(
             .properties()
             .iter()
             .any(|p| p.name() == INTENSITY_PROPERTY);
+        // Sensor cameras render on demand; a `WhenVisible` effect would drop
+        // the simulation time between their frames.
+        if let Some(mut asset) = effects.get_mut(&handle)
+            && asset.simulation_condition != SimulationCondition::Always
+        {
+            asset.simulation_condition = SimulationCondition::Always;
+        }
         let bound_handle = if let Some(profile) = jet.thermal_profile {
             let Some(thermal_handle) =
                 thermal_effect_handle(&handle, profile, &mut effects, &mut thermal_effects)
@@ -1575,42 +1503,25 @@ fn sync_kdl_thruster_particles(
     }
 }
 
-type ParticleDiagnosticsQuery<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static KdlThrusterJet,
-        Option<&'static ParticleEffect>,
-        Option<&'static EffectMaterial>,
-        Has<ThermalThrusterParticle>,
-    ),
->;
-
 fn update_thruster_particle_diagnostics(
     asset_server: Res<AssetServer>,
     ready_images: Res<ReadyEffectImages>,
-    discovery: Res<ThrusterRigDiscovery>,
-    headless: Option<Res<crate::sensor_camera::HeadlessMode>>,
-    jets: ParticleDiagnosticsQuery,
+    jets: Query<(
+        &KdlThrusterJet,
+        Option<&ParticleEffect>,
+        Option<&EffectMaterial>,
+    )>,
     mut diagnostics: ResMut<ThrusterParticleDiagnostics>,
 ) {
-    let mut next = ThrusterParticleDiagnostics {
-        discovery_complete: headless.is_none()
-            || matches!(*discovery, ThrusterRigDiscovery::Settled),
-        ..Default::default()
-    };
-    for (jet, effect, material, thermal) in &jets {
-        next.thermal_instances += usize::from(thermal);
+    let mut next = ThrusterParticleDiagnostics::default();
+    for (jet, effect, material) in &jets {
         if effect.is_some() {
             let Some(material) = material else {
-                next.ready_instances += 1;
                 continue;
             };
             if images_failed(&material.images, &asset_server) {
                 next.failed_assets += 1;
-            } else if images_ready(&material.images, &asset_server, &ready_images) {
-                next.ready_instances += 1;
-            } else {
+            } else if !images_ready(&material.images, &asset_server, &ready_images) {
                 next.pending_textures += 1;
             }
             continue;
@@ -1633,7 +1544,7 @@ fn update_thruster_particle_diagnostics(
             failed_assets = next.failed_assets,
             pending_effects = next.pending_effects,
             pending_textures = next.pending_textures,
-            "thruster particle assets failed; thermal sensor frames may be incomplete"
+            "thruster particle assets failed; affected plumes will not render"
         );
     }
     *diagnostics = next;
@@ -1729,30 +1640,8 @@ fn component_value_scalar(value: &WktComponentValue) -> Option<f32> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn thruster_discovery_defaults_to_unsettled() {
-        assert_eq!(
-            ThrusterRigDiscovery::default(),
-            ThrusterRigDiscovery::Discovering
-        );
-    }
-
     fn thermal_profile(start: f32, end: f32, emissivity: f32) -> ThrusterThermal {
         ThrusterThermal::new(start, Some(end), emissivity).unwrap()
-    }
-
-    #[test]
-    fn thermal_temperature_encoding_covers_declared_range() {
-        assert_eq!(
-            encode_thermal_temperature(ThrusterThermal::MIN_TEMPERATURE_C),
-            0.0
-        );
-        assert_eq!(
-            encode_thermal_temperature(ThrusterThermal::MAX_TEMPERATURE_C),
-            1.0
-        );
-        let encoded = encode_thermal_temperature(120.0);
-        assert!((encoded - 220.0 / 3100.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -1789,18 +1678,18 @@ mod tests {
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0].ratio(), 0.0);
         assert_eq!(keys[1].ratio(), 1.0);
-        assert_eq!(keys[0].value.y, 0.95);
-        assert_eq!(keys[1].value.y, 0.95);
-        assert_eq!(keys[0].value.w, 1.0);
-        assert_eq!(keys[1].value.w, 1.0);
-        assert_eq!(
-            keys[0].value.x,
-            encode_thermal_temperature(1800.0) * profile.emissivity
-        );
-        assert_eq!(
-            keys[1].value.x,
-            encode_thermal_temperature(1200.0) * profile.emissivity
-        );
+        assert_eq!(keys[0].value, thermal_mask_rgba(1800.0, profile.emissivity));
+        assert_eq!(keys[1].value, thermal_mask_rgba(1200.0, profile.emissivity));
+    }
+
+    #[test]
+    fn thermal_clone_simulates_while_no_mask_camera_is_active() {
+        let mut source = build_dps_exhaust();
+        source.simulation_condition = SimulationCondition::WhenVisible;
+
+        let thermal = build_thermal_effect(&source, thermal_profile(1800.0, 1200.0, 0.95));
+
+        assert_eq!(thermal.simulation_condition, SimulationCondition::Always);
     }
 
     #[test]

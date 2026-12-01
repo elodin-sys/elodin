@@ -45,6 +45,8 @@ use crate::ui::Paused;
 use crate::ui::tiles::{TileState, WindowState};
 use crate::ui::timeline::{AutoFollowLatestState, LatestFollow};
 
+const SEQUENCE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct EnvScreenshotPlugin;
 
 impl Plugin for EnvScreenshotPlugin {
@@ -302,10 +304,10 @@ fn stage_screenshot_sequence(
                 sequence.state = ScreenshotSequenceState::Done;
                 return;
             };
-            let Some(target) = seek_target(capture.time_s, earliest.0, latest.0) else {
-                return;
-            };
-            if current.0 >= target {
+            // Unclamped: `seek_target` clamps to `latest`, which would capture
+            // early while the recording is still shorter than `time_s`.
+            let target = Timestamp(earliest.0.0.saturating_add((capture.time_s * 1e6) as i64));
+            if latest.0 >= target && current.0 >= target {
                 current.0 = target;
                 // Particle simulation advances in `First`, before the editor
                 // playhead advances in `Update`. Keep playback live for one
@@ -315,7 +317,9 @@ fn stage_screenshot_sequence(
                 paused.0 = false;
             }
         }
-        ScreenshotSequenceState::CatchingUp => {
+        ScreenshotSequenceState::CatchingUp
+        | ScreenshotSequenceState::Settling(_)
+        | ScreenshotSequenceState::Queued => {
             let Some(capture) = sequence.current() else {
                 sequence.state = ScreenshotSequenceState::Done;
                 return;
@@ -331,41 +335,15 @@ fn stage_screenshot_sequence(
                     select_tab(&mut window.tile_state, tab);
                 }
             }
-            // Let cached telemetry, object transforms, sensor panes, and egui
-            // all observe the exact held timestamp before readback.
-            sequence.state = ScreenshotSequenceState::Settling(2);
-        }
-        ScreenshotSequenceState::Settling(frames) => {
-            let Some(capture) = sequence.current() else {
-                sequence.state = ScreenshotSequenceState::Done;
-                return;
-            };
-            if let Some(target) = seek_target(capture.time_s, earliest.0, latest.0) {
-                current.0 = target;
-            }
-            if let Some(paused) = playback.paused.as_mut() {
-                paused.0 = true;
-            }
-            if let Some(tab) = capture.tab.as_deref() {
-                for mut window in &mut windows {
-                    select_tab(&mut window.tile_state, tab);
+            sequence.state = match sequence.state {
+                // Let cached telemetry, object transforms, sensor panes, and
+                // egui all observe the exact held timestamp before readback.
+                ScreenshotSequenceState::CatchingUp => ScreenshotSequenceState::Settling(2),
+                ScreenshotSequenceState::Settling(frames) => {
+                    ScreenshotSequenceState::Settling(frames.saturating_sub(1))
                 }
-            }
-            if frames > 0 {
-                sequence.state = ScreenshotSequenceState::Settling(frames - 1);
-            }
-        }
-        ScreenshotSequenceState::Queued => {
-            let Some(capture) = sequence.current() else {
-                sequence.state = ScreenshotSequenceState::Done;
-                return;
+                state => state,
             };
-            if let Some(target) = seek_target(capture.time_s, earliest.0, latest.0) {
-                current.0 = target;
-            }
-            if let Some(paused) = playback.paused.as_mut() {
-                paused.0 = true;
-            }
         }
         ScreenshotSequenceState::Done => {}
     }
@@ -422,19 +400,13 @@ fn capture_screenshot_sequence(
                 .map(|metadata| metadata.len() > 0)
                 .unwrap_or(false);
             if !nonempty {
-                let timeout = std::env::var("ELODIN_SCREENSHOT_WRITE_TIMEOUT")
-                    .ok()
-                    .and_then(|value| value.parse::<f64>().ok())
-                    .filter(|seconds| seconds.is_finite() && *seconds > 0.0 && *seconds <= 3600.0)
-                    .map(Duration::from_secs_f64)
-                    .unwrap_or(Duration::from_secs(30));
                 if sequence
                     .queued_at
-                    .is_some_and(|queued_at| queued_at.elapsed() >= timeout)
+                    .is_some_and(|queued_at| queued_at.elapsed() >= SEQUENCE_WRITE_TIMEOUT)
                 {
                     error!(
                         path = %capture.path.display(),
-                        timeout_s = timeout.as_secs_f64(),
+                        timeout_s = SEQUENCE_WRITE_TIMEOUT.as_secs_f64(),
                         "timed out waiting for sequential screenshot write"
                     );
                     sequence.state = ScreenshotSequenceState::Done;

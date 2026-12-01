@@ -1666,7 +1666,6 @@ def build_powered(
     )
     # Look aft from above the grid fins, with the two near-side fins framing
     # the booster. Roll the image so their steering motion reads left/right.
-    # The local preview shares the scene's particles and terrain.
     world.sensor_camera(
         entity=booster,
         name="ir_cam",
@@ -1680,12 +1679,10 @@ def build_powered(
         fps=20.0,
         cinematic=True,
         render_local=True,
-        effect="thermal",
+        effect="lwir",
         effect_params={
             "palette": "white_hot",
-            # Preserve the shaded fin's lattice instead of clipping it to black.
-            "contrast": 0.85,
-            "noise_sigma": 0.003,
+            "agc": {"mode": "auto"},
         },
     )
     effectors = gravity_and_frame_forces | apply_body_wrenches

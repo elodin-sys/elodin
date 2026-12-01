@@ -133,11 +133,8 @@ fn sensor_camera_rgba_msg_log_exports_to_mp4() {
     let stream = &manifest["streams"][0];
     assert_eq!(stream["message_name"], camera.camera_name);
     assert_eq!(stream["output_file"], "drone.fpv.mp4");
-    assert_eq!(stream["frame_count"], 5);
-    assert_eq!(stream["first_timestamp_us"], 1_000_000);
-    assert_eq!(stream["last_timestamp_us"], 1_133_332);
     assert_eq!(
-        stream["source_timestamp_us"],
+        stream["frame_timestamps_us"],
         serde_json::json!([1_000_000, 1_033_333, 1_066_666, 1_099_999, 1_133_332])
     );
     assert_eq!(stream["source_frame_count"], 5);
@@ -299,15 +296,12 @@ fn sensor_camera_h264_skips_leading_non_idr_after_trim() {
     )
     .expect("parse timestamp manifest");
     let stream = &manifest["streams"][0];
-    assert_eq!(stream["frame_count"], 5);
     assert_eq!(stream["source_frame_count"], 6);
     assert_eq!(stream["skipped_leading_frames"], 1);
     assert_eq!(stream["skipped_malformed_frames"], 0);
     assert_eq!(stream["skipped_missing_frames"], 0);
-    assert_eq!(stream["first_timestamp_us"], 1_016_667);
-    assert_eq!(stream["last_timestamp_us"], 1_083_335);
     assert_eq!(
-        stream["source_timestamp_us"],
+        stream["frame_timestamps_us"],
         serde_json::json!([1_016_667, 1_033_334, 1_050_001, 1_066_668, 1_083_335])
     );
 }

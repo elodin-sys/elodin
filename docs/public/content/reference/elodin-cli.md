@@ -1223,10 +1223,10 @@ For H.264 streams, resolution and frame rate are read from the SPS in the first 
 
 The output directory also contains `video-timestamps.json`. Its
 `ElodinVideoTimestampManifestV1` records the exact database timestamp of every
-frame actually written to each MP4, together with the source and exported frame
-counts and any skipped leading, malformed, or missing frames. This sidecar is
-the authoritative way to preserve absolute database time because MP4 playback
-timestamps are normalized to the beginning of each exported file.
+frame actually written to each MP4 (`frame_timestamps_us`), together with the
+source frame count and any skipped leading, malformed, or missing frames. This
+sidecar is the authoritative way to preserve absolute database time because MP4
+playback timestamps are normalized to the beginning of each exported file.
 
 ###### **Example**
 

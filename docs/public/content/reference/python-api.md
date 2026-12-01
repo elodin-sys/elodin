@@ -91,7 +91,7 @@ The Elodin simulation world.
 
 - `thermal_tag(entity, temperature_c, emissivity=1.0)` -> None
 
-    Assign an apparent LWIR surface temperature to an entity's rendered mesh. LWIR sensor cameras render tagged entities through a temperature mask, allowing an object's thermal polarity to differ from its visible color.
+    Assign an apparent LWIR surface temperature to an entity's rendered mesh, allowing an object's thermal polarity to differ from its visible color. `lwir` sensor cameras blend the tagged temperature over the scene temperature by `emissivity`: at `1.0` it replaces the scene temperature, and at `0.0` the tag is invisible. Tagged meshes are occluded by ordinary scene geometry.
     - `entity` : [elodin.EntityId], the entity whose `object_3d` visual is tagged.
     - `temperature_c` : `float`, apparent surface temperature in degrees Celsius.
     - `emissivity` : `float`, value from `0.0` to `1.0`. Defaults to `1.0`.

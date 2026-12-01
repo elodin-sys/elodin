@@ -1753,7 +1753,8 @@ pub struct Thruster {
 }
 
 /// Apparent-temperature profile for thermally rendered thruster particles.
-#[derive(Debug, Serialize, Clone, Copy, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(try_from = "ThrusterThermalRepr")]
 pub struct ThrusterThermal {
     /// Apparent temperature at particle birth, in degrees Celsius.
     pub temperature_c: f32,
@@ -1803,23 +1804,20 @@ impl ThrusterThermal {
     }
 }
 
-impl<'de> Deserialize<'de> for ThrusterThermal {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Repr {
-            temperature_c: f32,
-            #[serde(default)]
-            end_temperature_c: Option<f32>,
-            #[serde(default = "default_thermal_emissivity")]
-            emissivity: f32,
-        }
+#[derive(Deserialize)]
+struct ThrusterThermalRepr {
+    temperature_c: f32,
+    #[serde(default)]
+    end_temperature_c: Option<f32>,
+    #[serde(default = "default_thermal_emissivity")]
+    emissivity: f32,
+}
 
-        let repr = Repr::deserialize(deserializer)?;
+impl TryFrom<ThrusterThermalRepr> for ThrusterThermal {
+    type Error = &'static str;
+
+    fn try_from(repr: ThrusterThermalRepr) -> Result<Self, Self::Error> {
         Self::new(repr.temperature_c, repr.end_temperature_c, repr.emissivity)
-            .map_err(de::Error::custom)
     }
 }
 

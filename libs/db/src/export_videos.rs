@@ -43,41 +43,12 @@ struct VideoTimestampManifest {
 struct VideoTimestampStream {
     message_name: String,
     output_file: String,
-    frame_count: usize,
-    first_timestamp_us: i64,
-    last_timestamp_us: i64,
-    source_timestamp_us: Vec<i64>,
+    /// Database timestamp of each frame written to the MP4, in file order.
+    frame_timestamps_us: Vec<i64>,
     source_frame_count: usize,
     skipped_leading_frames: usize,
     skipped_malformed_frames: usize,
     skipped_missing_frames: usize,
-}
-
-impl VideoTimestampStream {
-    fn new(
-        message_name: &str,
-        output_file: String,
-        source_timestamp_us: Vec<i64>,
-        source_frame_count: usize,
-        skipped_leading_frames: usize,
-        skipped_malformed_frames: usize,
-        skipped_missing_frames: usize,
-    ) -> Self {
-        let first_timestamp_us = source_timestamp_us[0];
-        let last_timestamp_us = source_timestamp_us[source_timestamp_us.len() - 1];
-        Self {
-            message_name: message_name.to_string(),
-            output_file,
-            frame_count: source_timestamp_us.len(),
-            first_timestamp_us,
-            last_timestamp_us,
-            source_timestamp_us,
-            source_frame_count,
-            skipped_leading_frames,
-            skipped_malformed_frames,
-            skipped_missing_frames,
-        }
-    }
 }
 
 fn write_timestamp_manifest(
@@ -374,15 +345,15 @@ fn export_one_h264(
         written,
         fps
     );
-    Ok(Some(VideoTimestampStream::new(
-        name,
+    Ok(Some(VideoTimestampStream {
+        message_name: name.to_string(),
         output_file,
-        encoded_timestamps,
-        timestamps.len(),
+        frame_timestamps_us: encoded_timestamps,
+        source_frame_count: timestamps.len(),
         skipped_leading_frames,
-        0,
+        skipped_malformed_frames: 0,
         skipped_missing_frames,
-    )))
+    }))
 }
 
 /// Export a raw RGBA sensor-camera message log by encoding it to H.264 first.
@@ -478,15 +449,15 @@ fn export_one_sensor(
         encoded_count,
         f64::from(fps)
     );
-    Ok(Some(VideoTimestampStream::new(
-        name,
+    Ok(Some(VideoTimestampStream {
+        message_name: name.to_string(),
         output_file,
-        encoded_timestamps,
-        timestamps.len(),
-        0,
-        skipped_count,
+        frame_timestamps_us: encoded_timestamps,
+        source_frame_count: timestamps.len(),
+        skipped_leading_frames: 0,
+        skipped_malformed_frames: skipped_count,
         skipped_missing_frames,
-    )))
+    }))
 }
 
 fn export_one(
