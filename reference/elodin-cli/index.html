@@ -1070,6 +1070,11 @@ plans control their own addresses.</p>
 <p>Default value: <code>[::]:2240</code></p>
 </li>
 <li>
+<p><code>--read-only</code> — Open an existing database directory read-only and reject
+client writes. Time-series files are mapped read-only. Asset ingest and HTTP
+asset uploads are disabled. Requires a database directory.</p>
+</li>
+<li>
 <p><code>--schematic &lt;PATH&gt;</code> — Open this schematic after connecting. Accepts a
 <code>.kdl</code> file or a Python script that defines <code>build() -&gt; elodin.ui.Schematic</code>.
 Relative paths are resolved from the current directory, then from a
@@ -1085,7 +1090,8 @@ advances, simulating a live session.</p>
 </ul>
 <pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> editor</span><span style="color: light-dark(#2AA198, #2AA198);"> dbs/apollo</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-replay</span></span>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> editor</span><span style="color: light-dark(#2AA198, #2AA198);"> dbs/apollo</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-schematic</span><span style="color: light-dark(#2AA198, #2AA198);"> schematics/review.kdl</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> editor</span><span style="color: light-dark(#2AA198, #2AA198);"> dbs/apollo</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-schematic</span><span style="color: light-dark(#2AA198, #2AA198);"> assets/schematics/main.py</span></span></code></pre><h6 id="environment"><strong>Environment</strong></h6>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> editor</span><span style="color: light-dark(#2AA198, #2AA198);"> dbs/apollo</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-schematic</span><span style="color: light-dark(#2AA198, #2AA198);"> assets/schematics/main.py</span></span>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> editor</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-read-only</span><span style="color: light-dark(#2AA198, #2AA198);"> dbs/apollo</span></span></code></pre><h6 id="environment"><strong>Environment</strong></h6>
 <ul>
 <li><code>BLOCKADE_API_KEY</code> — Optional. Enables Skybox AI generation from the command palette
 (<code>Skybox...</code> → <code>Generate Skybox...</code>). Existing cached skyboxes and KDL <code>skybox name="..."</code>
@@ -1109,8 +1115,14 @@ generated into <code>$ELODIN_ASSETS/skyboxes</code>; otherwise <code>./assets/sk
 </ul>
 <h6 id="options-2"><strong>Options</strong></h6>
 <ul>
-<li><code>--addr &lt;ADDR&gt;</code> — Address to use when launching a Python simulation or
-serving a database directory. Default: <code>[::]:2240</code>.</li>
+<li>
+<p><code>--addr &lt;ADDR&gt;</code> — Address to use when launching a Python simulation or
+serving a database directory. Default: <code>[::]:2240</code>.</p>
+</li>
+<li>
+<p><code>--read-only</code> — Serve an existing database directory read-only. Same rules as
+<code>elodin editor --read-only</code>.</p>
+</li>
 </ul>
 <p>For campaigns, use <code>elodin monte-carlo run</code> (below).</p>
 <h2 id="elodin-monte-carlo"><code>elodin monte-carlo</code></h2>
