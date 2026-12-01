@@ -24,7 +24,8 @@
 //!
 //! Sequence mode warms terrain while held at the recording start, then plays
 //! forward once. It pauses only long enough to write each image, preserving
-//! time-dependent effects such as particle trails between captures.
+//! time-dependent effects such as particle trails between captures. A capture
+//! past a recording end that stops advancing for 30 s exits with an error.
 //!
 //! Bevy's screenshot readback is asynchronous: the PNG appears a few frames
 //! after the request, so we wait for the file to exist before exiting —
@@ -46,6 +47,7 @@ use crate::ui::tiles::{TileState, WindowState};
 use crate::ui::timeline::{AutoFollowLatestState, LatestFollow};
 
 const SEQUENCE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const SEQUENCE_RECORDING_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct EnvScreenshotPlugin;
 
@@ -104,6 +106,8 @@ struct ScreenshotSequence {
     index: usize,
     state: ScreenshotSequenceState,
     queued_at: Option<Instant>,
+    /// Recording end while the current capture lies past it, and when it was first seen.
+    recording_end: Option<(Timestamp, Instant)>,
 }
 
 impl ScreenshotSequence {
@@ -131,6 +135,7 @@ impl ScreenshotSequence {
             index: 0,
             state: ScreenshotSequenceState::Warming,
             queued_at: None,
+            recording_end: None,
         }
     }
 
@@ -300,20 +305,36 @@ fn stage_screenshot_sequence(
             }
         }
         ScreenshotSequenceState::Playing => {
-            let Some(capture) = sequence.current() else {
+            let Some(time_s) = sequence.current().map(|capture| capture.time_s) else {
                 sequence.state = ScreenshotSequenceState::Done;
                 return;
             };
             // Unclamped: `seek_target` clamps to `latest`, which would capture
             // early while the recording is still shorter than `time_s`.
-            let target = Timestamp(earliest.0.0.saturating_add((capture.time_s * 1e6) as i64));
+            let target = Timestamp(earliest.0.0.saturating_add((time_s * 1e6) as i64));
             if latest.0 >= target && current.0 >= target {
                 current.0 = target;
+                sequence.recording_end = None;
                 // Particle simulation advances in `First`, before the editor
                 // playhead advances in `Update`. Keep playback live for one
                 // more frame so effects consume this exact target timestamp.
                 sequence.state = ScreenshotSequenceState::CatchingUp;
-            } else if let Some(paused) = playback.paused.as_mut() {
+                return;
+            }
+            if latest.0 < target
+                && recording_ended(&mut sequence.recording_end, latest.0, Instant::now())
+            {
+                error!(
+                    time_s,
+                    recording_s = (latest.0.0 - earliest.0.0) as f64 * 1e-6,
+                    timeout_s = SEQUENCE_RECORDING_TIMEOUT.as_secs_f64(),
+                    "recording stopped before sequential screenshot time"
+                );
+                sequence.state = ScreenshotSequenceState::Done;
+                exit.write(AppExit::error());
+                return;
+            }
+            if let Some(paused) = playback.paused.as_mut() {
                 paused.0 = false;
             }
         }
@@ -346,6 +367,23 @@ fn stage_screenshot_sequence(
             };
         }
         ScreenshotSequenceState::Done => {}
+    }
+}
+
+/// True once the recording end has held at `latest` for `SEQUENCE_RECORDING_TIMEOUT`.
+fn recording_ended(
+    end: &mut Option<(Timestamp, Instant)>,
+    latest: Timestamp,
+    now: Instant,
+) -> bool {
+    match *end {
+        Some((seen, since)) if seen == latest => {
+            now.duration_since(since) >= SEQUENCE_RECORDING_TIMEOUT
+        }
+        _ => {
+            *end = Some((latest, now));
+            false
+        }
     }
 }
 
@@ -510,11 +548,32 @@ fn capture_screenshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{ScreenshotSequenceCapture, seek_target, select_tab, validate_screenshot_sequence};
+    use super::{
+        SEQUENCE_RECORDING_TIMEOUT, ScreenshotSequenceCapture, recording_ended, seek_target,
+        select_tab, validate_screenshot_sequence,
+    };
     use crate::ui::tiles::TileState;
     use egui_tiles::{Container, Linear, LinearDir, Tile};
     use impeller::types::Timestamp;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_recording_end_that_stops_advancing_times_out() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let timeout = SEQUENCE_RECORDING_TIMEOUT.as_secs();
+        let mut end = None;
+        assert!(!recording_ended(&mut end, Timestamp(10), start));
+        assert!(!recording_ended(&mut end, Timestamp(10), at(timeout - 1)));
+        assert!(!recording_ended(&mut end, Timestamp(20), at(timeout)));
+        assert!(!recording_ended(
+            &mut end,
+            Timestamp(20),
+            at(2 * timeout - 1)
+        ));
+        assert!(recording_ended(&mut end, Timestamp(20), at(2 * timeout)));
+    }
 
     #[test]
     fn the_seek_waits_for_the_recording_and_stays_inside_it() {
