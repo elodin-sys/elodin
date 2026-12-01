@@ -248,6 +248,13 @@ def _finished(run: str) -> bool:
     return os.path.exists(os.path.join(run, "final_eval.json"))
 
 
+def _run_dirs(d: str) -> list[str]:
+    if all(os.path.exists(os.path.join(d, f)) for f in ("policy.npz", "config.json")):
+        return [os.path.normpath(d)]
+    runs = [os.path.join(d, name) for name in sorted(os.listdir(d))]
+    return [run for run in runs if os.path.isdir(run) and _finished(run)]
+
+
 def discover(runs: ty.Sequence[str], baselines, baseline_estimator: str, only=None) -> list:
     out = []
     for b in baselines:
@@ -263,10 +270,8 @@ def discover(runs: ty.Sequence[str], baselines, baseline_estimator: str, only=No
             }
         )
     for d in runs:
-        for name in sorted(os.listdir(d)):
-            run = os.path.join(d, name)
-            if not os.path.isdir(run) or not _finished(run):
-                continue
+        for run in _run_dirs(d):
+            name = os.path.basename(run)
             with open(os.path.join(run, "config.json")) as f:
                 config = json.load(f)
             out.append(
@@ -1552,7 +1557,7 @@ def plots(s: Suite):
     if "e1" in r:
         rows = r["e1"]["rows"]
         ids = [c["id"] for c in ctrls if c["id"] in rows]
-        fig, ax = plt.subplots(figsize=(max(6.0, 0.9 * len(ids) + 2), 4.2))
+        fig, ax = plt.subplots(figsize=(np.clip(0.9 * len(ids) + 2, 6.0, 10.0), 4.2))
         width = 0.26
         for j, (dr, th) in enumerate(SCALES):
             x = np.arange(len(ids)) + (j - 1) * width
@@ -1652,8 +1657,11 @@ def plots(s: Suite):
         made.append(_save(fig, s, "e4_unseen.png"))
     groups = list(dict.fromkeys(c["group"] for c in s.policies))
     if groups:
-        fig, axes = plt.subplots(1, len(groups), figsize=(4.6 * len(groups), 3.8), squeeze=False)
-        for ax, g in zip(axes[0], groups):
+        ncols, nrows = min(len(groups), 3), -(-len(groups) // 3)
+        fig, axes = plt.subplots(nrows, ncols, figsize=(3.4 * ncols, 3.3 * nrows), squeeze=False)
+        for ax in axes.flat[len(groups) :]:
+            ax.set_visible(False)
+        for ax, g in zip(axes.flat, groups):
             # in-training evals run at the config's own DR scale: dr 0 for the no-DR ablation
             no_dr = _trained_without_dr(next(c for c in s.policies if c["group"] == g))
             for c in [c for c in s.policies if c["group"] == g]:
@@ -1905,7 +1913,9 @@ def parse_args(argv=None) -> argparse.Namespace:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument("sections", nargs="+", help="all or any of " + ", ".join(SECTIONS))
-    p.add_argument("--runs", nargs="+", required=True, help="directories of RUN/policy.npz")
+    p.add_argument(
+        "--runs", nargs="+", required=True, help="directories of RUN/policy.npz, or RUN directories"
+    )
     p.add_argument("--out", default=os.path.join(HERE, "results"))
     p.add_argument("--quick", action="store_true", help="small smoke version (tests)")
     p.add_argument("--devices", type=int, default=8)

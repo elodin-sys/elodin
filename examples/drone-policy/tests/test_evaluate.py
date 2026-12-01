@@ -187,6 +187,12 @@ def test_discover_and_track_a_rows(tmp_path):
     assert ids == ["b0-dr", "a_s0", "d_s0"]
     only = EV.discover([str(tmp_path)], ["b0-dr", "b1-dr"], "mekf6", ["b1-*", "d_*"])
     assert [c["id"] for c in only] == ["b1-dr", "d_s0"]
+    run = EV.discover([str(tmp_path / "c_s0") + os.sep], ["b0-dr"], "mekf6")
+    assert [c["id"] for c in run] == ["b0-dr", "c_s0"]
+    shipped = EV.discover([os.path.join(HERE, "policy")], [], "mekf6")
+    assert [(c["id"], c["estimator"], c["group"]) for c in shipped] == [
+        ("policy", "mekf6", "policy")
+    ]
     row = {"run": "S-A2_s0@mekf6", "checkpoint": "S-A2_s0", "estimator": "truth"}
     row.update(eval_estimator="mekf6", final_eval=[{"dr": 1.0}])
     own = {"run": "S-A2_s0", "estimator": "truth", "eval_estimator": "truth", "final_eval": []}
@@ -235,6 +241,20 @@ def test_quick_suite_end_to_end(tmp_path):
     assert (out / "summary.md").exists()
     with np.load(out / "heldout_episodes.npz") as ep:
         assert ep["q_s0|1,1|success"].shape == (EV.QUICK.heldout,)
+
+
+def test_shipped_policy_e1(tmp_path):
+    out = tmp_path / "results"
+    cmd = [sys.executable, "evaluate.py", "e1", "--quick", "--devices", "1"]
+    cmd += ["--runs", os.path.join(HERE, "policy"), "--out", str(out), "--baselines", "b0-dr"]
+    env = {k: v for k, v in os.environ.items() if k != "XLA_FLAGS"}
+    res = subprocess.run(cmd, check=False, cwd=HERE, env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    with open(out / "results.json") as f:
+        r = json.load(f)
+    assert set(r["e1"]["rows"]) == {"policy", "b0-dr"}
+    assert r["e1"]["rows"]["policy"][0]["episodes"] == EV.QUICK.heldout
+    assert r["e1"]["final_eval_check"] == {"policy": None}
 
 
 def test_numpy_export_matches_forward(policies):

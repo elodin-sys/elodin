@@ -9,21 +9,41 @@ measure: an in-graph MEKF attitude estimate, the gyro, and a VIO-style position 
 The baseline is a cascade whose gains were tuned by random search under the same randomization.
 Everything here is simulation; nothing has flown.
 
+Tested on main at f2c307d0 (elodin 0.21.1 plus a version bump and PyPI docs), where
+`pytest examples/drone-policy/tests --runslow` passes 120 tests.
+
+## Run
+
+From the repository root:
+
+```sh
+DRONE_N=4 elodin editor examples/drone-policy/main.py
+pytest examples/drone-policy/tests
+```
+
+The editor flies 4 thrown drones with the shipped policy in [policy/](policy) (S-main8k seed 2) on
+Cranelift. [main.py](main.py)'s docstring lists the other `DRONE_*` settings, such as
+`DRONE_POLICY` for a baseline or another run, and `ELODIN_BACKEND=jax-cpu` runs the same world on
+JAX. `pytest --runslow` adds the evaluation suite and the long parity runs.
+
 ## Results
 
 4096 held-out episodes per scale, deterministic, with the same reset keys for every row, so
 controller differences are paired per episode. (1, 1) is full DR and throws; (0, 1) is the nominal
-plant with full throws. Full tables: [results/summary.md](results/summary.md) and
-[results/results.json](results/results.json).
+plant with full throws. [Reproduce](#reproduce) has the commands.
 
 The checkpoints and B0 gains are the originals from 806b077: trained and tuned before `six_dof`
 had the gyroscopic term ([#931](https://github.com/elodin-sys/elodin/pull/931)), before
-`drone_init` clipped Izz, and with a 101-step success window (now exactly the last 100). Every
-number here is flown on main plus [#944](https://github.com/elodin-sys/elodin/pull/944),
-except where marked 806b077. They were not retrained: on 806b077, an eval-only effect equal to
-the gyroscopic term changed full-DR success by 0.000 to 0.018 on 1024 episodes (S-main8k 0.840 to
-0.836, the shipped seed 0.854 both times, B0-DR 0.746 to 0.741), and retraining PPO without
-re-tuning B0 would tilt the comparison.
+`drone_init` clipped Izz, and with a 101-step success window (now exactly the last 100). They were
+not retrained: on 806b077, an eval-only effect equal to the gyroscopic term changed full-DR success
+by 0.000 to 0.018 on 1024 episodes (S-main8k 0.840 to 0.836, the shipped seed 0.854 both times,
+B0-DR 0.746 to 0.741), and retraining PPO without re-tuning B0 would tilt the comparison.
+
+Results, Ablations and Robustness are flown on main at 7bfa4493 plus
+[#944](https://github.com/elodin-sys/elodin/pull/944), both in 0.21.0, except where marked 806b077.
+On main at f2c307d0 the shipped seed and the three baselines give the same values in the table and
+in E2 and E4, and every run gives the same values on the seed-31337 episodes. Deploy is measured
+on f2c307d0.
 
 | controller | success at (1, 1) | crashed | vs B0-DR, paired | (0.5, 1) | (0, 1) |
 | --- | --- | --- | --- | --- | --- |
@@ -51,12 +71,11 @@ Crashed means terminated at (1, 1): the drone fell too low or flew too far.
 - The 4000-iteration recipe's learning rate and iteration count, the residual variant and the
   shipped seed were chosen on these seed-20011 episodes (B0-DR's gains on separate ones). On 4096
   fresh episodes (seed 31337) that played no part in any choice, the policy scores 0.822 against
-  0.727, a gap of 0.096 [0.024, 0.167], and the selected runs' gaps moved by -0.007 to +0.007,
-  within episode noise ([results/replicate_seed31337](results/replicate_seed31337/summary.md)).
-  The shipped seed, best of three here, is a near-tie with seed 0 (7 more successes of 4096) and
-  scores 0.840 on the fresh episodes.
+  0.727, a gap of 0.096 [0.024, 0.167], and every config's seed-mean gap moved by -0.007 to
+  +0.003 at the three scales, within episode noise. The shipped seed, best of three here, is a
+  near-tie with seed 0 (7 more successes of 4096) and scores 0.840 on the fresh episodes.
 
-![Held-out success per run at the three scales](results/heldout_bars.png)
+![Held-out success per run at the three scales](docs/heldout.png)
 
 ## Observations and actions
 
@@ -71,28 +90,28 @@ body-rate setpoints (times 3, 3 and 1.5 rad/s) and a collective of 0.689509 + 0.
 [0.1, 1.0]. A rate PID and the examples/drone mixer close the loop at 300 Hz, with rate gains
 scaled per axis by U(0.8, 1.25).
 
-## What the ablations show
+## Ablations
 
-S-A1 and S-A2 each change one setting of S-main, the same recipe at 4000 iterations (0.695 at
-(1, 1), seed SD 0.043). S-A1 and two S-A2 seeds were still improving at 4000, so these compare at
-that budget, and per-seed paired differences are given because three seeds make wide intervals.
+S-main is the S-main8k recipe at 4000 iterations (0.695 at (1, 1), seed SD 0.043). S-A1 and S-A2
+each change one of its settings. S-A1 and two S-A2 seeds were still improving at 4000, so these
+compare at that budget. Per-seed paired differences are given because three seeds make wide
+intervals.
 
 - **DR.** Trained on the nominal plant (S-A1, throws still random), the policy reaches 0.432 at
   (1, 1), 0.263 below S-main [0.044, 0.481], or 0.364, 0.215 and 0.209 per seed. Every seed is
   also worse on the nominal plant it trained on, by 0.031 to 0.077.
-- **Estimator in the loop.** S-A2 trains on true attitude. Flown on mekf6, which is what the
-  vehicle has, it reaches 0.320 (seeds 0.477, 0.292, 0.190), 0.215 to 0.548 below S-main per seed.
-  Swapping its observations from truth to mekf6 alone costs 0.091 [0.026, 0.156] at (1, 1) and about
-  0.3 at the lower scales; flown on truth, its training input, S-A2 also trails S-main (0.411
-  against 0.695), so not all of its gap is the estimator. Conversely, S-main8k flown on true
-  attitude gains 0.029 [0.018, 0.039] at (1, 1), 0.013 [0.001, 0.024] at (0.5, 1) and 0.010
-  [-0.007, +0.027] on the nominal plant: what estimator error costs it in sim.
+- **Estimator in the loop.** S-A2 trains on true attitude. Flown on mekf6 it reaches 0.320 (seeds
+  0.477, 0.292, 0.190), 0.215 to 0.548 below S-main per seed. Swapping its observations from truth
+  to mekf6 alone costs 0.091 [0.026, 0.156] at (1, 1) and about 0.3 at the lower scales. Flown on
+  truth, S-A2 still trails S-main (0.411 against 0.695), so not all of its gap is the estimator.
+  S-main8k flown on true attitude gains 0.029 [0.018, 0.039] at (1, 1), 0.013 [0.001, 0.024] at
+  (0.5, 1) and 0.010 [-0.007, +0.027] on the nominal plant: what estimator error costs it in sim.
 - **Budget.** 8000 iterations, with the learning-rate decay stretched to match, took S-main from
   0.695 to 0.825: +0.131 [0.069, 0.192] paired, 0.102 to 0.147 per seed, +0.124 on fresh episodes.
   Iterations and schedule changed together, and the curves below still creep up at 8000.
 - **Residual.** A residual over B0-DR trained for 1500 iterations (R-main) did not improve on it:
   0.686, or -0.040 [-0.118, +0.038]. A 3000-iteration single-seed variant scored lower (0.677 on
-  806b077). R-main had 49M env steps against S-main8k's 262M, and different hyperparameters, so it
+  806b077). R-main had 49M env steps against S-main8k's 262M and different hyperparameters, so it
   says nothing about residual against from-scratch training.
 - **Not in the table.** A single seed with a 4x in-tolerance reward weight scored 0.851 at (1, 1)
   but crashed 1.6 times as often (5.5% against 3.4%) and trailed the 3-seed mean at the lower
@@ -100,11 +119,11 @@ that budget, and per-seed paired differences are given because three seeds make 
   initialization, 1500 iterations) reached 0.006 on a 2048-episode check on 806b077; too much
   changed after it to blame the reward.
 
-![In-training success per config on 806b077, 1024 episodes per point](results/learning_curves.png)
+![In-training success per config on 806b077, 1024 episodes per point](docs/learning_curves.png)
 
 ## Robustness
 
-E2 and E4 run at full DR on the first 1024 held-out episodes (B0-DR scores 0.741 there), and the
+E2 and E4 run at full DR on the first 1024 held-out episodes (B0-DR scores 0.741 there). The
 S-main8k numbers are seed means.
 
 - **E2, one parameter past its training range.** At 6 ticks (20 ms) of extra action delay, against
@@ -119,52 +138,94 @@ S-main8k numbers are seed means.
   against 0.314 (seeds 0.242 to 0.320; B1-DR 0.348). All four at once: S-main8k 0.135, B0-DR
   0.131, B1-DR 0.175.
 
-![E2: one randomized parameter pushed past its training range](results/e2_ood.png)
+![E2: one randomized parameter pushed past its training range](docs/ood.png)
 
-![E4: four parameters past their training ranges, alone and together](results/e4_unseen.png)
+![E4: four parameters past their training ranges, alone and together](docs/unseen.png)
 
-## Deploy inside Elodin
+## Deploy
 
 [policy_system.py](policy_system.py) runs a policy as an `el.System` at the head of the 300 Hz
 chain, acting on the first of every 3 ticks like the training env. [main.py](main.py) flies N
-thrown drones with the shipped policy in [policy/](policy) (S-main8k seed 2), on Cranelift unless
-`DRONE_BACKEND=jax-cpu`. Sim-to-sim parity against the JAX training env and the speed of both
-backends (results.json `e6`):
+thrown drones with the shipped policy, on Cranelift unless `ELODIN_BACKEND=jax-cpu`. Sim-to-sim
+parity against the JAX training env (`evaluate.py e6`):
 
 - 1 drone on Cranelift: max position difference 1.4e-5 m over 300 ticks. Over 256 held-out
   episodes of 1500 ticks, success and crash labels agree on 256 of 256 (226 successes each side),
   and the max position difference has median 8.9e-7 m, p90 3.3e-4 m and max 4.3e-3 m.
 - 16 drones in one Cranelift world against 16 vectorized env episodes: 16 of 16 labels agree,
-  median 1.2e-6 m. The same world on jax-cpu stays within 8.0e-5 m of the Cranelift run.
-- `bench.py --world 1,16 --ticks 1500`, median 3-tick step: 1 drone takes 0.030 ms on Cranelift
-  (334x real time) and 1.30 ms on jax-cpu (7.7x), 43x faster on Cranelift. 16 drones take 12.1 ms
-  on Cranelift (0.83x real time) and 1.41 ms on jax-cpu (7.1x), 8.6x faster on jax-cpu.
+  median 1.2e-6 m. The same world on jax-cpu stays within 7.4e-5 m of the Cranelift run.
 
-Cranelift's step time jumps 44x from 1 drone to 2, then about doubles with each doubling (0.03,
-1.33, 2.66, 5.44 and 12.43 ms at 1, 2, 4, 8 and 16 drones, 300 ticks each), while jax-cpu stays at
-1.33 to 1.47 ms, so the two are level at 2 drones and jax-cpu is ahead from 4 up. In a profiled run
-(`ELODIN_CRANELIFT_DEBUG_DIR`, slower per tick than the bench), about half of each multi-drone
-tick is one pointer-ABI function, `mekf6_update` over the [N, 6, 6] covariance: 328 µs per tick at
-2 drones and 2.33 ms at 16, where one drone's whole tick takes about 10 µs. That is a backend
-performance gap this example does not fix; until it closes, set `DRONE_BACKEND=jax-cpu` for 4 or
-more drones.
+Speed with `bench.py --world 1,2,4,8,16 --ticks 1500`: median 3-tick step (10 ms of flight) as
+elodin's profiler times it, without elodin-db commits, median of 3 runs started at a 1-min load
+average under 2.
+
+| drones | 1 | 2 | 4 | 8 | 16 |
+| --- | --- | --- | --- | --- | --- |
+| Cranelift | 0.021 ms | 0.039 ms | 0.072 ms | 0.23 ms | 0.64 ms |
+| jax-cpu | 1.42 ms | 1.51 ms | 1.47 ms | 1.51 ms | 1.65 ms |
+
+1 drone runs at 467x real time on Cranelift, 66x faster than on jax-cpu, and 16 drones at 15.6x
+real time, 2.6x faster. With the elodin-db commits, Cranelift runs at 361x and 12.5x real time.
+Across the 3 runs, jax-cpu moved by up to 21% at one count and Cranelift by up to 10%.
+
+`mekf6_update` and the policy run under `el.map_seq`, and the policy's forward pass sits in a
+`lax.cond`. On Cranelift, `el.map_seq` compiles each function once and calls it per drone, and the
+`lax.cond` skips the forward pass on the 2 of 3 ticks where the policy holds its action. With
+`el.map` swapped in for `el.map_seq` in both systems, Cranelift is 1.6 to 1.8x slower per step
+from 16 to 224 drones (224 with a 64 MB stack), and from 160 drones `el.map` crashes `Exec.run`
+with the default 8 MB stack. On JAX, `el.map_seq` is a `lax.scan` over the drones, and on jax-cpu
+the two tie. jax-gpu is not measured.
+
+Past 16 drones (600 ticks, median of 4 runs, 1-min load under 5, DB on /dev/shm through a copy
+of bench.py's `world_worker` that is not in this PR), Cranelift takes 1.32, 2.46, 6.94 and 8.2 ms
+per step at 32, 64, 128 and 224 drones (224 with a 64 MB stack), and jax-cpu 2.02, 2.61, 4.01 and
+5.75 ms. Cranelift leads up to 32 drones, the two are level at 64, and jax-cpu leads from 128.
+
+One world tops out at about 230 drones: elodin-db reserves 8 GiB of address space per log, 70 logs
+per drone here, so 240 drones fail in `World.build` with `db Cannot allocate memory (os error 12)`.
 
 `evaluate.NumpyPolicy` runs the exported policy with numpy alone. It matches the JAX float64
-forward to 1.0e-15 (1.7e-15 at worst over 16 policies) in a median 6.00 µs per call (p99 9.6 µs),
-timed on the x86 workstation without elodin-db I/O, with a 1-min load average of 18 to 23.
-Training throughput (`e10`): 453,230 env steps/s in a 1024-env rollout, 75.5 simulated flight
-hours per wall minute; in the original runs on 806b077, S-main8k's PPO loop ran at 120k to 130k
-steps/s with two runs sharing the machine.
+forward to 1.0e-15 (1.7e-15 at worst over 16 policies on 7bfa4493 plus #944) in a median 5.8 µs
+per call (p99 10.7 µs), timed on the x86 workstation without elodin-db I/O (`evaluate.py e8` alone,
+1-min load average 0.51). Training throughput (`evaluate.py e10` alone, load 0.40):
+476,897 env steps/s in a 1024-env rollout, 79.5 simulated flight hours per wall minute; in the
+original runs on 806b077, S-main8k's PPO loop ran at 120k to 130k steps/s with two runs sharing the
+machine.
 
 ## Reproduce
 
-One 32-core x86 machine, 8 XLA host devices per job, run from the repository root. The numbers
-above used an editable elodin at main 7bfa4493 plus
-[#944](https://github.com/elodin-sys/elodin/pull/944); the released 0.20.0 predates #931,
-#936 and #938, and env.py needs `JaxSim.step_fn` from #936, so training and evaluation do not run
-on it. The checkpoints and training times are from the original runs on 806b077; train.py on main
-trains with the gyroscopic term and the Izz clip, so the training commands below give new
-checkpoints, not the evaluated ones.
+One 16-core (32-thread) x86 machine under WSL2, 8 XLA host devices per job, run from the
+repository root. Times are on main at f2c307d0, started at a 1-min load average under 2, unless
+marked. `evaluate.py` writes `results.json`, `summary.md` (every table) and the figures to its
+`--out` directory, by default `examples/drone-policy/results/`. Training runs go to
+`examples/drone-policy/runs/` unless `--out` says otherwise. Both are git-ignored. The figures above
+are level 3's plots on 7bfa4493 plus #944, renamed into `docs/` and quantized to 256 colors.
+
+**1. The shipped policy, no training (62 s).** The shipped seed and the three baselines on the
+4096 held-out episodes at the three scales: rows 2 to 5 of the table. The policy's id is its
+folder name, `policy`.
+
+```sh
+python examples/drone-policy/evaluate.py e1 --runs examples/drone-policy/policy \
+    --out examples/drone-policy/results/shipped
+```
+
+**2. The full suite on the shipped policy (18 min).** Every section for the same controllers:
+E2 and E4, deploy parity and the backend bench (E6), the numpy export (E8), throughput (E10) and
+the figures. Seed means, ablations and learning curves need the training runs of level 3. E6
+takes 862 of the 1098 s, mostly building worlds. Each world gets a new elodin-db in a temporary
+directory that is kept. The 256 one-drone worlds take a median 2.37 s each from `build_world` to a
+built Exec, and the three before them 1.0 to 1.3 s. The kept DBs filling the page cache are the
+likely cause (inferred).
+
+```sh
+python examples/drone-policy/evaluate.py all --runs examples/drone-policy/policy \
+    --out examples/drone-policy/results/shipped
+```
+
+**3. Training, then every number.** train.py on main trains with the gyroscopic term and the Izz
+clip, so these give new checkpoints, not the evaluated ones. Training times are from the original
+runs on 806b077.
 
 ```sh
 # the shipped policy (S-main8k seed 2): 2381 s, sharing the machine with a second run
@@ -173,40 +234,20 @@ python examples/drone-policy/train.py --estimator mekf6 --dr curriculum --throw 
     --eval-every 100 --eval-envs 1024 --final-eval 1,1 0.5,1 0,1 --final-eval-envs 4096 \
     --final-eval-seed 20011 --lr 1.5e-4 --lr-end 3e-5 --ent-coef 1e-3 \
     --init-std 0.1,0.1,0.1,0.2 --in-tol-weight 0.25 --critic-head-gain 0.01 \
-    --actor-warmup 20 --seed 2 --out runs/policy_s2
+    --actor-warmup 20 --seed 2 --out examples/drone-policy/runs/policy_s2
 
 # every run in the tables, two at a time ($PYTHON picks the interpreter)
 GRID=t3 examples/drone-policy/train_grid.sh   # S-main, R-main: 37 min, ~/drone-policy-runs/t3
 GRID=t4 examples/drone-policy/train_grid.sh   # S-main8k*, S-A1, S-A2: 2 h 10 min
 
-# all sections and figures: 1303 s (e1 also writes heldout_episodes.npz, about 1 MB, git-ignored)
+# every section and figure over all runs: sections sum to 1303 s on 7bfa4493 plus #944 (E6 326 s)
 python examples/drone-policy/evaluate.py all --runs ~/drone-policy-runs/t4 ~/drone-policy-runs/t3 \
-    --e6 S-main8k_s2 --out examples/drone-policy/results
-# the fresh-episode replicate: 245 s
+    --e6 S-main8k_s2
+# the fresh-episode replicate: 259 s
 python examples/drone-policy/evaluate.py e1 --seed 31337 \
     --runs ~/drone-policy-runs/t4 ~/drone-policy-runs/t3 \
     --out examples/drone-policy/results/replicate_seed31337
-
-pytest examples/drone-policy/tests   # --runslow adds the eval harness and long parity runs
-
-# time 1 and 16 drones on both backends
-python examples/drone-policy/bench.py --world 1,16
-# fly the shipped policy; main.py's docstring lists the DRONE_* settings
-DRONE_N=4 elodin editor examples/drone-policy/main.py
 ```
-
-## Elodin version
-
-Main has all but one of the SDK fixes this example needed.
-[#936](https://github.com/elodin-sys/elodin/pull/936) has the Exec.run, JaxSim, Cranelift SSA-id
-and mekf fixes, and [#938](https://github.com/elodin-sys/elodin/pull/938) fixed the Cranelift
-miscompiles in [#922](https://github.com/elodin-sys/elodin/issues/922) and closed it.
-[env.py](env.py) steps the world with `JaxSim.step_fn` from #936 under `lax.scan`. The missing one
-is [#944](https://github.com/elodin-sys/elodin/pull/944), which multi-drone Cranelift worlds
-need: on the pointer ABI, a gather with indices batched over entities read the wrong elements, so
-with 2 drones the motor model's lookup into its 120-point thrust curve put `motor_rpm` 100 to 200
-rpm off from the first tick. One-drone worlds do not need it. The vehicle configs moved from
-`examples/drone/main.py` to [vehicles.py](../drone/vehicles.py) so this example can import them.
 
 ## Limitations
 
@@ -246,7 +287,31 @@ Nothing here has run on hardware. Before it can:
 - **VIO and ROS bridge.** Nothing supplies position, velocity or yaw: elodin-db has no VIO
   component and the elodin repo has no ROS 2 or ZED code. An adapter must also reproduce the
   position integral exactly, integrated every 300 Hz tick on the held VIO error.
-- **Latency and thrust.** The Orin loop latency is unmeasured (the 6 µs is x86), and nobody has
+- **Latency and thrust.** The Orin loop latency is unmeasured (the 5.8 µs is x86), and nobody has
   checked the sim Talon's T/W of 1.33 against the real motors and props.
 - **Safety and scope.** sensor-fw has no RC link-loss failsafe (`CrsfReceiver::is_connected` has no
   caller), and the task is recovery to one hover point.
+
+## Files
+
+| File | Contents |
+| --- | --- |
+| [main.py](main.py) | N thrown drones flying a controller, for `elodin editor` or `bench` |
+| [policy/](policy) | The shipped policy: `policy.npz` and the `config.json` it was trained with |
+| [policy_system.py](policy_system.py) | A policy or baseline as an in-graph `el.System`, and worlds of thrown drones |
+| [policy_world.py](policy_world.py) | The world: the examples/drone plant, sensors and rate loop, plus DR, VIO and the estimator |
+| [policy_io.py](policy_io.py) | The action path and the in-graph actor and critic observations |
+| [mekf6.py](mekf6.py) | The 6-state MEKF |
+| [vio.py](vio.py) | The VIO stand-in |
+| [dr.py](dr.py), [plant_dr.py](plant_dr.py) | Domain randomization and throws, and the per-drone plant parameters |
+| [env.py](env.py) | The training env over the world, jit and vmap-able |
+| [nn.py](nn.py), [ppo.py](ppo.py) | MLPs and PPO with an asymmetric critic |
+| [residual.py](residual.py) | The residual policy over B0 |
+| [cascade_b0.py](cascade_b0.py) | The B0 and B1 baselines and the B0 gain tuner |
+| [train.py](train.py), [train_grid.sh](train_grid.sh) | One training run, and the training grids |
+| [evaluate.py](evaluate.py) | The evaluation suite, its figures and `NumpyPolicy` |
+| [eval_runs.py](eval_runs.py) | Final evaluation of a training grid |
+| [bench.py](bench.py) | Env rollout and world step timing |
+| [tests/](tests) | pytest suite; `--runslow` adds the slow tests |
+| [docs/](docs) | The figures in this README |
+| [../drone/vehicles.py](../drone/vehicles.py) | The examples/drone vehicle configs, moved out of its main.py so this example can import them |

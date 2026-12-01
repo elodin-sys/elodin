@@ -34,6 +34,7 @@ import math
 import os
 import time
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 CHECKPOINT_EVERY = 100
 SCHEDULES = ("curriculum", "0")
 FINAL_EVAL_SEED = 10007
@@ -250,7 +251,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--residual-scale", type=float, default=0.3, help="residual action scale (default 0.3)"
     )
     parser.add_argument(
-        "--out", help="output directory (default runs/<estimator>_<schedules>_s<seed>)"
+        "--out", help="output dir (default runs/<estimator>_<schedules>_s<seed> beside train.py)"
     )
     args = parser.parse_args(argv)
     if args.nominal:
@@ -319,7 +320,7 @@ def main(argv=None):
     tag = "nominal" if args.nominal else f"dr{args.dr}_throw{args.throw}".replace("curriculum", "c")
     if args.residual:
         tag += f"_res{args.residual}"
-    out = args.out or os.path.join("runs", f"{args.estimator}_{tag}_s{args.seed}")
+    out = args.out or os.path.join(HERE, "runs", f"{args.estimator}_{tag}_s{args.seed}")
 
     env = DroneEnv(estimator=args.estimator)
     cfg, meta, train_env, eval_env = setup(args, env)
