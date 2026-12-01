@@ -30,6 +30,7 @@ pub struct AppendLog<E> {
     header_extra: PhantomData<E>,
     write_lock: Arc<Mutex<()>>,
     path: Arc<PathBuf>,
+    read_only: bool,
 }
 
 impl<E> Clone for AppendLog<E> {
@@ -39,6 +40,7 @@ impl<E> Clone for AppendLog<E> {
             header_extra: PhantomData,
             write_lock: self.write_lock.clone(),
             path: self.path.clone(),
+            read_only: self.read_only,
         }
     }
 }
@@ -67,6 +69,7 @@ impl<E: IntoBytes + Immutable> AppendLog<E> {
             header_extra: PhantomData,
             write_lock: Arc::new(Mutex::new(())),
             path: Arc::new(path.to_path_buf()),
+            read_only: false,
         };
         unsafe {
             let map = map.map.as_mut_ptr().add(size_of::<AtomicU64>() * 2);
@@ -80,16 +83,34 @@ impl<E: IntoBytes + Immutable> AppendLog<E> {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_inner(path, false)
+    }
+
+    /// Map an existing append log `PROT_READ`. Writes return [`Error::ReadOnly`]
+    /// instead of faulting on the read-only mapping.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_inner(path, true)
+    }
+
+    fn open_inner(path: impl AsRef<Path>, read_only: bool) -> Result<Self, Error> {
         let path = path.as_ref();
-        let file = OpenOptions::new().write(true).read(true).open(path)?;
-        let map = Arc::new(memmap2::MmapRaw::map_raw(&file)?);
-        let map = Self {
-            map,
+        let file = if read_only {
+            OpenOptions::new().read(true).open(path)?
+        } else {
+            OpenOptions::new().write(true).read(true).open(path)?
+        };
+        let map = if read_only {
+            memmap2::MmapOptions::new().map_raw_read_only(&file)?
+        } else {
+            memmap2::MmapRaw::map_raw(&file)?
+        };
+        Ok(Self {
+            map: Arc::new(map),
             header_extra: PhantomData,
             write_lock: Arc::new(Mutex::new(())),
             path: Arc::new(path.to_path_buf()),
-        };
-        Ok(map)
+            read_only,
+        })
     }
 
     /// Returns a slice of data offset into the committed data region of the [`AppendLog`]
@@ -125,6 +146,9 @@ impl<E: IntoBytes + Immutable> AppendLog<E> {
     /// Overwrite the extra data in the header.
     /// This is used by the follower to match the source's start_timestamp.
     pub fn set_extra(&self, extra: E) {
+        if self.read_only {
+            return;
+        }
         unsafe {
             let ptr = self.map.as_mut_ptr().add(size_of::<AtomicU64>() * 2);
             let extra_buf = std::slice::from_raw_parts_mut(ptr, size_of::<E>());
@@ -167,6 +191,9 @@ impl<E: IntoBytes + Immutable> AppendLog<E> {
     }
 
     pub fn write(&self, buf: &[u8]) -> Result<usize, Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
         let guard = self.write_lock.lock().unwrap();
         let slice: &mut [u8] =
             unsafe { slice::from_raw_parts_mut(self.map.as_mut_ptr(), self.map.len()) };
@@ -190,6 +217,9 @@ impl<E: IntoBytes + Immutable> AppendLog<E> {
     /// This resets the committed_len back to just the header size, effectively
     /// removing all stored data without deallocating the memory-mapped file.
     pub fn truncate(&self) {
+        if self.read_only {
+            return;
+        }
         let _guard = self.write_lock.lock().unwrap();
         self.committed_len()
             .store(size_of::<Header<E>>() as u64, Ordering::SeqCst);

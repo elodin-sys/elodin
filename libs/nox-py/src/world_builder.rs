@@ -663,8 +663,8 @@ impl WorldBuilder {
     #[pyo3(signature = (
         entity,
         name,
-        width = None,
-        height = None,
+        width,
+        height,
         fov = None,
         near = 0.01,
         far = 1000.0,
@@ -673,7 +673,6 @@ impl WorldBuilder {
         format = "rgba",
         effect = "normal",
         effect_params = None,
-        camera_model = None,
         lens_hfov = None,
         create_frustum = false,
         show_ellipsoids = false,
@@ -682,7 +681,7 @@ impl WorldBuilder {
         frustums_thickness = 0.006,
         frustums_up_marker = "none",
         frustums_up_marker_overlay = true,
-        fps = None,
+        fps = 30.0,
         cinematic = false,
         ev100 = None,
         bloom = None,
@@ -695,8 +694,8 @@ impl WorldBuilder {
         &mut self,
         entity: crate::entity::EntityId,
         name: String,
-        width: Option<u32>,
-        height: Option<u32>,
+        width: u32,
+        height: u32,
         fov: Option<f32>,
         near: f32,
         far: f32,
@@ -705,7 +704,6 @@ impl WorldBuilder {
         format: &str,
         effect: &str,
         effect_params: Option<&Bound<'_, PyAny>>,
-        camera_model: Option<&str>,
         lens_hfov: Option<f32>,
         create_frustum: bool,
         show_ellipsoids: bool,
@@ -714,7 +712,7 @@ impl WorldBuilder {
         frustums_thickness: f32,
         frustums_up_marker: &str,
         frustums_up_marker_overlay: bool,
-        fps: Option<f32>,
+        fps: f32,
         cinematic: bool,
         ev100: Option<f32>,
         bloom: Option<&Bound<'_, PyAny>>,
@@ -741,30 +739,6 @@ impl WorldBuilder {
                 )))
             })?;
         let pair_name = format!("{}.{}", entity_meta.name, name);
-        let preset = match camera_model {
-            Some(name) => Some(impeller_wkt::sensor_camera_model_preset(name).ok_or_else(
-                || {
-                    Error::PyO3(PyValueError::new_err(format!(
-                        "unsupported sensor camera model '{name}'; expected 'boson640p'"
-                    )))
-                },
-            )?),
-            None => None,
-        };
-        let width = width
-            .or_else(|| preset.map(|preset| preset.width))
-            .ok_or_else(|| {
-                Error::PyO3(PyValueError::new_err(
-                    "sensor_camera width is required unless camera_model supplies it",
-                ))
-            })?;
-        let height = height
-            .or_else(|| preset.map(|preset| preset.height))
-            .ok_or_else(|| {
-                Error::PyO3(PyValueError::new_err(
-                    "sensor_camera height is required unless camera_model supplies it",
-                ))
-            })?;
         if width == 0 || height == 0 {
             return Err(Error::PyO3(PyValueError::new_err(
                 "sensor_camera width and height must be greater than zero",
@@ -775,20 +749,14 @@ impl WorldBuilder {
                 "sensor_camera fov and lens_hfov are mutually exclusive",
             )));
         }
-        let resolved_lens_hfov = if fov.is_none() {
-            lens_hfov.or_else(|| preset.map(|preset| preset.lens_hfov_degrees))
-        } else {
-            None
-        };
-        if resolved_lens_hfov.is_some_and(|fov| !(fov > 0.0 && fov < 180.0 && fov.is_finite())) {
+        if lens_hfov.is_some_and(|fov| !(fov > 0.0 && fov < 180.0 && fov.is_finite())) {
             return Err(Error::PyO3(PyValueError::new_err(
                 "sensor_camera lens_hfov must be finite and between 0 and 180 degrees",
             )));
         }
         let fov = fov
             .or_else(|| {
-                resolved_lens_hfov
-                    .map(|hfov| impeller_wkt::vertical_fov_from_hfov(hfov, width, height))
+                lens_hfov.map(|hfov| impeller_wkt::vertical_fov_from_hfov(hfov, width, height))
             })
             .unwrap_or(90.0);
         if !(fov > 0.0 && fov < 180.0 && fov.is_finite()) {
@@ -796,9 +764,6 @@ impl WorldBuilder {
                 "sensor_camera fov must be finite and between 0 and 180 degrees",
             )));
         }
-        let fps = fps
-            .or_else(|| preset.map(|preset| preset.fps))
-            .unwrap_or(30.0);
         if !(near > 0.0 && far > near && near.is_finite() && far.is_finite()) {
             return Err(Error::PyO3(PyValueError::new_err(
                 "sensor_camera requires finite clipping planes with 0 < near < far",
@@ -815,32 +780,19 @@ impl WorldBuilder {
                 ));
             }
         }
-        if matches!(format, "gray8" | "h264") && (width % 2 != 0 || height % 2 != 0) {
+        if matches!(format, "gray8" | "h264")
+            && (!width.is_multiple_of(2) || !height.is_multiple_of(2))
+        {
             return Err(Error::PyO3(PyValueError::new_err(
                 "sensor_camera gray8 and h264 width and height must be even",
             )));
         }
-        if !matches!(
-            effect,
-            "normal" | "thermal" | "night_vision" | "depth" | "lwir"
-        ) {
-            return Err(Error::PyO3(PyValueError::new_err(format!(
-                "unsupported sensor camera effect '{effect}'"
-            ))));
-        }
-
-        let mut parsed_effect_params = camera_model
-            .and_then(impeller_wkt::sensor_camera_model_effect_params)
-            .unwrap_or_else(|| serde_json::json!({}));
-        if let Some(params) = effect_params {
-            let overrides = py_json_value(params)?;
-            if !overrides.is_object() {
-                return Err(Error::PyO3(PyValueError::new_err(
-                    "sensor_camera effect_params must be a dictionary",
-                )));
-            }
-            impeller_wkt::merge_json(&mut parsed_effect_params, overrides);
-        }
+        let effect_params = match effect_params {
+            Some(params) => py_json_value(params)?,
+            None => serde_json::json!({}),
+        };
+        impeller_wkt::SensorEffect::parse(effect, &effect_params, ev100)
+            .map_err(|err| Error::PyO3(PyValueError::new_err(format!("sensor_camera {err}"))))?;
 
         let pos_off = [
             *pos_offset.first().unwrap_or(&0.0),
@@ -892,11 +844,11 @@ impl WorldBuilder {
         if !cinematic_look_requires_cinematic(
             cinematic,
             environment.is_some(),
-            ev100.is_some(),
+            ev100.is_some() && effect != "lwir",
             bloom.is_some(),
         ) {
             return Err(Error::PyO3(PyValueError::new_err(
-                "ev100, bloom, and environment require cinematic=True",
+                "bloom and environment require cinematic=True; ev100 requires cinematic=True or effect='lwir'",
             )));
         }
         let bloom = bloom.map(parse_sensor_camera_bloom).transpose()?;
@@ -947,9 +899,8 @@ impl WorldBuilder {
                 rot_offset: rot_off,
                 format: format.to_string(),
                 effect: effect.to_string(),
-                effect_params: parsed_effect_params,
-                camera_model: camera_model.map(str::to_owned),
-                lens_hfov_degrees: resolved_lens_hfov,
+                effect_params,
+                lens_hfov_degrees: lens_hfov,
                 create_frustum,
                 show_ellipsoids,
                 frustums_color: color_from_vec(
