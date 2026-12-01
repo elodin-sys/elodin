@@ -469,6 +469,11 @@
                         </li>
                         
                         <li>
+                            <a href="https://docs.elodin.systems/preview/pr-1020/reference/python-api/#sensor-effect-parameters">Sensor effect parameters</a>
+                            
+                        </li>
+                        
+                        <li>
                             <a href="https://docs.elodin.systems/preview/pr-1020/reference/python-api/#backend-selection">Backend Selection</a>
                             
                         </li>
@@ -979,30 +984,29 @@ and running the simulation. The <code>World</code> object also provides helper m
 </ul>
 </li>
 <li>
-<p><code>sensor_camera(entity, name, width=None, height=None, fov=None, near=0.01, far=1000.0, pos_offset=[0,0,0], rot_offset=[0,0,0], format="rgba", effect="normal", effect_params={}, camera_model=None, lens_hfov=None, create_frustum=False, show_ellipsoids=False, frustums_color=None, projection_color=None, frustums_thickness=0.006, frustums_up_marker="none", frustums_up_marker_overlay=True, fps=None, cinematic=False, ev100=None, bloom=None, environment=None, frustums_face_alpha=0.17647059)</code> -&gt; None</p>
+<p><code>sensor_camera(entity, name, width, height, fov=None, near=0.01, far=1000.0, pos_offset=[0,0,0], rot_offset=[0,0,0], format="rgba", effect="normal", effect_params={}, lens_hfov=None, create_frustum=False, show_ellipsoids=False, frustums_color=None, projection_color=None, frustums_thickness=0.006, frustums_up_marker="none", frustums_up_marker_overlay=True, fps=30.0, cinematic=False, ev100=None, bloom=None, environment=None, frustums_face_alpha=0.17647059)</code> -&gt; None</p>
 <p>Register a virtual sensor camera on an entity. The headless GPU render-server emits one frame per camera every <code>1 / fps</code> µs of simulation time and pushes the bytes back to the database. The simulation reads frames asynchronously with <code>ctx.read_msg("entity.name", timestamp=...)</code>.</p>
 <ul>
 <li><code>entity</code> : <a href="https://docs.elodin.systems/preview/pr-1020/reference/python-api/#class-elodin-entityid">elodin.EntityId</a>, the entity the camera is attached to.</li>
 <li><code>name</code> : <code>string</code>, the camera name. Combined with the entity name to form the full identifier (e.g., entity <code>"drone"</code> + name <code>"scene_cam"</code> → <code>"drone.scene_cam"</code>).</li>
-<li><code>width</code> : <code>int | None</code>, frame width in pixels. Required unless supplied by <code>camera_model</code>.</li>
-<li><code>height</code> : <code>int | None</code>, frame height in pixels. Required unless supplied by <code>camera_model</code>.</li>
-<li><code>fov</code> : <code>float | None</code>, vertical field of view in degrees. Defaults to <code>90.0</code> without a model. Mutually exclusive with <code>lens_hfov</code>.</li>
+<li><code>width</code> : <code>int</code>, frame width in pixels.</li>
+<li><code>height</code> : <code>int</code>, frame height in pixels.</li>
+<li><code>fov</code> : <code>float | None</code>, vertical field of view in degrees. Defaults to <code>90.0</code>. Mutually exclusive with <code>lens_hfov</code>.</li>
 <li><code>near</code> : <code>float</code>, near clipping plane, defaults to <code>0.01</code>.</li>
 <li><code>far</code> : <code>float</code>, far clipping plane, defaults to <code>1000.0</code>.</li>
 <li><code>pos_offset</code> : <code>list[float]</code>, body-frame translation from the entity origin in metres, defaults to <code>[0, 0, 0]</code>. Applied first.</li>
 <li><code>rot_offset</code> : <code>list[float]</code>, body-frame rotation as <code>[roll, pitch, yaw]</code> in <strong>degrees</strong> (intrinsic X/Y/Z, aerospace convention), defaults to <code>[0, 0, 0]</code> (camera looks along body +X with body +Z as up). Applied around the camera's own axes after <code>pos_offset</code> and inherits the entity's attitude — when the host banks, the camera image banks with it.</li>
 <li><code>format</code> : <code>string</code>, <code>"rgba"</code> (RGBA8), <code>"gray8"</code> (luma), or <code>"h264"</code> (Annex-B encoded in the render server). <code>h264</code> uses a GPU encoder when available (<code>h264_nvenc</code>, <code>h264_videotoolbox</code>) and OpenH264 otherwise. Override with <code>ELODIN_H264_ENCODER=cpu|auto|&lt;ffmpeg-name&gt;</code>. Defaults to <code>"rgba"</code>.</li>
 <li><code>effect</code> : <code>string</code>, final GPU sensor-output effect: <code>"normal"</code>, <code>"thermal"</code>, <code>"night_vision"</code>, <code>"depth"</code>, or <code>"lwir"</code>. Defaults to <code>"normal"</code>. <code>"depth"</code> uses real linearized camera depth.</li>
-<li><code>effect_params</code> : <code>dict</code>, effect-specific nested parameters. LWIR supports <code>palette</code>, <code>agc</code>, <code>dde</code>, <code>mtf_blur_px</code>, detector noise, scene temperatures, atmospheric transmission, and <code>sky_offset_dn</code> (cosmetic sky black level). Auto AGC adapts from the scene temperature statistics with sky masked out and freezes on sky-only views.</li>
-<li><code>camera_model</code> : <code>string | None</code>, calibrated camera preset. <code>"boson640p"</code> supplies 640×512, 60 Hz, the Boson+ detector defaults, and an 18° horizontal lens.</li>
+<li><code>effect_params</code> : <code>dict</code>, every look value of the effect; Elodin supplies no defaults. A missing, unknown, or out-of-range key raises <code>ValueError</code> naming each offending key. See <a href="https://docs.elodin.systems/preview/pr-1020/reference/python-api/#sensor-effect-parameters">sensor effect parameters</a>.</li>
 <li><code>lens_hfov</code> : <code>float | None</code>, physical horizontal field of view in degrees. Converted to vertical <code>fov</code> using the resolved image aspect ratio. Mutually exclusive with <code>fov</code>.</li>
 <li><code>create_frustum</code> : <code>bool</code>, draw this camera's 3D frustum in schematic viewports that enable <code>show_frustums</code>. Defaults to <code>False</code>.</li>
 <li><code>frustums_color</code> : three- or four-element normalized RGB(A) list for the frustum edges.</li>
 <li><code>projection_color</code> : three- or four-element normalized RGB(A) list for the separate 2D far-plane projection overlay.</li>
 <li><code>show_ellipsoids</code> : <code>bool</code>, render ellipsoid debug objects in this sensor camera. Defaults to <code>False</code>.</li>
-<li><code>fps</code> : <code>float | None</code>, target rendering rate in frames per second of sim time. The renderer treats this as a target — if the GPU cannot sustain it (e.g., several high-resolution cameras), frames are spaced further apart in sim time but the simulation never blocks. Defaults to the camera-model rate, or <code>30.0</code> without a model.</li>
+<li><code>fps</code> : <code>float | None</code>, target rendering rate in frames per second of sim time. The renderer treats this as a target — if the GPU cannot sustain it (e.g., several high-resolution cameras), frames are spaced further apart in sim time but the simulation never blocks. Defaults to <code>30.0</code>.</li>
 <li><code>cinematic</code> : <code>bool</code>, same meaning as KDL <code>viewport cinematic=#true</code>. When true, the sibling render-server loads the cinematic Earth stack for this camera. Defaults to <code>False</code>.</li>
-<li><code>ev100</code> : <code>float | None</code>, camera exposure. With <code>cinematic=True</code> the default is <code>13.5</code>. Requires <code>cinematic=True</code>.</li>
+<li><code>ev100</code> : <code>float | None</code>, camera exposure. With <code>cinematic=True</code> the default is <code>13.5</code>. Required with <code>effect="lwir"</code>, where it sets the exposure of the scene pass the pseudo-temperature is derived from; otherwise requires <code>cinematic=True</code>.</li>
 <li><code>bloom</code> : <code>dict | None</code>, viewport bloom settings (<code>preset</code>, <code>intensity</code>, <code>threshold</code>, <code>threshold_softness</code>). <code>None</code> with <code>cinematic=True</code> uses the cinematic preset. Requires <code>cinematic=True</code>.</li>
 <li><code>environment</code> : <code>dict | None</code>, schematic <code>environment { }</code> (<code>sun</code>, <code>ambient_scale</code>, <code>sky_color</code>, <code>atmosphere</code>, <code>earth</code>). <code>earth</code> may be <code>True</code> for the house look. Omitted with <code>cinematic=True</code> implies Earth, a 100 klx sun, and ambient <code>0.05</code>. Requires <code>cinematic=True</code>.</li>
 <li><code>frustums_face_alpha</code> : <code>float</code>, opacity of the filled 3D frustum volume from <code>0.0</code> to <code>1.0</code>, independent of edge and 2D-projection alpha. Defaults to the historical <code>45/255</code> (<code>0.17647059</code>).</li>
@@ -1021,24 +1025,16 @@ and running the simulation. The <code>World</code> object also provides helper m
 </li>
 <li>
 <p><code>thermal_tag(entity, temperature_c, emissivity=1.0)</code> -&gt; None</p>
-<p>Assign an apparent LWIR surface temperature to an entity's rendered mesh. LWIR sensor cameras render tagged entities through a temperature mask, allowing an object's thermal polarity to differ from its visible color.</p>
+<p>Assign an apparent LWIR surface temperature to an entity's rendered mesh, allowing an object's thermal polarity to differ from its visible color. <code>lwir</code> sensor cameras blend the tagged temperature over the scene temperature by <code>emissivity</code>: at <code>1.0</code> it replaces the scene temperature, and at <code>0.0</code> the tag is invisible. Tagged meshes are occluded by ordinary scene geometry.</p>
 <ul>
 <li><code>entity</code> : <a href="https://docs.elodin.systems/preview/pr-1020/reference/python-api/#class-elodin-entityid">elodin.EntityId</a>, the entity whose <code>object_3d</code> visual is tagged.</li>
 <li><code>temperature_c</code> : <code>float</code>, apparent surface temperature in degrees Celsius.</li>
 <li><code>emissivity</code> : <code>float</code>, value from <code>0.0</code> to <code>1.0</code>. Defaults to <code>1.0</code>.</li>
 </ul>
-<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="python"><span class="giallo-l"><span>world</span><span>.</span><span>thermal_tag</span><span>(</span><span>target_drone</span><span>,</span><span> temperature_c</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#D33682, #D33682);">18.0</span><span>,</span><span> emissivity</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#D33682, #D33682);">0.92</span><span>)</span></span>
-<span class="giallo-l"><span>world</span><span>.</span><span>sensor_camera</span><span>(</span></span>
-<span class="giallo-l"><span>    entity</span><span style="color: light-dark(#859900, #859900);">=</span><span>aircraft</span><span>,</span></span>
-<span class="giallo-l"><span>    name</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);">ir_cam</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>,</span></span>
-<span class="giallo-l"><span>    camera_model</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);">boson640p</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>,</span></span>
-<span class="giallo-l"><span>    lens_hfov</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#D33682, #D33682);">18.0</span><span>,</span></span>
-<span class="giallo-l"><span>    effect</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);">lwir</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>,</span></span>
-<span class="giallo-l"><span>    effect_params</span><span style="color: light-dark(#859900, #859900);">=</span><span>{</span></span>
-<span class="giallo-l"><span style="color: light-dark(#2AA198, #2AA198);">        &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">palette</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>:</span><span style="color: light-dark(#2AA198, #2AA198);"> &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">white_hot</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>,</span></span>
-<span class="giallo-l"><span style="color: light-dark(#2AA198, #2AA198);">        &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">agc</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>:</span><span> {</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);">mode</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>:</span><span style="color: light-dark(#2AA198, #2AA198);"> &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">auto</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>,</span><span style="color: light-dark(#2AA198, #2AA198);"> &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">low</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>:</span><span style="color: light-dark(#D33682, #D33682);"> 0.01</span><span>,</span><span style="color: light-dark(#2AA198, #2AA198);"> &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">high</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>:</span><span style="color: light-dark(#D33682, #D33682);"> 0.99</span><span>}</span><span>,</span></span>
-<span class="giallo-l"><span>    }</span><span>,</span></span>
-<span class="giallo-l"><span>)</span></span></code></pre></li>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="python"><span class="giallo-l"><span style="color: light-dark(#859900, #859900);">from</span><span> boson640p</span><span style="color: light-dark(#859900, #859900);"> import</span><span style="color: light-dark(#CB4B16, #CB4B16);"> BOSON_640P</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">  #</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> examples/rc-jet/boson640p.py</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span>world</span><span>.</span><span>thermal_tag</span><span>(</span><span>target_drone</span><span>,</span><span> temperature_c</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#D33682, #D33682);">18.0</span><span>,</span><span> emissivity</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#D33682, #D33682);">0.92</span><span>)</span></span>
+<span class="giallo-l"><span>world</span><span>.</span><span>sensor_camera</span><span>(</span><span>entity</span><span style="color: light-dark(#859900, #859900);">=</span><span>aircraft</span><span>,</span><span> name</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);">ir_cam</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>,</span><span style="color: light-dark(#859900, #859900);"> **</span><span style="color: light-dark(#CB4B16, #CB4B16);">BOSON_640P</span><span>)</span></span></code></pre></li>
 <li>
 <p><code>run(system, simulation_rate, generate_real_time, telemetry_rate, default_playback_speed, max_ticks, optimize, is_canceled, pre_step, post_step, db_path, interactive, start_timestamp, log_level, backend, on_receipt, workers, pre_commit, timing, synchronous_commits, determinism_trace)</code> -&gt; None</p>
 <p>Run the simulation.</p>
@@ -1130,6 +1126,33 @@ and running the simulation. The <code>World</code> object also provides helper m
 <p>Run <code>pre_commit</code>, the same list of hooks as the run that recorded the witness file <code>trace</code>, on the rows it kept exactly, without the systems, recipes or DB, and compare what each hook writes with the recording. Uses the witness last prepared on this world. Before each hook, the world holds the rows that hook saw in the run, and its external channels hold the recorded bytes unless <code>live</code>. Hooks whose stage the witness leaves out are not run. Stops at the first mismatch. Returns <code>ticks</code> replayed, <code>skipped_ticks</code> that kept only digests, <code>records</code> and <code>bytes</code> compared, and <code>first_mismatch</code> or <code>None</code>.</p>
 </li>
 </ul>
+<h3 id="sensor-effect-parameters">Sensor effect parameters</h3>
+<p><code>sensor_camera(effect_params=...)</code> must state every key of its effect, so each sensor module's characterization lives in the simulation. Keep one profile dict per module and splat it, as <a rel="external" href="https://github.com/elodin-sys/elodin/blob/main/examples/rc-jet/boson640p.py">examples/rc-jet/boson640p.py</a> (Boson+ 640) and the Falcon 9 <code>IR_CAM_EFFECT_PARAMS</code> do. <code>normal</code> and <code>depth</code> take no keys. <code>thermal</code> takes <code>palette</code>, <code>contrast</code> (<code>0..=100</code>) and <code>noise_sigma</code> (<code>0..=1</code>); <code>night_vision</code> takes <code>gain</code> (<code>0..=100</code>) and <code>noise_sigma</code> (<code>0..=1</code>).</p>
+<p><code>lwir</code> also requires the camera's <code>ev100</code> (<code>-10..=30</code>). Temperatures are in °C within <code>-100..=3000</code>; DN are 8-bit output counts.</p>
+<table><thead><tr><th>Key</th><th>Range</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>palette</code></td><td><code>white_hot</code>, <code>black_hot</code>, <code>ironbow</code></td><td>Output palette</td></tr>
+<tr><td><code>t_air_c</code>, <code>t_sky_zenith_c</code></td><td>°C</td><td>Air and horizon-haze temperature; cold zenith sky</td></tr>
+<tr><td><code>t_base_c</code>, <code>sun_gain</code></td><td>°C, <code>0..=1000</code></td><td>Surface temperature is <code>t_base_c + sun_gain * (2 * luminance - 1)</code></td></tr>
+<tr><td><code>transmission_km</code></td><td><code>0.001..=1000</code></td><td>Atmospheric e-folding distance toward <code>t_air_c</code></td></tr>
+<tr><td><code>clutter_sigma_c</code></td><td><code>0..=50</code></td><td>RMS of world-anchored terrain temperature detail; <code>0</code> disables it</td></tr>
+<tr><td><code>clutter_scale_m</code>, <code>clutter_gain</code>, <code>clutter_octaves</code></td><td><code>0.01..=10000</code>, <code>0..=1</code>, integer <code>1..=8</code></td><td>Coarsest clutter wavelength, amplitude ratio per halving, octave count. Octaves finer than the pixel footprint fade out</td></tr>
+<tr><td><code>dde</code></td><td><code>0..=8</code></td><td>Digital detail enhancement gain</td></tr>
+<tr><td><code>mtf_blur_px</code></td><td><code>0..=1</code></td><td>Optical blur, as a weight toward the 4-neighbour mean</td></tr>
+<tr><td><code>vignette</code></td><td><code>0..=1</code></td><td>Edge darkening</td></tr>
+<tr><td><code>sky_offset_dn</code></td><td><code>0..=32</code></td><td>Cosmetic black level on untagged sky</td></tr>
+<tr><td><code>temporal_noise_sigma_dn</code>, <code>column_fpn_sigma_dn</code></td><td><code>0..=64</code></td><td>Per-frame noise; fixed column pattern</td></tr>
+<tr><td><code>dead_pixel_ppm</code></td><td><code>0..=1000000</code></td><td>Stuck pixels per million</td></tr>
+<tr><td><code>agc.mode</code></td><td><code>auto</code>, <code>manual</code></td><td><code>manual</code> holds <code>min_c</code>..<code>max_c</code> at <code>gamma</code>; <code>auto</code> starts there and adapts</td></tr>
+<tr><td><code>agc.min_c</code>, <code>agc.max_c</code>, <code>agc.gamma</code></td><td>°C, °C, <code>0.1..=10</code></td><td>Display window and transfer gamma</td></tr>
+<tr><td><code>agc.low</code>, <code>agc.high</code></td><td><code>0..=1</code></td><td>Histogram percentiles mapped to the window edges</td></tr>
+<tr><td><code>agc.target_median</code>, <code>agc.hot_tail_median</code></td><td><code>0.05..=0.95</code></td><td>Output median target; target once the clipped hot tail fills the excluded percentile</td></tr>
+<tr><td><code>agc.smoothing</code></td><td><code>0..=0.999</code></td><td>Weight kept from the previous window at each update</td></tr>
+<tr><td><code>agc.min_span_c</code>, <code>agc.max_span_c</code></td><td><code>0.001..=3100</code></td><td>Window span limits</td></tr>
+<tr><td><code>agc.gamma_range</code></td><td><code>[low, high]</code> within <code>0.1..=10</code></td><td>Adaptive gamma limits</td></tr>
+<tr><td><code>agc.min_ground_fraction</code></td><td><code>0..=1</code></td><td>Below this non-sky fraction the window holds</td></tr>
+<tr><td><code>agc.stats_range_c</code></td><td><code>[low, high]</code> °C</td><td>Range of the 8-bit statistics map; narrower gives finer bins</td></tr>
+<tr><td><code>agc.update_hz</code></td><td><code>0.01..=1000</code></td><td>Statistics readback rate</td></tr>
+</tbody></table>
 <h3 id="backend-selection">Backend Selection</h3>
 <p>Elodin supports CPU execution for both cranelift and JAX backends, with optional GPU support for JAX. You can choose the backend in code with the <code>backend</code> argument or override it at runtime with the <code>ELODIN_BACKEND</code> environment variable.</p>
 <p>If <code>ELODIN_BACKEND</code> is set, it takes precedence over the <code>backend=</code> argument passed to <code>run()</code> and <code>build()</code>.</p>
