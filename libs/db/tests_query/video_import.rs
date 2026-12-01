@@ -84,9 +84,10 @@ fn index_rows(db: &DB, name: &str) -> (Vec<i64>, Vec<i64>) {
             .get_range(&(Timestamp(i64::MIN)..Timestamp(i64::MAX)))
             .expect("index samples");
         let timestamps = timestamps.iter().map(|timestamp| timestamp.0).collect();
-        let values = data
-            .chunks_exact(8)
-            .map(|bytes| i64::from_le_bytes(bytes.try_into().expect("i64")))
+        let (samples, _) = data.as_chunks::<8>();
+        let values = samples
+            .iter()
+            .map(|bytes| i64::from_le_bytes(*bytes))
             .collect();
         (timestamps, values)
     })

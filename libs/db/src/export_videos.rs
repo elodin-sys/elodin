@@ -658,11 +658,12 @@ fn frame_index_timestamps(component: &Component) -> Vec<i64> {
     else {
         return Vec::new();
     };
+    let (samples, _) = data.as_chunks::<8>();
     timestamps
         .iter()
-        .zip(data.chunks_exact(8))
+        .zip(samples)
         .filter_map(|(timestamp, bytes)| {
-            let index = i64::from_le_bytes(bytes.try_into().expect("i64 sample"));
+            let index = i64::from_le_bytes(*bytes);
             (index >= 0).then_some(timestamp.0)
         })
         .collect()

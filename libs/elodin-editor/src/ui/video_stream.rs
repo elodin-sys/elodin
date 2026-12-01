@@ -1853,12 +1853,14 @@ pub fn connect_streams(
         &mut VideoFrameCache,
         Option<&mut crate::ui::video_asset::VideoAsset>,
     )>,
-    telemetry: Res<impeller_bevy::TelemetryCache>,
     mut commands: Commands,
     last_updated: Res<impeller_wkt::LastUpdated>,
     limits: Res<impeller_bevy::PlaybackCacheLimits>,
-    current_ts: Res<CurrentTimestamp>,
-    earliest: Res<impeller_wkt::EarliestTimestamp>,
+    (telemetry, current_ts, earliest): (
+        Res<impeller_bevy::TelemetryCache>,
+        Res<CurrentTimestamp>,
+        Res<impeller_wkt::EarliestTimestamp>,
+    ),
     sensor_configs: Option<Res<SensorCameraConfigs>>,
 ) {
     let count = query.iter().count().max(1);

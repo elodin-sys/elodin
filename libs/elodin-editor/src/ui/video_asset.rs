@@ -71,8 +71,10 @@ enum OpenState {
     Failed(String),
 }
 
+type FetchedFrames = Vec<(Timestamp, Vec<u8>)>;
+
 struct SampleFetch {
-    task: Task<Result<Vec<(Timestamp, Vec<u8>)>, String>>,
+    task: Task<Result<FetchedFrames, String>>,
     gap: Range<Timestamp>,
     anchor: Timestamp,
 }
@@ -86,6 +88,7 @@ pub struct VideoAsset {
 }
 
 impl VideoAsset {
+    #[cfg(test)]
     pub(crate) fn url(&self) -> &str {
         &self.url
     }
@@ -340,7 +343,7 @@ async fn fetch_samples(
     span_end: u64,
     samples: Vec<Mp4Sample>,
     converter: AnnexBConverter,
-) -> Result<Vec<(Timestamp, Vec<u8>)>, String> {
+) -> Result<FetchedFrames, String> {
     let response: RangedBytes =
         http_client::get_range(&url, span_start, span_end.saturating_sub(1)).await?;
     let base = if response.partial { span_start } else { 0 };
@@ -519,17 +522,17 @@ fn box_header(bytes: &[u8]) -> HeaderRead {
     })
 }
 
-fn box_bytes(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-    let mut bytes = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
-    bytes.extend(kind);
-    bytes.extend(payload);
-    bytes
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rtsp_ingest::annexb::{START_CODE, nal_type, nal_unit_type, split_annexb_nals};
+
+    fn box_bytes(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut bytes = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+        bytes.extend(kind);
+        bytes.extend(payload);
+        bytes
+    }
 
     #[test]
     fn moov_at_the_head_is_located_without_another_read() {
