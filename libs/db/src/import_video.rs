@@ -1,33 +1,37 @@
-//! Import an MP4 video track into a database message log.
+//! Import an MP4 as a database asset plus a frame-index time series.
 //!
-//! H.264 samples become the Annex-B access units `elodinsink` writes, with
-//! SPS/PPS ahead of every IDR, so the editor and `export-videos` read an
-//! imported video like a live stream.
+//! The file is copied unchanged to `assets/videos/<name>.mp4`. Component
+//! `<name>` stores one `i64` sample index per frame, then a `-1` sample at the
+//! end of the last frame. `video.asset` metadata points at the asset key.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io;
 use std::path::PathBuf;
 
-use impeller::types::{Timestamp, msg_id};
-use impeller_wkt::{MsgMetadata, SensorCameraConfig, opaque_bytes_msg_schema};
+use impeller::types::{ComponentId, PrimType, Timestamp};
+use impeller_wkt::{ComponentMetadata, SensorCameraConfig, VIDEO_ASSET_METADATA_KEY};
 use re_mp4::{Mp4, StsdBoxContent, TrackKind};
-use rtsp_ingest::annexb::{AnnexBConverter, ParameterSets};
 
-use crate::{DB, Error, utils};
+use crate::{AtomicTimestampExt, ComponentSchema, DB, Error, copy_file_native, utils};
 
 const REENCODE: &str =
     "re-encode it with: ffmpeg -i in.mp4 -c:v libx264 -bf 0 -g 30 -pix_fmt yuv420p -an out.mp4";
+const FASTSTART: &str = "remux it with: ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4";
 
 fn invalid_input(message: impl Into<String>) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidInput, message.into()))
 }
 
-/// Import the first video track of `video` as the message log `name`
-/// (default: the file stem).
+struct IndexedFrame {
+    timestamp: i64,
+    index: i64,
+}
+
+/// Import the first video track of `video` as component `name` (default: the
+/// file stem) and asset `videos/<name>.mp4`.
 ///
 /// The first frame lands at `start_timestamp`, or `offset` after the database's
-/// playback start; later frames keep their spacing. Times are microseconds.
+/// playback start. Times are microseconds.
 pub fn run(
     db_path: PathBuf,
     video: PathBuf,
@@ -35,7 +39,7 @@ pub fn run(
     offset: Option<i64>,
     start_timestamp: Option<i64>,
 ) -> Result<(), Error> {
-    let source = video.display();
+    let source = video.display().to_string();
     let name = match name {
         Some(name) => name,
         None => video
@@ -44,6 +48,17 @@ pub fn run(
             .ok_or_else(|| invalid_input(format!("{source}: pass --name for this file")))?
             .to_string(),
     };
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name == "."
+        || name == ".."
+    {
+        return Err(invalid_input(format!(
+            "{name}: video name must be a single path segment"
+        )));
+    }
 
     let db = DB::open(db_path.clone())?;
     let start = match start_timestamp {
@@ -52,14 +67,24 @@ pub fn run(
             let playback_start = utils::resolve_playback_start(&db_path)?.ok_or_else(|| {
                 invalid_input("database has no playback start; pass --start-timestamp")
             })?;
-            playback_start.timestamp() + offset.unwrap_or(0)
+            playback_start
+                .timestamp()
+                .checked_add(offset.unwrap_or(0))
+                .ok_or_else(|| invalid_input(format!("{source}: timestamp overflow")))?
         }
     };
 
-    let file = File::open(&video)?;
-    let file_len = file.metadata()?.len();
-    let mp4 = Mp4::read(BufReader::new(&file), file_len)
-        .map_err(|err| invalid_input(format!("{source}: {err}")))?;
+    let file_len = std::fs::metadata(&video)?.len();
+    let mp4 = Mp4::read(
+        std::io::BufReader::new(std::fs::File::open(&video)?),
+        file_len,
+    )
+    .map_err(|err| invalid_input(format!("{source}: {err}")))?;
+    if !mp4.moofs.is_empty() {
+        return Err(invalid_input(format!(
+            "{source}: fragmented MP4 is not supported; {FASTSTART}"
+        )));
+    }
     let track = mp4
         .tracks()
         .values()
@@ -71,60 +96,53 @@ pub fn run(
             "{source}: video is {codec}, not H.264; {REENCODE}"
         )));
     };
-    let avcc = &avc1.avcc.contents;
-    let params = ParameterSets::new(
-        avcc.sequence_parameter_sets
-            .first()
-            .map(|nal| nal.bytes.clone())
-            .unwrap_or_default(),
-        avcc.picture_parameter_sets
-            .first()
-            .map(|nal| nal.bytes.clone())
-            .unwrap_or_default(),
-    );
-    let converter = AnnexBConverter::new(params)
-        .with_nal_length_size(usize::from(avcc.length_size_minus_one) + 1)
-        .map_err(|err| invalid_input(format!("{source}: {err}")))?;
-    let mut reader = &file;
-    let mut read_frame = |sample: &re_mp4::Sample| -> Result<Vec<u8>, Error> {
+    if track.samples.is_empty() {
+        return Err(invalid_input(format!(
+            "{source}: video track has no frames"
+        )));
+    }
+
+    let first_pts = track.samples[0].composition_timestamp;
+    let mut frames = Vec::with_capacity(track.samples.len());
+    for (index, sample) in track.samples.iter().enumerate() {
         if sample.offset.saturating_add(sample.size) > file_len {
             return Err(invalid_input(format!("{source}: file is truncated")));
         }
-        let mut avc = vec![0; sample.size as usize];
-        reader.seek(SeekFrom::Start(sample.offset))?;
-        reader.read_exact(&mut avc)?;
-        converter
-            .convert(&avc)
-            .map_err(|err| invalid_input(format!("{source}: frame {}: {err}", sample.id)))
-    };
-
-    // Every frame is read and converted here so a bad file writes nothing.
-    let first_pts = track
-        .samples
-        .first()
-        .map_or(0, |sample| sample.composition_timestamp);
-    let mut timestamps = Vec::with_capacity(track.samples.len());
-    for sample in &track.samples {
         let pts_us = ((i128::from(sample.composition_timestamp) - i128::from(first_pts))
             * 1_000_000)
             .checked_div(i128::from(track.timescale))
             .ok_or_else(|| invalid_input(format!("{source}: video track has no timescale")))?;
-        let timestamp = start + pts_us as i64;
-        if timestamps.last().is_some_and(|&last| timestamp <= last) {
+        let timestamp =
+            start
+                .checked_add(i64::try_from(pts_us).map_err(|_| {
+                    invalid_input(format!("{source}: frame timestamp does not fit"))
+                })?)
+                .ok_or_else(|| invalid_input(format!("{source}: timestamp overflow")))?;
+        if frames
+            .last()
+            .is_some_and(|frame: &IndexedFrame| timestamp <= frame.timestamp)
+        {
             return Err(invalid_input(format!(
                 "{source}: frames are stored out of display order (B-frames); {REENCODE}"
             )));
         }
-        read_frame(sample)?;
-        timestamps.push(timestamp);
+        frames.push(IndexedFrame {
+            timestamp,
+            index: index as i64,
+        });
     }
-    let (Some(&first), Some(&last)) = (timestamps.first(), timestamps.last()) else {
-        return Err(invalid_input(format!(
-            "{source}: video track has no frames"
-        )));
-    };
+    let last = frames.last().expect("track has frames");
+    let last_sample = track.samples.last().expect("track has frames");
+    let duration_us = (i128::from(last_sample.duration) * 1_000_000)
+        .checked_div(i128::from(track.timescale))
+        .ok_or_else(|| invalid_input(format!("{source}: video track has no timescale")))?;
+    let duration_us = i64::try_from(duration_us).unwrap_or(1).max(1);
+    let end = last
+        .timestamp
+        .checked_add(duration_us)
+        .ok_or_else(|| invalid_input(format!("{source}: timestamp overflow")))?;
 
-    let id = msg_id(&name);
+    let id = ComponentId::new(&name);
     db.with_state(|state| {
         let cameras: Vec<SensorCameraConfig> = state
             .db_config
@@ -141,41 +159,67 @@ pub fn run(
                 camera.format
             )));
         }
-        if let Some(existing) = state
-            .get_msg_log(id)
-            .and_then(|log| log.timestamps().last())
-            && existing.0 >= first
-        {
+        if state.get_component(id).is_some() {
             return Err(invalid_input(format!(
-                "{name} already has frames up to {} µs; start after that or use another --name",
-                existing.0
+                "{name} already exists; use another --name"
             )));
         }
         Ok(())
     })?;
 
-    db.with_state_mut(|state| {
-        state.set_msg_metadata(
-            id,
-            MsgMetadata {
+    let asset_key = format!("videos/{name}.mp4");
+    let asset_path = db
+        .path
+        .join("assets")
+        .join("videos")
+        .join(format!("{name}.mp4"));
+    if let Some(parent) = asset_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = asset_path.with_extension("elodin-upload");
+    copy_file_native(&video, &temporary)?;
+    if let Err(err) = std::fs::rename(&temporary, &asset_path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(Error::Io(err));
+    }
+
+    let width = avc1.width;
+    let height = avc1.height;
+    let frame_count = frames.len();
+    let first = frames[0].timestamp;
+    db.with_state_mut(|state| -> Result<(), Error> {
+        state.set_component_metadata(
+            ComponentMetadata {
+                component_id: id,
                 name: name.clone(),
-                schema: opaque_bytes_msg_schema(),
-                metadata: HashMap::new(),
+                metadata: HashMap::from([(VIDEO_ASSET_METADATA_KEY.to_string(), asset_key)]),
             },
             &db.path,
-        )
+        )?;
+        state.insert_component(id, ComponentSchema::new(PrimType::I64, &[]), &db.path)?;
+        let component = state
+            .get_component(id)
+            .expect("frame index component was just inserted");
+        for frame in &frames {
+            component
+                .time_series
+                .push_buf(Timestamp(frame.timestamp), &frame.index.to_le_bytes())?;
+        }
+        component
+            .time_series
+            .push_buf(Timestamp(end), &(-1i64).to_le_bytes())?;
+        Ok(())
     })?;
-    for (sample, &timestamp) in track.samples.iter().zip(&timestamps) {
-        db.push_msg(Timestamp(timestamp), id, &read_frame(sample)?)?;
+    db.last_updated.update_max(Timestamp(end));
+    if first != 0 {
+        db.earliest_timestamp.update_min(Timestamp(first));
     }
+    db.bump_assets_revision()?;
     db.flush_all()?;
 
     println!(
-        "Imported {} frames ({}x{}, {:.1}s) from {source} as \"{name}\", first frame at {first} µs",
-        timestamps.len(),
-        avc1.width,
-        avc1.height,
-        (last - first) as f64 / 1_000_000.0
+        "Imported {frame_count} frames ({width}x{height}, {:.1}s) from {source} as \"{name}\", first frame at {first} µs",
+        (end - first) as f64 / 1_000_000.0
     );
     Ok(())
 }

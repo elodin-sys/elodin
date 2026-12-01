@@ -70,10 +70,9 @@ enum Commands {
         about = "Export video message logs to MP4 files"
     )]
     ExportVideos(ExportVideosArgs),
-    #[cfg(feature = "video-export")]
     #[command(
         name = "import-video",
-        about = "Import an H.264 MP4 into a database as a video message log"
+        about = "Import an H.264 MP4 as an asset and a frame-index time series"
     )]
     ImportVideo(ImportVideoArgs),
 }
@@ -381,14 +380,16 @@ struct ExportVideosArgs {
     fps: u32,
 }
 
-#[cfg(feature = "video-export")]
 #[derive(clap::Args, Clone, Debug)]
 struct ImportVideoArgs {
     #[clap(help = "Path to the database directory")]
     path: PathBuf,
     #[clap(help = "MP4 or MOV file with an H.264 video track")]
     video: PathBuf,
-    #[clap(long, help = "Message name for the video (defaults to the file stem)")]
+    #[clap(
+        long,
+        help = "Component name for the video (defaults to the file stem)"
+    )]
     name: Option<String>,
     #[clap(
         long,
@@ -881,7 +882,6 @@ async fn main() -> miette::Result<()> {
             elodin_db::export_videos::run(args.path, args.output, args.pattern, args.fps)
                 .into_diagnostic()
         }
-        #[cfg(feature = "video-export")]
         Commands::ImportVideo(args) => elodin_db::import_video::run(
             args.path,
             args.video,

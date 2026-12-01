@@ -65,7 +65,17 @@ impl ComponentMetadata {
             .get("transient")
             .is_some_and(|value| value == "true")
     }
+
+    /// Asset key of an imported video whose frames this component indexes.
+    pub fn video_asset(&self) -> Option<&str> {
+        self.metadata
+            .get(VIDEO_ASSET_METADATA_KEY)
+            .map(String::as_str)
+    }
 }
+
+/// Component metadata key holding the asset key of an imported video.
+pub const VIDEO_ASSET_METADATA_KEY: &str = "video.asset";
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Schema)]
 #[cfg_attr(feature = "bevy", derive(bevy::prelude::Component))]
