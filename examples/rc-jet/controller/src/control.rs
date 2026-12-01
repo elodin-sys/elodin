@@ -4,10 +4,10 @@
 //! following the pattern from libs/db/examples/rust_client/src/control.rs
 
 use anyhow::Result;
-use impeller::types::{ComponentId, LenPacket, PrimType};
-use impeller::vtable::builder::{component, raw_field, schema, vtable};
+use impeller::types::{ComponentId, LenPacket, PrimType, Timestamp};
+use impeller::vtable::builder::{component, raw_field, raw_table, schema, timestamp, vtable};
 use impeller_stellar::Client;
-use impeller_wkt::VTableMsg;
+use impeller_wkt::{GetTimeSeriesPredecessor, VTableMsg};
 use std::time::{Duration, Instant};
 use tracing::info;
 
@@ -36,20 +36,15 @@ impl ControlSender {
     ///
     /// ControlCommands is a 4-element f64 array: [elevator, aileron, rudder, throttle]
     ///
-    /// No explicit timestamp is included in the vtable; the DB will apply its
-    /// own sim-aligned implicit timestamp (`apply_implicit_timestamp`) when
-    /// ingesting rows from this table.  This keeps the controller's writes on
-    /// the same time base as the simulation and avoids timeline flicker in the
-    /// editor.
     pub async fn send_vtable(&self, client: &mut Client) -> Result<()> {
-        // Layout: f64 x 4 = 32 bytes (no timestamp field)
+        // The controller timestamps each command with the latest committed simulation tick.
         let vtable = vtable(vec![raw_field(
-            0,  // offset: start of packet
+            8,  // after the timestamp
             32, // 4 * 8 bytes for f64[4]
             schema(
                 PrimType::F64,
                 &[4], // Shape: 4-element array
-                component(self.component_id),
+                timestamp(raw_table(0, 8), component(self.component_id)),
             ),
         )]);
 
@@ -75,8 +70,19 @@ impl ControlSender {
 
         let values = input.as_array();
 
-        // Build packet: 4 x f64 = 32 bytes (no explicit timestamp)
-        let mut packet = LenPacket::table(self.vtable_id, 32);
+        let tick = client
+            .request(&GetTimeSeriesPredecessor {
+                id: self.vtable_id,
+                component_id: ComponentId::new("Globals.tick"),
+                timestamp: Timestamp(i64::MAX),
+            })
+            .await?;
+        let Some(&timestamp) = tick.timestamps()?.first() else {
+            return Ok(());
+        };
+
+        let mut packet = LenPacket::table(self.vtable_id, 40);
+        packet.extend_aligned(&timestamp.0.to_le_bytes());
         for value in values {
             packet.extend_aligned(&value.to_le_bytes());
         }

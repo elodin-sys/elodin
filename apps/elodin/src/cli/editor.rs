@@ -392,7 +392,7 @@ impl Cli {
         rt: Runtime,
         cancel_token: CancelToken,
         execution: elodin_editor::run::RecipeExecution,
-        hold_for_editor: bool,
+        interactive: bool,
     ) -> miette::Result<JoinHandle<miette::Result<()>>> {
         let sim = args.sim.clone();
         let sim_addr = args.addr;
@@ -426,7 +426,7 @@ impl Cli {
                                 cancel_token.clone(),
                                 sim_addr,
                                 execution,
-                                hold_for_editor,
+                                interactive,
                                 terrain_offline,
                             ));
                         let mut interrupted = false;
@@ -475,7 +475,7 @@ impl Cli {
         rt: Runtime,
         cancel_token: CancelToken,
         _execution: elodin_editor::run::RecipeExecution,
-        _hold_for_editor: bool,
+        _interactive: bool,
     ) -> miette::Result<JoinHandle<miette::Result<()>>> {
         Ok(std::thread::spawn(move || {
             rt.block_on(async move {
