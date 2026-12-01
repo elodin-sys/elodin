@@ -351,7 +351,7 @@ def estimate(
 
 
 # 300 Hz, at the head of the chain: mekf6_update | sim.system()
-@el.map
+@el.map_seq
 def mekf6_update(
     gyro: Gyro,
     accel: Accel,

@@ -81,7 +81,7 @@ def forward(policy: ty.Mapping) -> tuple[ty.Callable, bool]:
 def _hold(phase, a, new):
     act = phase < 0.5
     phase = jnp.where(phase > TICKS_PER_STEP - 1.5, 0.0, phase + 1.0)
-    return jnp.where(act, new, a), phase
+    return jax.lax.cond(act, new, lambda: a), phase
 
 
 def system(controller: str | ty.Mapping) -> el.System:
@@ -89,22 +89,22 @@ def system(controller: str | ty.Mapping) -> el.System:
     fn, needs_critic = forward(policy)
     if needs_critic:
 
-        @el.map
+        @el.map_seq
         def policy_b1(
             obs: policy_io.PolicyObs,
             critic: policy_io.CriticObs,
             a: policy_io.PolicyAction,
             phase: PolicyPhase,
         ) -> tuple[policy_io.PolicyAction, PolicyPhase]:
-            return _hold(phase, a, fn(obs, critic))
+            return _hold(phase, a, lambda: fn(obs, critic))
 
         return policy_b1
 
-    @el.map
+    @el.map_seq
     def policy_step(
         obs: policy_io.PolicyObs, a: policy_io.PolicyAction, phase: PolicyPhase
     ) -> tuple[policy_io.PolicyAction, PolicyPhase]:
-        return _hold(phase, a, fn(obs, None))
+        return _hold(phase, a, lambda: fn(obs, None))
 
     return policy_step
 

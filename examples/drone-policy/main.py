@@ -10,7 +10,7 @@ Settings come from the environment, since elodin owns the command line:
   (b0-nominal, b0-dr, b1-dr); default the shipped policy in policy/
 - DRONE_N (16), DRONE_SEED (0), DRONE_DR (1), DRONE_THROW (1)
 - DRONE_ESTIMATOR: default the policy's training estimator
-- DRONE_BACKEND: cranelift (default) or jax-cpu
+- ELODIN_BACKEND: cranelift (default) or jax-cpu
 """
 
 import os
@@ -36,5 +36,4 @@ world.run(
     generate_real_time=True,
     max_ticks=1500,
     interactive=False,
-    backend=env.get("DRONE_BACKEND") or "cranelift",
 )
