@@ -1285,6 +1285,7 @@ Later frames keep their spacing from the file, so frame `i` lands at the first f
   Keyframes a second or two apart (`-g` frames) keep scrubbing in the editor responsive.
 - The name must not belong to a sensor camera that records raw frames.
 - A name that already has frames only accepts video that starts after its last frame.
+- Every frame is read and checked before anything is written, so a rejected file leaves the database unchanged.
 
 ###### **Example**
 

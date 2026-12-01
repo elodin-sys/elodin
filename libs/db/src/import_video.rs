@@ -85,13 +85,28 @@ pub fn run(
     let converter = AnnexBConverter::new(params)
         .with_nal_length_size(usize::from(avcc.length_size_minus_one) + 1)
         .map_err(|err| invalid_input(format!("{source}: {err}")))?;
-
-    let mut timestamps = Vec::with_capacity(track.samples.len());
-    for sample in &track.samples {
+    let mut reader = &file;
+    let mut read_frame = |sample: &re_mp4::Sample| -> Result<Vec<u8>, Error> {
         if sample.offset.saturating_add(sample.size) > file_len {
             return Err(invalid_input(format!("{source}: file is truncated")));
         }
-        let pts_us = (i128::from(sample.composition_timestamp) * 1_000_000)
+        let mut avc = vec![0; sample.size as usize];
+        reader.seek(SeekFrom::Start(sample.offset))?;
+        reader.read_exact(&mut avc)?;
+        converter
+            .convert(&avc)
+            .map_err(|err| invalid_input(format!("{source}: frame {}: {err}", sample.id)))
+    };
+
+    // Every frame is read and converted here so a bad file writes nothing.
+    let first_pts = track
+        .samples
+        .first()
+        .map_or(0, |sample| sample.composition_timestamp);
+    let mut timestamps = Vec::with_capacity(track.samples.len());
+    for sample in &track.samples {
+        let pts_us = ((i128::from(sample.composition_timestamp) - i128::from(first_pts))
+            * 1_000_000)
             .checked_div(i128::from(track.timescale))
             .ok_or_else(|| invalid_input(format!("{source}: video track has no timescale")))?;
         let timestamp = start + pts_us as i64;
@@ -100,6 +115,7 @@ pub fn run(
                 "{source}: frames are stored out of display order (B-frames); {REENCODE}"
             )));
         }
+        read_frame(sample)?;
         timestamps.push(timestamp);
     }
     let (Some(&first), Some(&last)) = (timestamps.first(), timestamps.last()) else {
@@ -149,28 +165,17 @@ pub fn run(
             &db.path,
         )
     })?;
-    let mut reader = &file;
-    let mut skipped = 0usize;
     for (sample, &timestamp) in track.samples.iter().zip(&timestamps) {
-        let mut avc = vec![0; sample.size as usize];
-        reader.seek(SeekFrom::Start(sample.offset))?;
-        reader.read_exact(&mut avc)?;
-        match converter.convert(&avc) {
-            Ok(annexb) => db.push_msg(Timestamp(timestamp), id, &annexb)?,
-            Err(_) => skipped += 1,
-        }
+        db.push_msg(Timestamp(timestamp), id, &read_frame(sample)?)?;
     }
     db.flush_all()?;
 
     println!(
         "Imported {} frames ({}x{}, {:.1}s) from {source} as \"{name}\", first frame at {first} µs",
-        timestamps.len() - skipped,
+        timestamps.len(),
         avc1.width,
         avc1.height,
         (last - first) as f64 / 1_000_000.0
     );
-    if skipped > 0 {
-        println!("  Skipped {skipped} undecodable frame(s)");
-    }
     Ok(())
 }
