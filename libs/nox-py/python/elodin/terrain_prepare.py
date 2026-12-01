@@ -11,6 +11,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -22,6 +23,9 @@ ROOT = "https://tile.googleapis.com/v1/3dtiles/root.json"
 IDENTITY = np.eye(4)
 MAX_RESOURCE_BYTES = 256 * 1024 * 1024
 MAX_PACKAGE_BYTES = 4 * 1024**3
+# A degree is about 111 km. This slack covers a JSON round-trip of the bounds
+# without treating a genuinely smaller package as sufficient.
+COVERAGE_TOLERANCE_DEG = 1e-5
 
 
 def canonical(url):
@@ -46,7 +50,7 @@ def read_json(path):
     return value
 
 
-def validate_package(directory, request):
+def validate_package(directory, request, *, exact=False):
     """Verify declared coverage and every prepared file before an offline run."""
     manifest = read_json(directory / "prepared-region.json")
     from .terrain import TerrainRegion
@@ -67,18 +71,13 @@ def validate_package(directory, request):
     except (KeyError, TypeError) as error:
         raise ValueError("Malformed terrain package manifest") from error
     regions = json.loads(json.dumps(request["regions"]))
+    if exact and previous_regions != regions:
+        raise ValueError("Prepared terrain regions changed; prepare the requested coverage")
     if manifest.get("version") != 1 or manifest.get("asset_id") != request["asset_id"]:
         raise ValueError("Terrain package provider/version mismatch")
     for region in regions:
         w, s, e, n = region["bounds"]
-        if not any(
-            old["bounds"][0] <= w
-            and old["bounds"][1] <= s
-            and old["bounds"][2] >= e
-            and old["bounds"][3] >= n
-            and old["max_error"] <= region["max_error"]
-            for old in previous_regions
-        ):
+        if not any(_covers(old, w, s, e, n, region["max_error"]) for old in previous_regions):
             raise ValueError("Prepared terrain does not cover the requested region/detail")
     if "tileset.json" not in files or "package.json" not in files:
         raise ValueError("Terrain package has no verified entrypoint")
@@ -89,6 +88,18 @@ def validate_package(directory, request):
         if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise ValueError(f"Terrain file changed or is corrupt: {relative}")
     return manifest
+
+
+def _covers(prepared, west, south, east, north, max_error) -> bool:
+    slack = COVERAGE_TOLERANCE_DEG
+    left, bottom, right, top = prepared["bounds"]
+    return (
+        left <= west + slack
+        and bottom <= south + slack
+        and right >= east - slack
+        and top >= north - slack
+        and prepared["max_error"] <= max_error
+    )
 
 
 def trig_interval(lo, hi, cosine=False):
@@ -245,17 +256,21 @@ class GoogleSource:
         self.cache.mkdir(parents=True, exist_ok=True)
 
     def download(self, request):
-        try:
-            with urlopen(request, timeout=60) as response:
-                data = response.read(MAX_RESOURCE_BYTES + 1)
-        except HTTPError as error:
-            raise ValueError(
-                f"Terrain download failed (HTTP {error.code}); rerun preparation to retry"
-            ) from None
-        except (URLError, TimeoutError):
-            raise ValueError(
-                "Terrain download failed or timed out; rerun preparation to retry"
-            ) from None
+        for attempt in range(3):
+            try:
+                with urlopen(request, timeout=60) as response:
+                    data = response.read(MAX_RESOURCE_BYTES + 1)
+                break
+            except HTTPError as error:
+                message = f"Terrain download failed (HTTP {error.code}); rerun preparation to retry"
+                if error.code not in {408, 429, 500, 502, 503, 504}:
+                    raise ValueError(message) from None
+            except (URLError, TimeoutError, ConnectionError):
+                message = "Terrain download failed or timed out; rerun preparation to retry"
+            if attempt == 2:
+                raise ValueError(message) from None
+            print("Temporary terrain download failure; retrying…", flush=True)
+            time.sleep(2**attempt)
         if len(data) > MAX_RESOURCE_BYTES:
             raise ValueError("Terrain resource exceeds the preparation size limit")
         self.bytes += len(data)
@@ -466,7 +481,7 @@ def prepare(request, source):
         raise ValueError("Terrain output must not be a symbolic link")
     if output.exists():
         try:
-            result = validate_package(output, request)
+            result = validate_package(output, request, exact=True)
             print(
                 f"Terrain ready: {result['tiles']} tiles, {result['bytes'] / 1e6:.1f} MB (reused)",
                 flush=True,
@@ -577,7 +592,7 @@ def main():
     request = read_json(Path(sys.argv[1]))
     # A valid package is usable without any provider connection or credentials.
     try:
-        report = validate_package(Path(request["output"]), request)
+        report = validate_package(Path(request["output"]), request, exact=True)
     except (FileNotFoundError, ValueError):
         cache = (
             Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))

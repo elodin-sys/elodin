@@ -38,9 +38,13 @@ __pycache__
 
 # Optional MLIR regression fixtures (customer artifacts, too large for git)
 **/*.stablehlo.mlir
+# The elodin-model test model is hand-written and a few lines long.
+!libs/elodin-model/tests/fixtures/**/*.stablehlo.mlir
 
 # examples
 betaflight_*
+!scripts/ci/betaflight_perf.py
+!scripts/ci/betaflight_perf.sh
 eeprom.bin
 nasa_spice_data/
 

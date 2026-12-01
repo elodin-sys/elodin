@@ -6,6 +6,7 @@ use impeller::types::ComponentId;
 use crate::error::Error;
 use crate::exec::ExecMetadata;
 use crate::profile::{BatchTimings, Profiler, TickTimings};
+use crate::tick_metrics::{BackendReport, CompileReport};
 use crate::world::World;
 
 type TickFn = unsafe extern "C" fn(*const *const u8, *mut *mut u8);
@@ -18,7 +19,7 @@ pub struct CraneliftExec {
     output_keep_mask: Vec<bool>,
     mutable_overlap: Vec<(usize, usize)>,
     output_buffers: Vec<Vec<u8>>,
-    dup_scratch: Vec<u8>,
+    dup_scratch: Vec<Vec<u8>>,
     // Preallocated pointer scratch reused every tick to avoid per-tick
     // `Vec` allocations in the hot loop. Contents are rewritten every
     // invocation, but the allocations themselves are stable.
@@ -26,6 +27,9 @@ pub struct CraneliftExec {
     output_ptrs: Vec<*mut u8>,
     _compiled: cranelift_mlir::lower::CompiledModule,
     checkpoint_done: bool,
+    input_bytes: u64,
+    workers: usize,
+    pub compile_ms: CompileReport,
 }
 
 // Safety: `CraneliftExec` is wrapped by `WorldExec` which is stored in
@@ -98,17 +102,23 @@ impl CraneliftExec {
             })
             .collect();
 
-        let mut output_buffers = Vec::new();
-        let mut max_buf_size = 0usize;
-        for id in &output_ids {
+        let buffer = |id: &ComponentId| -> Result<Vec<u8>, Error> {
             let col = world.column_by_id(*id).ok_or(Error::ComponentNotFound)?;
-            max_buf_size = max_buf_size.max(col.column.len());
-            output_buffers.push(vec![0u8; col.column.len()]);
-        }
-        let dup_scratch = vec![0u8; max_buf_size.max(1024)];
+            Ok(vec![0u8; col.column.len()])
+        };
+        let output_buffers = output_ids.iter().map(buffer).collect::<Result<_, _>>()?;
+        // The tick writes results straight into its output buffers, so no two may share one.
+        let dup_scratch = (metadata.ret_ids.iter().zip(&output_keep_mask))
+            .filter(|(_, keep)| !**keep)
+            .map(|(id, _)| buffer(id))
+            .collect::<Result<_, _>>()?;
 
         let input_ptrs = vec![std::ptr::null(); input_ids.len()];
         let output_ptrs = vec![std::ptr::null_mut(); output_keep_mask.len()];
+        let input_bytes = input_ids
+            .iter()
+            .map(|id| buffer(id).map(|b| b.len() as u64))
+            .sum::<Result<_, _>>()?;
 
         Ok(Self {
             metadata,
@@ -123,7 +133,27 @@ impl CraneliftExec {
             output_ptrs,
             _compiled: compiled,
             checkpoint_done: false,
+            input_bytes,
+            workers: world.metadata.workers,
+            compile_ms: CompileReport::default(),
         })
+    }
+
+    pub fn backend_report(&self) -> BackendReport {
+        let output_bytes = self
+            .output_buffers
+            .iter()
+            .chain(&self.dup_scratch)
+            .map(|b| b.len() as u64)
+            .sum();
+        BackendReport {
+            name: "cranelift",
+            workers: self.workers,
+            input_bytes_per_invocation: self.input_bytes,
+            output_bytes_per_invocation: output_bytes,
+            compile_ms: Some(self.compile_ms),
+            ..Default::default()
+        }
     }
 
     pub fn invoke_batch(
@@ -143,13 +173,14 @@ impl CraneliftExec {
                     .as_ptr();
             }
 
-            let mut dedup_idx = 0usize;
+            let (mut dedup_idx, mut dup_idx) = (0usize, 0usize);
             for (slot, keep) in self.output_keep_mask.iter().enumerate() {
                 if *keep {
                     self.output_ptrs[slot] = self.output_buffers[dedup_idx].as_mut_ptr();
                     dedup_idx += 1;
                 } else {
-                    self.output_ptrs[slot] = self.dup_scratch.as_mut_ptr();
+                    self.output_ptrs[slot] = self.dup_scratch[dup_idx].as_mut_ptr();
+                    dup_idx += 1;
                 }
             }
 
@@ -184,11 +215,12 @@ impl CraneliftExec {
 
         for (slot, id) in self.output_ids.iter().enumerate() {
             let host = world.host.get_mut(id).ok_or(Error::ComponentNotFound)?;
-            let src = &self.output_buffers[slot];
-            if host.buffer.len() != src.len() {
+            let out = &mut self.output_buffers[slot];
+            if host.buffer.len() != out.len() {
                 return Err(Error::ValueSizeMismatch);
             }
-            host.buffer.copy_from_slice(src);
+            // Every tick writes each output in full, so the old column can take the next one.
+            std::mem::swap(&mut host.buffer, out);
         }
 
         Ok(TickTimings::default())

@@ -38,6 +38,7 @@ from typing_extensions import TypeVarTuple, Unpack
 import elodin.jaxsim
 
 from .elodin import *
+from . import determinism as determinism
 from . import monte_carlo as monte_carlo
 from . import ui as ui
 from .terrain import (
@@ -165,7 +166,16 @@ def _capture_simulation_source(db_path: str, entrypoint: str) -> None:
     )
 
 
-def system(func) -> System:
+def _system_name(func) -> str:
+    return f"{func.__module__}.{func.__qualname__}"
+
+
+def system(func=None, *, name: Optional[str] = None) -> System:
+    """`name` identifies the system in compiled code and timing; it defaults to the function's
+    module and qualified name."""
+    if func is None:
+        return lambda func: system(func, name=name)
+    name = name or _system_name(func)
     sig = inspect.signature(func)
     # TODO(sphw): use varadict function
     params = sig.parameters
@@ -188,15 +198,23 @@ def system(func) -> System:
             output = func(*new_args)
             return output.output(builder, args)
 
+        inner.__name__ = inner.__qualname__ = name
         return inner
 
-    return PyFnSystem(outer, input_ids, output_ids, edge_ids, func.__repr__()).system()
+    return PyFnSystem(outer, input_ids, output_ids, edge_ids, name).system()
 
 
 T = TypeVar("T")
 S = TypeVarTuple("S")
 A = TypeVarTuple("A")
 B = TypeVarTuple("B")
+
+PreCommit = Callable[[int, WorldStepContext], None] | NativeStepHook
+"""A `pre_commit` hook; a list of them runs in order."""
+
+# Entities per traced call of `Query.map` when the Cranelift backend has workers. Even, so the
+# kernels pair lanes as in one whole-column call and outputs keep their bits.
+MAP_CHUNK = 2
 
 
 class Query(Generic[Unpack[A]]):
@@ -210,12 +228,16 @@ class Query(Generic[Unpack[A]]):
         inner: QueryInner,
         component_data: list[Component],
         component_classes: list[type[Any]],
+        cranelift: bool = False,
+        workers: int = 1,
     ):
         self.bufs = inner.arrays()
         self.inner = inner
         self.component_data = component_data
         self.component_classes = component_classes
         self.batch1 = getattr(inner, "batch1", False)
+        self.cranelift = cranelift
+        self.workers = workers
 
     def map(
         self,
@@ -226,24 +248,32 @@ class Query(Generic[Unpack[A]]):
 
         It will convert `jax.lax.cond` which only evaluates one consequent to
         `jax.lax.select` which always evaluates both consequents. If one of the
-        consequents is seldom needed and expensive, consider using `map_seq`.
+        consequents is seldom needed and expensive, or `f` is large, consider
+        using `map_seq`. With workers on Cranelift, chunks of entities run in
+        parallel.
         """
         out_tps_tuple: Tuple[Annotated[Any, Component], ...] = (
             (out_tps,) if not isinstance(out_tps, tuple) else out_tps
         )
 
+        def per_entity(b):
+            return f(*[from_array(cls, x) for (x, cls) in zip(b, self.component_classes)])  # type: ignore
+
         if self.batch1:
             buf = f(
                 *[from_array(cls, x) for (x, cls) in zip(self.bufs, self.component_classes)]  # type: ignore
             )
+        elif self.cranelift and self.workers > 1 and self.bufs and len(self.bufs[0]) > MAP_CHUNK:
+            # Names the compiled chunk function after `f` in profiles.
+            per_entity.__name__ = getattr(f, "__name__", "map")
+            chunk = jax.jit(jax.vmap(per_entity))
+            parts = [
+                chunk([b[i : i + MAP_CHUNK] for b in self.bufs])
+                for i in range(0, len(self.bufs[0]), MAP_CHUNK)
+            ]
+            buf = jax.tree_util.tree_map(lambda *xs: jax.numpy.concatenate(xs), *parts)
         else:
-            buf = jax.vmap(
-                lambda b: f(
-                    *[from_array(cls, x) for (x, cls) in zip(b, self.component_classes)]  # type: ignore
-                ),
-                in_axes=0,
-                out_axes=0,
-            )(self.bufs)
+            buf = jax.vmap(per_entity, in_axes=0, out_axes=0)(self.bufs)
         (bufs, _) = tree_flatten(buf)
         inner = None
         component_data = []
@@ -258,7 +288,7 @@ class Query(Generic[Unpack[A]]):
             component_classes += [out_tp]
         if inner is None:
             raise Exception("query returned no components")
-        return Query(inner, component_data, component_classes)
+        return Query(inner, component_data, component_classes, self.cranelift, self.workers)
 
     def map_seq(
         self,
@@ -268,8 +298,9 @@ class Query(Generic[Unpack[A]]):
         """This maps a query to another query via a given function f sequentially.
 
         It will not convert `jax.lax.cond` which only evaluates one consequent
-        to `jax.lax.select` which always evaluates both consequents. Only use
-        this if one of your consequents is very expensive to compute.
+        to `jax.lax.select` which always evaluates both consequents. On Cranelift
+        `f` compiles once and runs for each entity, which is faster than `map`
+        when `f` is large, such as a filter update.
         """
         out_tps_tuple: Tuple[Annotated[Any, Component], ...] = (
             (out_tps,) if not isinstance(out_tps, tuple) else out_tps
@@ -293,6 +324,23 @@ class Query(Generic[Unpack[A]]):
                 result = call_single(0)
                 flat, _ = tree_flatten(result)
                 bufs = [jax.numpy.expand_dims(b, axis=0) for b in flat]
+            elif self.cranelift:
+
+                def per_entity(*entity_inputs):
+                    return f(
+                        *[
+                            from_array(cls, x)
+                            for (x, cls) in zip(entity_inputs, self.component_classes)
+                        ]
+                    )
+
+                # Names the one compiled per-entity function after `f` in profiles.
+                per_entity.__name__ = getattr(f, "__name__", "per_entity")
+                call = jax.jit(per_entity)
+                rows = [
+                    tree_flatten(call(*[b[i] for b in self.bufs]))[0] for i in range(batch_size)
+                ]
+                bufs = [jax.numpy.stack(leaves) for leaves in zip(*rows)]
             else:
 
                 def scan_body(carry, entity_inputs):
@@ -319,13 +367,15 @@ class Query(Generic[Unpack[A]]):
             component_classes += [out_tp]
         if inner is None:
             raise Exception("query returned no components")
-        return Query(inner, component_data, component_classes)
+        return Query(inner, component_data, component_classes, self.cranelift, self.workers)
 
     def join(self, other: "Query[Unpack[A]]") -> "Query[Any]":
         return Query(
             self.inner.join_query(other.inner),
             self.component_data + other.component_data,
             self.component_classes + other.component_classes,
+            self.cranelift,
+            self.workers,
         )
 
     @staticmethod
@@ -350,6 +400,8 @@ class Query(Generic[Unpack[A]]):
             QueryInner.from_builder(builder, ids, args),
             component_data,
             component_classes,
+            builder.cranelift,
+            builder.workers,
         )
 
     def output(self, builder: SystemBuilder, args: list[Any]) -> Any:
@@ -366,8 +418,15 @@ class Query(Generic[Unpack[A]]):
 
 
 def map(
-    func: Callable[..., Union[Tuple[Annotated[Any, Component], ...], Annotated[Any, Component]]],
+    func: Optional[
+        Callable[..., Union[Tuple[Annotated[Any, Component], ...], Annotated[Any, Component]]]
+    ] = None,
+    *,
+    name: Optional[str] = None,
 ) -> System:
+    """Runs `func` for each entity; `name` is as for `system`."""
+    if func is None:
+        return lambda func: map(func, name=name)
     sig = inspect.signature(func)
     tys = list(sig.parameters.values())
     query = Query[tuple(ty.annotation for ty in tys)]  # type: ignore
@@ -375,21 +434,28 @@ def map(
     if isinstance(return_ty, types.GenericAlias):
         return_ty = tuple(return_ty.__args__)
 
-    @system
     def inner(q: query) -> Query[return_ty]:  # type: ignore
         return q.map(return_ty, func)
 
-    return inner
+    return system(inner, name=name or _system_name(func))
 
 
 def map_seq(
-    func: Callable[..., Union[Tuple[Annotated[Any, Component], ...], Annotated[Any, Component]]],
+    func: Optional[
+        Callable[..., Union[Tuple[Annotated[Any, Component], ...], Annotated[Any, Component]]]
+    ] = None,
+    *,
+    name: Optional[str] = None,
 ) -> System:
     """Like @map but uses sequential execution instead of vmap.
 
     This preserves jax.lax.cond semantics (only one branch executes).
-    Use when one branch of a conditional is expensive and rarely needed.
+    Use when one branch of a conditional is expensive and rarely needed, or
+    when the function is large: on Cranelift it compiles once and runs for
+    each entity.
     """
+    if func is None:
+        return lambda func: map_seq(func, name=name)
     sig = inspect.signature(func)
     tys = list(sig.parameters.values())
     query = Query[tuple(ty.annotation for ty in tys)]  # type: ignore
@@ -397,11 +463,10 @@ def map_seq(
     if isinstance(return_ty, types.GenericAlias):
         return_ty = tuple(return_ty.__args__)
 
-    @system
     def inner(q: query) -> Query[return_ty]:  # type: ignore
         return q.map_seq(return_ty, func)
 
-    return inner
+    return system(inner, name=name or _system_name(func))
 
 
 def from_array(cls, arr):
@@ -707,6 +772,12 @@ class World(WorldBuilder):
         start_timestamp: Optional[int] = None,
         log_level: Optional[str] = None,
         backend: str = "cranelift",
+        on_receipt: Optional[Callable[[dict], None]] = None,
+        workers: int = 1,
+        pre_commit: Optional[PreCommit | list[PreCommit]] = None,
+        timing: Optional[Timing] = None,
+        synchronous_commits: bool = False,
+        determinism_trace: Optional[DeterminismTrace] = None,
     ):
         current_frame = inspect.currentframe()
         if current_frame is None:
@@ -733,6 +804,12 @@ class World(WorldBuilder):
             log_level,
             backend,
             simulation_source_entrypoint,
+            on_receipt,
+            workers,
+            pre_commit,
+            timing,
+            synchronous_commits,
+            determinism_trace,
         )
         locals = frame.f_locals
         if not interactive and addr is not None:
@@ -755,6 +832,8 @@ class World(WorldBuilder):
         db_path: Optional[str] = None,
         backend: str = "cranelift",
         start_timestamp: Optional[int] = None,
+        workers: int = 1,
+        timing: Optional[Timing] = None,
     ) -> Exec:
         return super().build(
             system,
@@ -767,6 +846,8 @@ class World(WorldBuilder):
             db_path,
             backend,
             start_timestamp,
+            workers,
+            timing,
         )
 
     def to_jax(
@@ -775,11 +856,11 @@ class World(WorldBuilder):
         simulation_rate: float = 120.0,
         default_playback_speed: float = 1.0,
         max_ticks: Optional[int] = None,
+        workers: Optional[int] = None,
     ) -> jaxsim.JaxSim:
-        obj, ins, outs, state, dictionary, entity_dict, component_entity_dict = super().to_jax_func(
-            system, simulation_rate, default_playback_speed, max_ticks
-        )
-        sim_object = jaxsim.JaxSim(
+        """With `workers`, systems trace as `World.run(workers=...)` runs them on the Cranelift
+        backend, so the step reproduces its bits; `export_model` compiles for that count."""
+        (
             obj,
             ins,
             outs,
@@ -787,5 +868,39 @@ class World(WorldBuilder):
             dictionary,
             entity_dict,
             component_entity_dict,
+            component_metadata_dict,
+        ) = super().to_jax_func(system, simulation_rate, default_playback_speed, max_ticks, workers)
+        return jaxsim.JaxSim(
+            obj,
+            ins,
+            outs,
+            state,
+            dictionary,
+            entity_dict,
+            component_entity_dict,
+            workers=workers or 1,
+            simulation_rate=simulation_rate,
+            component_metadata=component_metadata_dict,
         )
-        return sim_object
+
+    def export_model(
+        self,
+        system: System,
+        path: str | os.PathLike,
+        simulation_rate: float = 120.0,
+        default_playback_speed: float = 1.0,
+        max_ticks: Optional[int] = None,
+        workers: Optional[int] = None,
+        interfaces: Optional[dict[str, BatchHandle]] = None,
+        cpu: str = "native",
+    ) -> jaxsim.JaxSim:
+        """Build and export a passive native model; the caller owns its schedule and I/O."""
+        sim = self.to_jax(
+            system,
+            simulation_rate=simulation_rate,
+            default_playback_speed=default_playback_speed,
+            max_ticks=max_ticks,
+            workers=workers,
+        )
+        sim.export_model(path, interfaces=interfaces, cpu=cpu)
+        return sim

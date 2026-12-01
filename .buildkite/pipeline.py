@@ -228,6 +228,31 @@ test_steps = [
                 command="python3 -m pytest examples/betaflight-sitl/tests -q",
             ),
             nix_step(
+                label=":python: many-agents",
+                flake=".#run",
+                command="""
+python3 examples/many-agents/controller/build.py
+python3 examples/many-agents/hook/build.py
+python3 -m pytest examples/many-agents/tests -q
+python3 examples/many-agents/benchmark.py --sizes 2 --modes runtime,local,lockstep,lockstep-history --warmup-ticks 10 --measured-ticks 50 --repeats 1 --no-paced --witness raw --replay-witness --output /tmp/many-agents-ci
+""",
+            ),
+            nix_step(
+                label=":python: ball-cpp",
+                flake=".#run",
+                command="bash examples/ball-cpp/run.sh",
+            ),
+            nix_step(
+                label=":python: many-agents-cpp",
+                flake=".#run",
+                command="bash examples/many-agents-cpp/run.sh",
+            ),
+            nix_step(
+                label=":c: passive model ABI",
+                flake=".#run",
+                command="bash scripts/ci/elodin_model_abi.sh",
+            ),
+            nix_step(
                 label=":python: frames",
                 flake=".#run",
                 command="python3 examples/frames/main.py",
@@ -262,6 +287,19 @@ test_steps = [
     group(
         name=":racehorse: performance",
         steps=[
+            {
+                **nix_step(
+                    emoji=":racehorse:",
+                    label="betaflight-sitl headless",
+                    flake=".#run",
+                    command="python3 scripts/ci/test_betaflight_perf.py && timeout --signal=TERM --kill-after=10s 40m bash scripts/ci/betaflight_perf.sh",
+                ),
+                # Constant across builds/PRs: fixed firmware ports and every A/B
+                # repetition, confirmation, EEPROM init and cleanup share this lock.
+                "concurrency_group": "betaflight-sitl-performance",
+                "concurrency": 1,
+                "timeout_in_minutes": 45,
+            },
             nix_step(
                 emoji=":racehorse:",
                 label="perf-elodin-db",

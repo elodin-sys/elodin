@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "aleph-serial-bridge"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "blackbox",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "aleph-setup"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "fastrand 1.9.0",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "aleph-status"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "db-macros",
@@ -1230,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "betaflight-sitl-controller"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
@@ -1256,8 +1256,8 @@ dependencies = [
 
 [[package]]
 name = "bevy-cesium"
-version = "0.5.0"
-source = "git+https://github.com/elodin-sys/bevy-cesium?rev=d1cec48a6710f3b4f4f1677d9e54c8b4b7cb6f35#d1cec48a6710f3b4f4f1677d9e54c8b4b7cb6f35"
+version = "0.5.7"
+source = "git+https://github.com/elodin-sys/bevy-cesium?rev=18cbe4b26235d5127fdaab08334ef127a2595b11#18cbe4b26235d5127fdaab08334ef127a2595b11"
 dependencies = [
  "bevy",
  "cxx",
@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "bevy_ai_skybox"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "bevy",
  "chrono",
@@ -3212,7 +3212,7 @@ dependencies = [
 
 [[package]]
 name = "blackbox"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "zerocopy",
 ]
@@ -3759,7 +3759,7 @@ checksum = "fe6d2e5af09e8c8ad56c969f2157a3d4238cebc7c55f0a517728c38f7b200f81"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width 0.1.14",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]
@@ -3770,7 +3770,7 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width 0.1.14",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]
@@ -4325,7 +4325,7 @@ dependencies = [
 
 [[package]]
 name = "cranelift-mlir"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -4334,9 +4334,11 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "cranelift-object",
  "faer",
  "libm",
  "memmap2",
+ "object 0.38.1",
  "rayon",
  "serde",
  "serde_json",
@@ -4365,6 +4367,21 @@ checksum = "c3ec0cc1a54e22925eacf4fc3dc815f907734d3b377899d19d52bec04863e853"
 dependencies = [
  "cranelift-codegen",
  "libc",
+ "target-lexicon 0.13.5",
+]
+
+[[package]]
+name = "cranelift-object"
+version = "0.130.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7ba77dfd064abe703cc6697c2c3abec28038f5133089cfb2081fd109ac1d9db"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-control",
+ "cranelift-module",
+ "log",
+ "object 0.38.1",
  "target-lexicon 0.13.5",
 ]
 
@@ -5357,7 +5374,7 @@ dependencies = [
 
 [[package]]
 name = "db-macros"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "convert_case 0.6.0",
  "darling 0.20.11",
@@ -5700,7 +5717,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elodin"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "base64 0.22.1",
  "bevy",
@@ -5741,7 +5758,7 @@ dependencies = [
 
 [[package]]
 name = "elodin-db"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -5838,7 +5855,7 @@ dependencies = [
 
 [[package]]
 name = "elodin-db-tests"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "arrow",
  "elodin-db",
@@ -5853,6 +5870,7 @@ dependencies = [
  "postcard-schema",
  "serde",
  "stellarator",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
@@ -5861,7 +5879,7 @@ dependencies = [
 
 [[package]]
 name = "elodin-editor"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "ab_glyph",
  "arc-swap",
@@ -5957,7 +5975,7 @@ dependencies = [
 
 [[package]]
 name = "elodin-macros"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "convert_case 0.6.0",
  "darling 0.20.11",
@@ -5968,8 +5986,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "elodin-model"
+version = "0.21.2-alpha.0"
+dependencies = [
+ "cc",
+ "cranelift-mlir",
+ "libloading",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "elodin-web"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "bevy",
  "console_error_panic_hook",
@@ -6190,7 +6219,7 @@ checksum = "f8970033a4282a7bcf899b38b5ed3a58b732fe093d03785d58648515d8d309da"
 
 [[package]]
 name = "eql"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "bevy_geo_frames",
  "bevy_math",
@@ -7047,7 +7076,7 @@ dependencies = [
  "vec_map",
  "wasm-bindgen",
  "web-sys",
- "windows 0.48.0",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -7315,7 +7344,7 @@ checksum = "b40ca9252762c466af32d0b1002e91e4e1bc5398f77455e55474deb466355ff5"
 
 [[package]]
 name = "gst-elodin-plugin"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "gst-plugin-version-helper",
@@ -7509,7 +7538,7 @@ dependencies = [
 
 [[package]]
 name = "hamann-chen-line"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
@@ -7949,7 +7978,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.57.0",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -8174,7 +8203,7 @@ checksum = "6e44b0a4eaa4c82f441d50a963f2d5f05a787240aeee097597033e72accfd22f"
 
 [[package]]
 name = "impeller"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "bevy",
  "const-fnv1a-hash",
@@ -8198,7 +8227,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-bbq"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "bbqueue",
  "impeller",
@@ -8207,7 +8236,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-bevy"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "address",
  "bbqueue",
@@ -8239,7 +8268,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-cli"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -8268,7 +8297,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-frame"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "cobs 0.2.3",
  "impeller",
@@ -8276,7 +8305,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-kdl"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "bevy_geo_frames",
  "impeller",
@@ -8292,7 +8321,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-stellar"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "bbqueue",
  "fastrand 2.5.0",
@@ -8313,7 +8342,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-wkt"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "bevy",
  "bevy_geo_frames",
@@ -8471,7 +8500,7 @@ checksum = "d57a1694cff80cdd6c8a4cae63984578e2617528d3c266e53f56dfd3e279e9f7"
 
 [[package]]
 name = "inscriber"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
@@ -9162,7 +9191,7 @@ dependencies = [
 
 [[package]]
 name = "lqr"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
@@ -9473,7 +9502,7 @@ dependencies = [
 
 [[package]]
 name = "mekf"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
@@ -9704,7 +9733,7 @@ dependencies = [
 
 [[package]]
 name = "monte-carlo"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "chrono",
  "csv",
@@ -10238,7 +10267,7 @@ dependencies = [
 
 [[package]]
 name = "nox"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "approx",
  "bevy_math",
@@ -10267,14 +10296,14 @@ dependencies = [
 
 [[package]]
 name = "nox-array"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "zerocopy",
 ]
 
 [[package]]
 name = "nox-frames"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "approx",
  "hifitime",
@@ -10284,11 +10313,12 @@ dependencies = [
 
 [[package]]
 name = "nox-py"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "approx",
  "arrow",
  "bevy_geo_frames",
+ "blake3",
  "bytemuck",
  "byteorder",
  "bytes",
@@ -10305,6 +10335,7 @@ dependencies = [
  "impeller-stellar",
  "impeller-wkt",
  "indicatif 0.17.11",
+ "libloading",
  "miette 7.6.0",
  "ndarray 0.16.1",
  "nox",
@@ -10946,6 +10977,18 @@ version = "0.37.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe"
 dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "object"
+version = "0.38.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "271638cd5fa9cca89c4c304675ca658efc4e64a66c716b7cfe1afb4b9611dbbc"
+dependencies = [
+ "crc32fast",
+ "hashbrown 0.16.1",
+ "indexmap 2.14.2",
  "memchr",
 ]
 
@@ -11671,7 +11714,7 @@ dependencies = [
 
 [[package]]
 name = "postcard-c-codegen"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "clap 4.6.7",
  "convert_case 0.6.0",
@@ -11988,8 +12031,8 @@ version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
- "heck 0.4.1",
- "itertools 0.10.5",
+ "heck 0.5.0",
+ "itertools 0.14.0",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -12023,7 +12066,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -12577,7 +12620,7 @@ dependencies = [
 
 [[package]]
 name = "rc-jet-controller"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
@@ -12948,7 +12991,7 @@ dependencies = [
 
 [[package]]
 name = "roci"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "bbqueue",
@@ -12974,7 +13017,7 @@ dependencies = [
 
 [[package]]
 name = "roci-adcs"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "approx",
  "nox",
@@ -13047,14 +13090,14 @@ dependencies = [
 
 [[package]]
 name = "rtsp-ingest"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rtsp-streamer"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
@@ -13242,7 +13285,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "s10"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "async-watcher",
  "cargo_metadata",
@@ -13884,7 +13927,7 @@ version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "287f59010008f0d7cf5e3b03196d666c1acc46c8d3e9cf34c28a1a7157601e72"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -14020,7 +14063,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stellarator"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "blocking",
  "futures",
@@ -14048,11 +14091,11 @@ dependencies = [
 
 [[package]]
 name = "stellarator-buf"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 
 [[package]]
 name = "stellarator-macros"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -14192,7 +14235,7 @@ version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
 dependencies = [
- "skrifa 0.39.0",
+ "skrifa 0.42.1",
  "yazi",
  "zeno",
 ]
@@ -14488,7 +14531,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "tegrastats-bridge"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "db-macros",
@@ -14712,14 +14755,15 @@ dependencies = [
 
 [[package]]
 name = "tiles-core"
-version = "0.2.0"
-source = "git+https://github.com/elodin-sys/bevy-cesium?rev=d1cec48a6710f3b4f4f1677d9e54c8b4b7cb6f35#d1cec48a6710f3b4f4f1677d9e54c8b4b7cb6f35"
+version = "0.4.3"
+source = "git+https://github.com/elodin-sys/bevy-cesium?rev=18cbe4b26235d5127fdaab08334ef127a2595b11#18cbe4b26235d5127fdaab08334ef127a2595b11"
 dependencies = [
  "base64 0.22.1",
  "draco-core",
  "glam 0.32.1",
  "gloo-timers",
  "gltf",
+ "httpdate",
  "image",
  "js-sys",
  "serde",
@@ -15767,7 +15811,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "video-streamer"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -15786,7 +15830,7 @@ dependencies = [
 
 [[package]]
 name = "video-toolbox"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
@@ -16192,7 +16236,7 @@ dependencies = [
 
 [[package]]
 name = "webcodecs-video"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "bevy",
  "bevy_egui",
@@ -17076,7 +17120,7 @@ dependencies = [
 
 [[package]]
 name = "wmm"
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 dependencies = [
  "approx",
  "bindgen 0.70.1",

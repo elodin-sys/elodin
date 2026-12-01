@@ -4,6 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "elodin"
+description = "Python SDK for aerospace and physical-system simulation"
+readme = "README.pypi.md"
 requires-python = ">=3.13"
 classifiers = [
     "Programming Language :: Rust",
@@ -21,6 +23,12 @@ dependencies = [
     "watchfiles",
 ]
 dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://elodin.systems/"
+Documentation = "https://docs.elodin.systems/"
+Repository = "https://github.com/elodin-sys/elodin"
+Issues = "https://github.com/elodin-sys/elodin/issues"
 
 [project.optional-dependencies]
 tests = ["pytest"]

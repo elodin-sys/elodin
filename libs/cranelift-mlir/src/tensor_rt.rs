@@ -46,6 +46,163 @@ pub(crate) fn float_min(a: f64, b: f64) -> f64 {
 // Macro-generated elementwise operations
 // ---------------------------------------------------------------------------
 
+/// Four-lane AVX2 sine and cosine. Every lane goes through the same IEEE operations as on the
+/// `wide::f64x2` path, with no fused multiply-add, so outputs keep their bits.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::*;
+
+    fn available() -> bool {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+
+    /// Writes the sine of the leading multiple of four elements of `a`; returns how many.
+    pub fn sin(dst: &mut [f64], a: &[f64]) -> usize {
+        if !available() {
+            return 0;
+        }
+        // Safety: `available()` found AVX2 on this CPU.
+        unsafe { sin_cos_lanes::<true>(dst, a) }
+    }
+
+    /// Writes the cosine of the leading multiple of four elements of `a`; returns how many.
+    pub fn cos(dst: &mut [f64], a: &[f64]) -> usize {
+        if !available() {
+            return 0;
+        }
+        // Safety: `available()` found AVX2 on this CPU.
+        unsafe { sin_cos_lanes::<false>(dst, a) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn sin_cos_lanes<const SIN: bool>(dst: &mut [f64], a: &[f64]) -> usize {
+        let lanes = a.len().min(dst.len()) / 4 * 4;
+        for i in (0..lanes).step_by(4) {
+            // Safety: `i + 4 <= lanes`, which fits both slices.
+            let (s, c) = sin_cos(unsafe { _mm256_loadu_pd(a.as_ptr().add(i)) });
+            unsafe { _mm256_storeu_pd(dst.as_mut_ptr().add(i), if SIN { s } else { c }) };
+        }
+        lanes
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn poly5(z: __m256d, c: [f64; 6]) -> __m256d {
+        let c = c.map(|v| _mm256_set1_pd(v));
+        let z2 = _mm256_mul_pd(z, z);
+        let z4 = _mm256_mul_pd(z2, z2);
+        let high = _mm256_add_pd(_mm256_mul_pd(c[3], z), c[2]);
+        let top = _mm256_add_pd(_mm256_mul_pd(c[5], z), c[4]);
+        let low = _mm256_add_pd(_mm256_mul_pd(c[1], z), c[0]);
+        _mm256_add_pd(
+            _mm256_mul_pd(high, z2),
+            _mm256_add_pd(_mm256_mul_pd(top, z4), low),
+        )
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn is_finite(v: __m256d) -> __m256i {
+        let exponent = _mm256_set1_epi64x(0xFFE0_0000_0000_0000u64 as i64);
+        let shifted = _mm256_slli_epi64::<1>(_mm256_castpd_si256(v));
+        let inf_or_nan = _mm256_cmpeq_epi64(_mm256_and_si256(shifted, exponent), exponent);
+        _mm256_xor_si256(inf_or_nan, _mm256_set1_epi64x(-1))
+    }
+
+    /// `wide::f64x2::sin_cos` as compiled without SSE4.1, FMA or AVX-512, four lanes at a time.
+    #[allow(clippy::excessive_precision)] // wide's constants, digit for digit
+    #[target_feature(enable = "avx2")]
+    fn sin_cos(x: __m256d) -> (__m256d, __m256d) {
+        const SIN: [f64; 6] = [
+            -1.66666666666666307295E-1,
+            8.33333333332211858878E-3,
+            -1.98412698295895385996E-4,
+            2.75573136213857245213E-6,
+            -2.50507477628578072866E-8,
+            1.58962301576546568060E-10,
+        ];
+        const COS: [f64; 6] = [
+            4.16666666666665929218E-2,
+            -1.38888888888730564116E-3,
+            2.48015872888517045348E-5,
+            -2.75573141792967388112E-7,
+            2.08757008419747316778E-9,
+            -1.13585365213876817300E-11,
+        ];
+        let splat = |v: f64| _mm256_set1_pd(v);
+        let sign_bit = splat(-0.0);
+        let xa = _mm256_andnot_pd(sign_bit, x);
+        // `y` is non-negative or NaN, where rounding to nearest matches wide's 2^52 trick.
+        let y = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm256_mul_pd(xa, splat(2.0 / core::f64::consts::PI)),
+        );
+        // Below 2^51, adding 1.5 * 2^52 puts the integer in the mantissa; else `as i64` per lane.
+        let magic = splat(6755399441055744.0);
+        let q = if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(y, splat(2251799813685248.0)))
+            == 0b1111
+        {
+            _mm256_sub_epi64(
+                _mm256_castpd_si256(_mm256_add_pd(y, magic)),
+                _mm256_castpd_si256(magic),
+            )
+        } else {
+            let mut lanes = [0.0f64; 4];
+            // Safety: four lanes to and from four-element arrays.
+            unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), y) };
+            let ints = lanes.map(|v| v as i64);
+            unsafe { _mm256_loadu_si256(ints.as_ptr().cast()) }
+        };
+        let r = _mm256_sub_pd(
+            xa,
+            _mm256_mul_pd(y, splat(7.853981554508209228515625E-1 * 2.)),
+        );
+        let r = _mm256_sub_pd(r, _mm256_mul_pd(y, splat(7.94662735614792836714E-9 * 2.)));
+        let r = _mm256_sub_pd(r, _mm256_mul_pd(y, splat(3.06161699786838294307E-17 * 2.)));
+        let r2 = _mm256_mul_pd(r, r);
+        let s = _mm256_add_pd(_mm256_mul_pd(_mm256_mul_pd(r, r2), poly5(r2, SIN)), r);
+        let c = _mm256_add_pd(
+            _mm256_mul_pd(_mm256_mul_pd(r2, r2), poly5(r2, COS)),
+            _mm256_sub_pd(splat(1.0), _mm256_mul_pd(r2, splat(0.5))),
+        );
+        let one = _mm256_set1_epi64x(1);
+        let overflow = _mm256_castsi256_pd(_mm256_and_si256(
+            _mm256_cmpgt_epi64(q, _mm256_set1_epi64x(0x80000000000000)),
+            is_finite(xa),
+        ));
+        let s = _mm256_blendv_pd(s, splat(0.0), overflow);
+        let c = _mm256_blendv_pd(c, splat(1.0), overflow);
+        let even = _mm256_castsi256_pd(_mm256_cmpeq_epi64(
+            _mm256_and_si256(q, one),
+            _mm256_setzero_si256(),
+        ));
+        let sin_sign = _mm256_xor_si256(_mm256_slli_epi64::<62>(q), _mm256_castpd_si256(x));
+        let sin = _mm256_xor_pd(
+            _mm256_blendv_pd(c, s, even),
+            _mm256_and_pd(_mm256_castsi256_pd(sin_sign), sign_bit),
+        );
+        let cos_sign = _mm256_slli_epi64::<62>(_mm256_and_si256(
+            _mm256_add_epi64(q, one),
+            _mm256_set1_epi64x(2),
+        ));
+        let cos = _mm256_xor_pd(_mm256_blendv_pd(s, c, even), _mm256_castsi256_pd(cos_sign));
+        let finite = _mm256_castsi256_pd(is_finite(x));
+        let nan = splat(f64::NAN);
+        (
+            _mm256_blendv_pd(nan, sin, finite),
+            _mm256_blendv_pd(nan, cos, finite),
+        )
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+mod avx2 {
+    pub fn sin(_: &mut [f64], _: &[f64]) -> usize {
+        0
+    }
+
+    pub fn cos(_: &mut [f64], _: &[f64]) -> usize {
+        0
+    }
+}
+
 /// Binary f64 elementwise op with a SIMD chunk loop + scalar tail.
 /// Processes `wide::f64x2` chunks for the common n ≥ 2 case so
 /// ptr-ABI callers routed through the tensor_rt dispatch still get
@@ -167,11 +324,16 @@ binary_int_op!(tensor_min_i32, i32, |a: i32, b: i32| a.min(b));
 binary_int_op!(tensor_max_ui32, u32, |a: u32, b: u32| a.max(b));
 binary_int_op!(tensor_min_ui32, u32, |a: u32, b: u32| a.min(b));
 
+// As XLA: `x / 0` is all ones and `x % 0` is `x`; signed `MIN / -1` is `MIN` and `MIN % -1` is 0.
 pub extern "C" fn tensor_div_i64(dst: *mut i64, a: *const i64, b: *const i64, n: usize) {
     let dst = unsafe { slice::from_raw_parts_mut(dst, n) };
     let (a, b) = unsafe { (slice::from_raw_parts(a, n), slice::from_raw_parts(b, n)) };
     for i in 0..n {
-        dst[i] = a[i].checked_div(b[i]).unwrap_or(0);
+        dst[i] = if b[i] == 0 {
+            -1
+        } else {
+            a[i].wrapping_div(b[i])
+        };
     }
 }
 
@@ -179,7 +341,11 @@ pub extern "C" fn tensor_div_i32(dst: *mut i32, a: *const i32, b: *const i32, n:
     let dst = unsafe { slice::from_raw_parts_mut(dst, n) };
     let (a, b) = unsafe { (slice::from_raw_parts(a, n), slice::from_raw_parts(b, n)) };
     for i in 0..n {
-        dst[i] = a[i].checked_div(b[i]).unwrap_or(0);
+        dst[i] = if b[i] == 0 {
+            -1
+        } else {
+            a[i].wrapping_div(b[i])
+        };
     }
 }
 
@@ -187,7 +353,7 @@ pub extern "C" fn tensor_div_ui32(dst: *mut u32, a: *const u32, b: *const u32, n
     let dst = unsafe { slice::from_raw_parts_mut(dst, n) };
     let (a, b) = unsafe { (slice::from_raw_parts(a, n), slice::from_raw_parts(b, n)) };
     for i in 0..n {
-        dst[i] = a[i].checked_div(b[i]).unwrap_or(0);
+        dst[i] = a[i].checked_div(b[i]).unwrap_or(u32::MAX);
     }
 }
 
@@ -195,7 +361,11 @@ pub extern "C" fn tensor_rem_i64(dst: *mut i64, a: *const i64, b: *const i64, n:
     let dst = unsafe { slice::from_raw_parts_mut(dst, n) };
     let (a, b) = unsafe { (slice::from_raw_parts(a, n), slice::from_raw_parts(b, n)) };
     for i in 0..n {
-        dst[i] = if b[i] != 0 { a[i] % b[i] } else { 0 };
+        dst[i] = if b[i] == 0 {
+            a[i]
+        } else {
+            a[i].wrapping_rem(b[i])
+        };
     }
 }
 
@@ -203,7 +373,11 @@ pub extern "C" fn tensor_rem_i32(dst: *mut i32, a: *const i32, b: *const i32, n:
     let dst = unsafe { slice::from_raw_parts_mut(dst, n) };
     let (a, b) = unsafe { (slice::from_raw_parts(a, n), slice::from_raw_parts(b, n)) };
     for i in 0..n {
-        dst[i] = if b[i] != 0 { a[i] % b[i] } else { 0 };
+        dst[i] = if b[i] == 0 {
+            a[i]
+        } else {
+            a[i].wrapping_rem(b[i])
+        };
     }
 }
 
@@ -211,7 +385,7 @@ pub extern "C" fn tensor_rem_ui32(dst: *mut u32, a: *const u32, b: *const u32, n
     let dst = unsafe { slice::from_raw_parts_mut(dst, n) };
     let (a, b) = unsafe { (slice::from_raw_parts(a, n), slice::from_raw_parts(b, n)) };
     for i in 0..n {
-        dst[i] = if b[i] != 0 { a[i] % b[i] } else { 0 };
+        dst[i] = a[i].checked_rem(b[i]).unwrap_or(a[i]);
     }
 }
 
@@ -269,9 +443,13 @@ unary_f64_op!(tensor_erfc_f64, libm::erfc);
 
 macro_rules! unary_f64_simd_op {
     ($name:ident, $vec_op:expr, $scalar_op:expr) => {
+        unary_f64_simd_op!($name, |_: &mut [f64], _: &[f64]| 0, $vec_op, $scalar_op);
+    };
+    // `$leading` writes a prefix of the result four lanes at a time and returns its length.
+    ($name:ident, $leading:expr, $vec_op:expr, $scalar_op:expr) => {
         pub extern "C" fn $name(dst: *mut f64, a: *const f64, n: usize) {
             let (dst, a) = unsafe { f64_unary(dst, a, n) };
-            let mut i = 0;
+            let mut i = ($leading)(&mut *dst, a);
             while i + 2 <= n {
                 let v = wide::f64x2::new([a[i], a[i + 1]]);
                 let r = ($vec_op)(v);
@@ -288,8 +466,18 @@ macro_rules! unary_f64_simd_op {
     };
 }
 
-unary_f64_simd_op!(tensor_sin_f64, |v: wide::f64x2| v.sin(), f64::sin);
-unary_f64_simd_op!(tensor_cos_f64, |v: wide::f64x2| v.cos(), f64::cos);
+unary_f64_simd_op!(
+    tensor_sin_f64,
+    avx2::sin,
+    |v: wide::f64x2| v.sin(),
+    f64::sin
+);
+unary_f64_simd_op!(
+    tensor_cos_f64,
+    avx2::cos,
+    |v: wide::f64x2| v.cos(),
+    f64::cos
+);
 unary_f64_simd_op!(tensor_tan_f64, |v: wide::f64x2| v.tan(), f64::tan);
 unary_f64_simd_op!(
     tensor_sinh_f64,
@@ -968,19 +1156,40 @@ pub extern "C" fn tensor_gather(
     let dst = unsafe { slice::from_raw_parts_mut(dst, n_dst * elem_sz) };
     let indices = unsafe { slice::from_raw_parts(indices, n_idx) };
     let run = inner * elem_sz;
-    for (p, out) in dst.chunks_exact_mut(run).enumerate() {
-        let (mut from, mut idx, mut rem) = (0, 0, p);
-        for &[size, operand_stride, indices_stride] in dims.iter().rev() {
-            let c = rem % size as usize;
-            rem /= size as usize;
-            from += c * operand_stride as usize;
-            idx += c * indices_stride as usize;
+    // Positions advance the walked dims like an odometer, last dim fastest; the start offset
+    // only changes with the index position, which many windows share.
+    let mut counters = vec![0; dims.len()];
+    let (mut from, mut idx) = (0, 0);
+    let mut start: Option<(usize, usize)> = None;
+    for out in dst.chunks_exact_mut(run) {
+        let offset = match start {
+            Some((at, offset)) if at == idx => offset,
+            _ => {
+                let offset = starts
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &[operand_stride, max_start])| {
+                        let s = indices[idx + k * vector_stride].clamp(0, max_start);
+                        s as usize * operand_stride as usize
+                    })
+                    .sum();
+                start = Some((idx, offset));
+                offset
+            }
+        };
+        let at = (from + offset) * elem_sz;
+        out.copy_from_slice(&src[at..at + run]);
+        for (c, &[size, operand_stride, indices_stride]) in counters.iter_mut().zip(dims).rev() {
+            *c += 1;
+            from += operand_stride as usize;
+            idx += indices_stride as usize;
+            if *c < size as usize {
+                break;
+            }
+            *c = 0;
+            from -= size as usize * operand_stride as usize;
+            idx -= size as usize * indices_stride as usize;
         }
-        for (k, &[operand_stride, max_start]) in starts.iter().enumerate() {
-            let start = indices[idx + k * vector_stride].clamp(0, max_start);
-            from += start as usize * operand_stride as usize;
-        }
-        out.copy_from_slice(&src[from * elem_sz..from * elem_sz + run]);
     }
 }
 
@@ -1240,56 +1449,15 @@ pub extern "C" fn tensor_concat_nd_f64(
     let dst_shape = unsafe { slice::from_raw_parts(dst_shape, rank) };
     let a_shape = unsafe { slice::from_raw_parts(a_shape, rank) };
 
-    let mut dst_strides = vec![1usize; rank];
-    for i in (0..rank.saturating_sub(1)).rev() {
-        dst_strides[i] = dst_strides[i + 1] * dst_shape[i + 1] as usize;
-    }
-
-    let a_dim_size = a_shape[dim] as usize;
-
-    for flat_dst in 0..n_dst {
-        let mut remaining = flat_dst;
-        let mut coords = vec![0usize; rank];
-        for d in 0..rank {
-            coords[d] = remaining / dst_strides[d];
-            remaining %= dst_strides[d];
-        }
-
-        if coords[dim] < a_dim_size {
-            let mut a_strides = vec![1usize; rank];
-            for i in (0..rank.saturating_sub(1)).rev() {
-                a_strides[i] = a_strides[i + 1] * a_shape[i + 1] as usize;
-            }
-            let mut src_flat = 0usize;
-            for d in 0..rank {
-                src_flat += coords[d] * a_strides[d];
-            }
-            let idx = src_flat.min(n_a.saturating_sub(1));
-            dst[flat_dst * elem_sz..(flat_dst + 1) * elem_sz]
-                .copy_from_slice(&a[idx * elem_sz..(idx + 1) * elem_sz]);
-        } else {
-            let mut b_shape = vec![0i64; rank];
-            for d in 0..rank {
-                b_shape[d] = if d == dim {
-                    dst_shape[d] - a_shape[d]
-                } else {
-                    dst_shape[d]
-                };
-            }
-            let mut b_strides = vec![1usize; rank];
-            for i in (0..rank.saturating_sub(1)).rev() {
-                b_strides[i] = b_strides[i + 1] * b_shape[i + 1] as usize;
-            }
-            let mut b_coords = coords.clone();
-            b_coords[dim] -= a_dim_size;
-            let mut src_flat = 0usize;
-            for d in 0..rank {
-                src_flat += b_coords[d] * b_strides[d];
-            }
-            let idx = src_flat.min(n_b.saturating_sub(1));
-            dst[flat_dst * elem_sz..(flat_dst + 1) * elem_sz]
-                .copy_from_slice(&b[idx * elem_sz..(idx + 1) * elem_sz]);
-        }
+    // Each index of the dims before `dim` takes one contiguous run of `a`, then one of `b`.
+    let inner = elem_sz * dst_shape[dim + 1..].iter().product::<i64>() as usize;
+    let a_run = inner * a_shape[dim] as usize;
+    let b_run = inner * (dst_shape[dim] - a_shape[dim]) as usize;
+    let outer = dst_shape[..dim].iter().product::<i64>() as usize;
+    for o in 0..outer {
+        let out = &mut dst[o * (a_run + b_run)..(o + 1) * (a_run + b_run)];
+        out[..a_run].copy_from_slice(&a[o * a_run..(o + 1) * a_run]);
+        out[a_run..].copy_from_slice(&b[o * b_run..(o + 1) * b_run]);
     }
 }
 
@@ -1362,30 +1530,62 @@ pub extern "C" fn tensor_broadcast_nd_generic(
     let dst_shape = unsafe { slice::from_raw_parts(dst_shape, dst_rank) };
     let src_shape = unsafe { slice::from_raw_parts(src_shape, src_rank) };
     let broadcast_dims = unsafe { slice::from_raw_parts(broadcast_dims, src_rank) };
-    let mut ds = vec![1usize; dst_rank];
-    for i in (0..dst_rank.saturating_sub(1)).rev() {
-        ds[i] = ds[i + 1] * dst_shape[i + 1] as usize;
-    }
-    let mut ss = vec![1usize; src_rank];
-    for i in (0..src_rank.saturating_sub(1)).rev() {
-        ss[i] = ss[i + 1] * src_shape[i + 1] as usize;
-    }
-    for fd in 0..n_dst {
-        let mut si = 0usize;
-        let mut rem = fd;
-        for d in 0..dst_rank {
-            let coord = rem / ds[d];
-            rem %= ds[d];
-            for (s, &bd) in broadcast_dims.iter().enumerate() {
-                if bd as usize == d {
-                    si += (if src_shape[s] == 1 { 0 } else { coord }) * ss[s];
-                }
+    // Elements `src` advances per index of dst dim `d`: zero for new and expanded dims.
+    let src_step = |d: usize| {
+        let mut step = 1;
+        for s in (0..src_rank).rev() {
+            if broadcast_dims[s] as usize == d {
+                return if src_shape[s] == 1 { 0 } else { step };
             }
+            step *= src_shape[s] as usize;
         }
-        si = si.min(n_src.saturating_sub(1));
-        let db = fd * elem_sz;
-        let sb = si * elem_sz;
-        dst[db..db + elem_sz].copy_from_slice(&src[sb..sb + elem_sz]);
+        0
+    };
+    let Some(last) = dst_rank.checked_sub(1) else {
+        dst.copy_from_slice(&src[..elem_sz]);
+        return;
+    };
+    let steps: Vec<usize> = (0..dst_rank).map(src_step).collect();
+    // Trailing dims that `src` does not advance along repeat one element, so they fill one row.
+    let row_start = steps
+        .iter()
+        .rposition(|&s| s != 0)
+        .map_or(0, |d| d + 1)
+        .min(last);
+    let row = elem_sz * dst_shape[row_start..].iter().product::<i64>() as usize;
+    let step = elem_sz * steps[last];
+    for r in 0..dst_shape[..row_start].iter().product::<i64>() as usize {
+        let (mut rem, mut at) = (r, 0);
+        for d in (0..row_start).rev() {
+            let n = dst_shape[d] as usize;
+            at += rem % n * steps[d];
+            rem /= n;
+        }
+        copy_strided(
+            &mut dst[r * row..(r + 1) * row],
+            src,
+            at * elem_sz,
+            step,
+            elem_sz,
+        );
+    }
+}
+
+/// Fills `out` with `elem_sz`-byte elements of `src` taken `step` bytes apart from byte `at`.
+fn copy_strided(out: &mut [u8], src: &[u8], mut at: usize, step: usize, elem_sz: usize) {
+    if step == elem_sz {
+        out.copy_from_slice(&src[at..at + out.len()]);
+    } else {
+        // Fixed-size copies compile to single moves instead of `memcpy` calls.
+        for chunk in out.chunks_exact_mut(elem_sz) {
+            match elem_sz {
+                8 => chunk.copy_from_slice(&src[at..at + 8]),
+                4 => chunk.copy_from_slice(&src[at..at + 4]),
+                1 => chunk[0] = src[at],
+                _ => chunk.copy_from_slice(&src[at..at + elem_sz]),
+            }
+            at += step;
+        }
     }
 }
 
@@ -1405,28 +1605,27 @@ pub extern "C" fn tensor_slice_generic(
     let shape = unsafe { slice::from_raw_parts(shape, rank) };
     let starts = unsafe { slice::from_raw_parts(starts, rank) };
     let limits = unsafe { slice::from_raw_parts(limits, rank) };
-    let mut src_s = vec![1usize; rank];
-    for i in (0..rank.saturating_sub(1)).rev() {
-        src_s[i] = src_s[i + 1] * shape[i + 1] as usize;
+    let Some(mut k) = rank.checked_sub(1) else {
+        dst.copy_from_slice(&src[..elem_sz]);
+        return;
+    };
+    // The slice covers the dims after `k` in full, so each index of the dims before `k`
+    // copies one contiguous run.
+    while k > 0 && starts[k] == 0 && limits[k] == shape[k] {
+        k -= 1;
     }
-    let dst_shape: Vec<usize> = (0..rank)
-        .map(|d| (limits[d] - starts[d]) as usize)
-        .collect();
-    let mut dst_s = vec![1usize; rank];
-    for i in (0..rank.saturating_sub(1)).rev() {
-        dst_s[i] = dst_s[i + 1] * dst_shape[i + 1];
-    }
-    for fd in 0..n_dst {
-        let mut sf = 0usize;
-        let mut rem = fd;
-        for d in 0..rank {
-            let c = rem / dst_s[d];
-            rem %= dst_s[d];
-            sf += (starts[d] as usize + c) * src_s[d];
+    let extent = |d: usize| (limits[d] - starts[d]) as usize;
+    let inner = shape[k + 1..].iter().product::<i64>() as usize;
+    let run = elem_sz * extent(k) * inner;
+    for r in 0..(0..k).map(extent).product() {
+        let (mut rem, mut at, mut stride) =
+            (r, starts[k] as usize * inner, shape[k] as usize * inner);
+        for d in (0..k).rev() {
+            at += (starts[d] as usize + rem % extent(d)) * stride;
+            rem /= extent(d);
+            stride *= shape[d] as usize;
         }
-        let db = fd * elem_sz;
-        let sb = sf * elem_sz;
-        dst[db..db + elem_sz].copy_from_slice(&src[sb..sb + elem_sz]);
+        dst[r * run..(r + 1) * run].copy_from_slice(&src[at * elem_sz..at * elem_sz + run]);
     }
 }
 
@@ -1538,27 +1737,29 @@ pub extern "C" fn tensor_dynamic_update_slice_generic(
     let start_indices = unsafe { slice::from_raw_parts(start_indices, rank) };
     let update_shape = unsafe { slice::from_raw_parts(update_shape, rank) };
     dst.copy_from_slice(src);
+    if n_update == 0 {
+        return;
+    }
     let mut src_s = vec![1usize; rank];
     for i in (0..rank.saturating_sub(1)).rev() {
         src_s[i] = src_s[i + 1] * shape[i + 1] as usize;
     }
-    let mut upd_s = vec![1usize; rank];
-    for i in (0..rank.saturating_sub(1)).rev() {
-        upd_s[i] = upd_s[i + 1] * update_shape[i + 1] as usize;
-    }
-    for fu in 0..n_update {
-        let mut df = 0usize;
-        let mut rem = fu;
-        for d in 0..rank {
-            let c = rem / upd_s[d];
-            rem %= upd_s[d];
-            let start = clamped_start(start_indices[d], shape[d] - update_shape[d]);
-            df += (start + c) * src_s[d];
+    let starts: Vec<usize> = (0..rank)
+        .map(|d| clamped_start(start_indices[d], shape[d] - update_shape[d]))
+        .collect();
+    // Each row along the last dim lands contiguously in `dst`.
+    let row = rank
+        .checked_sub(1)
+        .map_or(1, |last| update_shape[last] as usize);
+    for (r, upd_row) in update.chunks_exact(row * elem_sz).enumerate() {
+        let (mut rem, mut df) = (r, starts.last().copied().unwrap_or(0));
+        for d in (0..rank.saturating_sub(1)).rev() {
+            let n = update_shape[d] as usize;
+            df += (starts[d] + rem % n) * src_s[d];
+            rem /= n;
         }
-        if df < n_src {
-            let db = df * elem_sz;
-            let ub = fu * elem_sz;
-            dst[db..db + elem_sz].copy_from_slice(&update[ub..ub + elem_sz]);
+        if let Some(out) = dst.get_mut(df * elem_sz..(df + row) * elem_sz) {
+            out.copy_from_slice(upd_row);
         }
     }
 }
@@ -2308,4 +2509,183 @@ pub extern "C" fn tensor_sort(data: *const *mut u8, meta: *const i64) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The AVX2 sine and cosine against `wide::f64x2::sin_cos`, bit for bit, over special
+    /// values, quadrant boundaries and random bit patterns.
+    #[test]
+    fn avx2_sin_cos_match_wide() {
+        let mut inputs = vec![
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            5e-324,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            -f64::MAX,
+            2f64.powi(51),
+            2f64.powi(52),
+            2f64.powi(55) * 3.0,
+            1e300,
+        ];
+        inputs.extend((-4000..4000).map(|i| f64::from(i) * std::f64::consts::FRAC_PI_4 / 8.0));
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        inputs.extend((0..20_000).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            f64::from_bits(state)
+        }));
+        inputs.truncate(inputs.len() / 4 * 4);
+        let mut sin = vec![0.0; inputs.len()];
+        let mut cos = vec![0.0; inputs.len()];
+        if avx2::sin(&mut sin, &inputs) == 0 {
+            return;
+        }
+        avx2::cos(&mut cos, &inputs);
+        for ((x, s), c) in inputs.iter().zip(&sin).zip(&cos) {
+            let (ws, wc) = wide::f64x2::splat(*x).sin_cos();
+            assert_eq!(s.to_bits(), ws.to_array()[0].to_bits(), "sin({x:e})");
+            assert_eq!(c.to_bits(), wc.to_array()[0].to_bits(), "cos({x:e})");
+        }
+    }
+
+    fn unravel(mut i: usize, shape: &[i64]) -> Vec<usize> {
+        let mut idx = vec![0; shape.len()];
+        for d in (0..shape.len()).rev() {
+            idx[d] = i % shape[d] as usize;
+            i /= shape[d] as usize;
+        }
+        idx
+    }
+
+    fn ravel(idx: &[usize], shape: &[i64]) -> usize {
+        idx.iter()
+            .zip(shape)
+            .fold(0, |flat, (&i, &n)| flat * n as usize + i)
+    }
+
+    /// Slices, broadcasts and concatenations of a `[2, 3, 4]` tensor against index arithmetic,
+    /// for every element size. The interpreter calls these kernels too, so it cannot check them.
+    #[test]
+    fn layout_kernels_match_index_arithmetic() {
+        let shape = [2i64, 3, 4];
+        for sz in [8, 4, 1] {
+            // Element `i` holds the value `i`, so an output names the elements it copied.
+            let src: Vec<u8> = (0..24u64)
+                .flat_map(|i| i.to_le_bytes()[..sz].to_vec())
+                .collect();
+            let picked = |picks: Vec<usize>| -> Vec<u8> {
+                picks
+                    .iter()
+                    .flat_map(|&i| src[i * sz..(i + 1) * sz].to_vec())
+                    .collect()
+            };
+
+            for (starts, limits) in [
+                ([0i64, 1, 0], [2i64, 3, 4]),
+                ([1, 0, 1], [2, 3, 3]),
+                ([1, 0, 0], [2, 3, 4]),
+                ([0, 2, 1], [1, 3, 2]),
+            ] {
+                let ext: Vec<i64> = (0..3).map(|d| limits[d] - starts[d]).collect();
+                let n = ext.iter().product::<i64>() as usize;
+                let picks = (0..n).map(|i| {
+                    let idx = unravel(i, &ext);
+                    let at: Vec<usize> = (0..3).map(|d| idx[d] + starts[d] as usize).collect();
+                    ravel(&at, &shape)
+                });
+                let mut dst = vec![0u8; n * sz];
+                tensor_slice_generic(
+                    dst.as_mut_ptr(),
+                    src.as_ptr(),
+                    n,
+                    24,
+                    shape.as_ptr(),
+                    3,
+                    starts.as_ptr(),
+                    limits.as_ptr(),
+                    sz,
+                );
+                assert_eq!(
+                    dst,
+                    picked(picks.collect()),
+                    "slice {starts:?}..{limits:?} ({sz} B)"
+                );
+            }
+
+            for (src_shape, dims) in [
+                (vec![3i64], vec![1i64]),
+                (vec![4], vec![2]),
+                (vec![2, 1, 4], vec![0, 1, 2]),
+                (vec![2, 4], vec![0, 2]),
+            ] {
+                let picks = (0..24).map(|i| {
+                    let idx = unravel(i, &shape);
+                    let at: Vec<usize> = dims
+                        .iter()
+                        .zip(&src_shape)
+                        .map(|(&d, &n)| if n == 1 { 0 } else { idx[d as usize] })
+                        .collect();
+                    ravel(&at, &src_shape)
+                });
+                let mut dst = vec![0u8; 24 * sz];
+                tensor_broadcast_nd_generic(
+                    dst.as_mut_ptr(),
+                    src.as_ptr(),
+                    24,
+                    src_shape.iter().product::<i64>() as usize,
+                    shape.as_ptr(),
+                    3,
+                    src_shape.as_ptr(),
+                    src_shape.len(),
+                    dims.as_ptr(),
+                    sz,
+                );
+                assert_eq!(
+                    dst,
+                    picked(picks.collect()),
+                    "broadcast {src_shape:?} along {dims:?} ({sz} B)"
+                );
+            }
+
+            for dim in 0..3 {
+                // `a` takes one index along `dim` and `b` the rest; `b` starts after `a` in `src`.
+                let (mut a_shape, mut b_shape) = (shape, shape);
+                a_shape[dim] = 1;
+                b_shape[dim] -= 1;
+                let n_a = a_shape.iter().product::<i64>() as usize;
+                let picks = (0..24).map(|i| {
+                    let mut idx = unravel(i, &shape);
+                    if idx[dim] == 0 {
+                        ravel(&idx, &a_shape)
+                    } else {
+                        idx[dim] -= 1;
+                        n_a + ravel(&idx, &b_shape)
+                    }
+                });
+                let mut dst = vec![0u8; 24 * sz];
+                tensor_concat_nd_f64(
+                    dst.as_mut_ptr(),
+                    24,
+                    src.as_ptr(),
+                    n_a,
+                    src[n_a * sz..].as_ptr(),
+                    24 - n_a,
+                    shape.as_ptr(),
+                    a_shape.as_ptr(),
+                    3,
+                    dim,
+                    sz,
+                );
+                assert_eq!(dst, picked(picks.collect()), "concat along {dim} ({sz} B)");
+            }
+        }
+    }
 }
