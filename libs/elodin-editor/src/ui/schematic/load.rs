@@ -2312,6 +2312,41 @@ mod tests {
     }
 
     #[test]
+    fn video_stream_named_after_a_video_asset_becomes_asset_backed() {
+        use std::collections::HashMap;
+
+        bevy::tasks::IoTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let mut app = test_app();
+        let component_id = impeller::types::ComponentId::new("ball.cam");
+        app.world_mut()
+            .insert_resource(impeller_bevy::ComponentMetadataRegistry(HashMap::from([(
+                component_id,
+                impeller_wkt::ComponentMetadata {
+                    component_id,
+                    name: "ball.cam".into(),
+                    metadata: HashMap::from([(
+                        impeller_wkt::VIDEO_ASSET_METADATA_KEY.to_string(),
+                        "videos/ball.cam.mp4".to_string(),
+                    )]),
+                },
+            )])));
+        load_schematic(
+            &mut app,
+            &Schematic::from_kdl(r#"tabs { video_stream "ball.cam" }"#).unwrap(),
+        );
+        app.world_mut()
+            .run_system_cached(crate::ui::video_asset::attach_video_assets)
+            .unwrap();
+
+        let mut query = app
+            .world_mut()
+            .query::<&crate::ui::video_asset::VideoAsset>();
+        let asset = query.single(app.world()).unwrap();
+        assert_eq!(asset.component_id, component_id);
+        assert!(asset.url().contains("/assets/videos/ball.cam.mp4"));
+    }
+
+    #[test]
     fn sensor_view_saves_as_video_stream() {
         let mut app = test_app();
         let schematic =

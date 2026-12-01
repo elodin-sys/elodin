@@ -462,7 +462,7 @@ impl VideoFrameCache {
         }
     }
 
-    fn note_covered(&mut self, range: Range<Timestamp>) {
+    pub(crate) fn note_covered(&mut self, range: Range<Timestamp>) {
         if range.start.0 >= range.end.0 {
             return;
         }
@@ -485,7 +485,7 @@ impl VideoFrameCache {
     }
 
     /// First sub-range of `want` that has not been fetched.
-    fn first_uncovered(&self, want: &Range<Timestamp>) -> Option<Range<Timestamp>> {
+    pub(crate) fn first_uncovered(&self, want: &Range<Timestamp>) -> Option<Range<Timestamp>> {
         if want.start.0 >= want.end.0 {
             return None;
         }
@@ -997,6 +997,7 @@ pub struct WidgetQuery {
     stream: &'static mut VideoStream,
     decoder: &'static mut VideoDecoderHandle,
     cache: &'static mut VideoFrameCache,
+    asset: Option<&'static crate::ui::video_asset::VideoAsset>,
     ui_node: &'static mut Node,
     image_node: &'static mut ImageNode,
     #[cfg(target_family = "wasm")]
@@ -1010,6 +1011,7 @@ pub struct VideoStreamWidget<'w, 's> {
     #[cfg(target_family = "wasm")]
     paused: Res<'w, super::Paused>,
     images: ResMut<'w, Assets<Image>>,
+    telemetry: Res<'w, impeller_bevy::TelemetryCache>,
     window_settings: Query<'w, 's, &'static bevy_egui::EguiContextSettings>,
     sensor_camera_configs: Option<Res<'w, SensorCameraConfigs>>,
     local_sensor_images: Option<Res<'w, crate::sensor_camera::LocalSensorImages>>,
@@ -1095,6 +1097,11 @@ fn fetch_window_us(frame_bytes: usize, fps: f32, budget: Option<usize>) -> i64 {
     }
     let max_us = (budget as f64 * 1_000_000.0 / denom) as i64;
     FETCH_WINDOW_US.min(max_us.max(1))
+}
+
+pub(crate) fn playback_window(playhead: Timestamp) -> Range<Timestamp> {
+    Timestamp(playhead.0.saturating_sub(FETCH_WINDOW_US))
+        ..Timestamp(playhead.0.saturating_add(FETCH_WINDOW_US))
 }
 
 fn clamped_fetch_window(
@@ -1523,6 +1530,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
             mut stream,
             decoder,
             mut cache,
+            asset,
             mut image_node,
             mut ui_node,
             #[cfg(target_family = "wasm")]
@@ -1532,7 +1540,13 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
             return;
         };
 
-        let current_ts = state.current_time.0;
+        let db_time = state.current_time.0;
+        let current_ts = match asset.as_ref() {
+            Some(asset) if asset.is_ready() => asset
+                .media_timestamp(&state.telemetry, db_time)
+                .unwrap_or(Timestamp(i64::MIN)),
+            _ => db_time,
+        };
         if stream.render_local
             && let Some(handle) = state
                 .local_sensor_images
@@ -1837,7 +1851,9 @@ pub fn connect_streams(
         &mut VideoStream,
         &VideoDecoderHandle,
         &mut VideoFrameCache,
+        Option<&mut crate::ui::video_asset::VideoAsset>,
     )>,
+    telemetry: Res<impeller_bevy::TelemetryCache>,
     mut commands: Commands,
     last_updated: Res<impeller_wkt::LastUpdated>,
     limits: Res<impeller_bevy::PlaybackCacheLimits>,
@@ -1846,7 +1862,7 @@ pub fn connect_streams(
     sensor_configs: Option<Res<SensorCameraConfigs>>,
 ) {
     let count = query.iter().count().max(1);
-    for (entity, mut stream, decoder, mut cache) in &mut query {
+    for (entity, mut stream, decoder, mut cache, mut asset) in &mut query {
         if stream.render_local
             || sensor_configs.as_ref().is_some_and(|configs| {
                 configs
@@ -1858,12 +1874,32 @@ pub fn connect_streams(
             stream.render_local = true;
             continue;
         }
+        let cache_playhead = asset
+            .as_ref()
+            .and_then(|asset| asset.media_timestamp(&telemetry, current_ts.0))
+            .unwrap_or(current_ts.0);
         if cfg!(target_family = "wasm") {
             cache.max_raw_bytes = limits.video_bytes / count;
             cache.max_decoded_bytes = limits.decoded_bytes / count;
-            cache.eviction_pivot = Some(current_ts.0);
-            cache.evict_raw_if_needed(current_ts.0);
+            cache.eviction_pivot = Some(cache_playhead);
+            cache.evict_raw_if_needed(cache_playhead);
             cache.evict_if_needed();
+        }
+        if let Some(asset) = asset.as_mut() {
+            asset.drive(&mut cache, current_ts.0, &telemetry);
+            if let Some(message) = asset.failure() {
+                stream.state = StreamState::Error(message.to_string());
+                continue;
+            }
+            if asset.is_ready() {
+                if matches!(stream.state, StreamState::WaitingToConnect { .. }) {
+                    stream.state = StreamState::Active;
+                }
+                if decoder.drain_into_cache(&mut cache) {
+                    cache.seeking = false;
+                }
+            }
+            continue;
         }
         match &mut stream.state {
             StreamState::WaitingToConnect { frames_waited } => {
