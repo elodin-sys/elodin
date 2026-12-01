@@ -1,6 +1,10 @@
 # Changelog
 
 ## unreleased
+- **(breaking)** Sensor-camera look values live in the simulation. `sensor_camera` drops `camera_model` and its `"boson640p"` preset, requires `width` and `height`, and defaults `fps` to `30.0`. `effect_params` must list every key of its effect: a missing, unknown, or out-of-range key raises `ValueError` naming each one. LWIR also takes the AGC readback, statistics range, span and ground-fraction settings that were built in, and requires `ev100`, now allowed without `cinematic=True`. The Boson+ 640 profile moved to `examples/rc-jet/boson640p.py`; the Falcon 9 infrared camera keeps its look.
+- **(feat)** LWIR `clutter_*` keys add world-anchored terrain temperature detail finer than the terrain texture, faded below the pixel footprint so distant ground does not shimmer. The rc-jet Boson profile is retuned with it to the reference flight's straight-down texture and tone.
+- **(fix)** LWIR cameras no longer render Bevy's deband dither, which auto AGC stretched into a fixed pattern on flat scenes.
+- **(fix)** `just install`, `run_visual_check.sh` and `run_maneuver_check.sh` use the binary cargo built when `CARGO_TARGET_DIR` is set, instead of a stale `target/release` one.
 
 ## v0.21
 

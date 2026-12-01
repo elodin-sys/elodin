@@ -350,8 +350,8 @@ class WorldBuilder:
         self,
         entity: EntityId,
         name: str,
-        width: Optional[int] = None,
-        height: Optional[int] = None,
+        width: int,
+        height: int,
         fov: Optional[float] = None,
         near: float = 0.01,
         far: float = 1000.0,
@@ -360,7 +360,6 @@ class WorldBuilder:
         format: str = "rgba",
         effect: str = "normal",
         effect_params: Optional[dict[str, object]] = None,
-        camera_model: Optional[str] = None,
         lens_hfov: Optional[float] = None,
         create_frustum: bool = False,
         show_ellipsoids: bool = False,
@@ -369,7 +368,7 @@ class WorldBuilder:
         frustums_thickness: float = 0.006,
         frustums_up_marker: str = "none",
         frustums_up_marker_overlay: bool = True,
-        fps: Optional[float] = None,
+        fps: float = 30.0,
         cinematic: bool = False,
         ev100: Optional[float] = None,
         bloom: Optional[dict[str, object]] = None,
@@ -408,24 +407,28 @@ class WorldBuilder:
         ``cinematic=True`` enables the cinematic Earth stack in the render
         server (same meaning as KDL ``viewport cinematic=#true``). ``ev100``,
         ``bloom``, and ``environment`` match the schematic and require
-        ``cinematic=True``. Omitted ``environment`` uses the house look
+        ``cinematic=True``, except that ``effect="lwir"`` requires ``ev100``
+        for its scene pass. Omitted ``environment`` uses the house look
         (Earth, 100 klx sun, ambient 0.05). At most one cinematic owner is
         allowed: a cinematic viewport or a recorded cinematic sensor camera.
         Local previews borrow that environment and do not claim ownership of
         the atmosphere pass, which remains on the primary cinematic view.
 
-        ``camera_model="boson640p"`` supplies 640×512, 60 Hz, the Boson+ sensor
-        defaults, and an 18 degree horizontal lens. ``lens_hfov`` is converted
-        to the vertical ``fov`` used by Bevy after resolving the final image
-        aspect ratio. Explicit ``width``, ``height``, and ``fps`` override model
-        defaults; ``fov`` and ``lens_hfov`` are mutually exclusive.
+        ``effect_params`` must state every look value of ``effect``; Elodin
+        supplies no defaults. ``thermal`` takes ``palette``, ``contrast`` and
+        ``noise_sigma``; ``night_vision`` takes ``gain`` and ``noise_sigma``;
+        ``normal`` and ``depth`` take none. See the Python API reference for
+        the ``lwir`` keys. ``lens_hfov`` is converted to the vertical ``fov``
+        used by Bevy from ``width`` and ``height``; ``fov`` and ``lens_hfov``
+        are mutually exclusive.
 
         The simulation never blocks on rendering. Pick the apparent camera
         latency at read time by reading with a timestamp offset:
 
             frame = ctx.read_msg("drone.scene_cam", timestamp=ctx.timestamp - 33_000)
 
-        Raises ``ValueError`` if ``rot_offset`` is not a finite 3-element
+        Raises ``ValueError`` naming every missing, unknown or out-of-range
+        ``effect_params`` key, if ``rot_offset`` is not a finite 3-element
         sequence, if ``fps`` is not a positive finite number, if
         ``frustums_up_marker`` is not a known marker, if look settings
         are passed without ``cinematic=True``, or if more than one cinematic

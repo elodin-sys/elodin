@@ -139,14 +139,15 @@ sensor_view "drone.thermal_cam" name="Thermal"
 
 ### GPU Post-Processing Effects
 
-The render-server applies optional GPU shader effects after the 3D render:
+The render-server applies optional GPU shader effects after the 3D render. `effect_params` must list every parameter of the effect; Elodin supplies no defaults, and a missing, unknown, or out-of-range key raises `ValueError`.
 
 | Effect | Description | Parameters |
 |--------|-------------|------------|
 | `"normal"` | Standard RGB rendering | — |
-| `"thermal"` | Iron-bow thermal colormap | `contrast` (default 1.5), `noise_sigma` (default 0.02) |
-| `"night_vision"` | Green-tinted night vision | `gain` (default 2.0), `noise_sigma` (default 0.04) |
+| `"thermal"` | Luminance-driven thermal colormap | `palette`, `contrast`, `noise_sigma` |
+| `"night_vision"` | Green-tinted night vision | `gain`, `noise_sigma` |
 | `"depth"` | Depth buffer visualization | — |
+| `"lwir"` | Calibrated LWIR sensor model with auto AGC | Full key list in the [Python API reference](https://docs.elodin.systems/reference/python-api/#sensor-effect-parameters); requires `ev100` |
 
 ```python
 world.sensor_camera(
@@ -155,9 +156,11 @@ world.sensor_camera(
     fps=30.0,
     format="rgba",
     effect="thermal",
-    effect_params={"contrast": 1.5, "noise_sigma": 0.02},
+    effect_params={"palette": "ironbow", "contrast": 1.5, "noise_sigma": 0.02},
 )
 ```
+
+For `lwir`, keep one profile dict per sensor module and splat it, as [`examples/rc-jet/boson640p.py`](../rc-jet/boson640p.py) does for the Boson+ 640: `world.sensor_camera(entity=jet, name="ir_cam", **BOSON_640P)`.
 
 ## Choosing FPS and latency
 
@@ -225,10 +228,10 @@ This pattern gives you deterministic, reproducible testing of the full sensor st
 | `rot_offset` | [f64; 3] | [0,0,0] | Body-frame `[roll, pitch, yaw]` rotation in degrees |
 | `format` | str | "rgba" | Pixel format (`"rgba"`) |
 | `effect` | str | "normal" | Final sensor-output effect |
-| `effect_params` | dict | {} | Effect-specific parameters; nested dictionaries are supported |
-| `camera_model` | str | None | Camera preset, such as `"boson640p"` |
+| `effect_params` | dict | {} | Every parameter of the effect; validated strictly |
 | `lens_hfov` | float | None | Horizontal lens FOV, converted to vertical camera FOV |
-| `fps` | float | 30.0 | Rendering rate in frames per second of sim time (or model default) |
+| `fps` | float | 30.0 | Rendering rate in frames per second of sim time |
+| `ev100` | float | None | Scene exposure; required by `lwir`, otherwise needs `cinematic=True` |
 | `create_frustum` | bool | false | Create this sensor camera as a frustum source for 3D viewports |
 | `show_ellipsoids` | bool | false | Render ellipsoid debug objects in this sensor camera |
 | `frustums_color` | [f32; 3/4] | yellow | Frustum color, normalized RGBA |

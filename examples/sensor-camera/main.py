@@ -155,7 +155,7 @@ world.sensor_camera(
     rot_offset=[0.0, 0.0, -135.0],
     format="rgba",
     effect="thermal",
-    effect_params={"contrast": 1.5, "noise_sigma": 0.02},
+    effect_params={"palette": "ironbow", "contrast": 1.5, "noise_sigma": 0.02},
     fps=THERMAL_FPS,
     create_frustum=True,
     frustums_color=[1.0, 0.0, 1.0, 1.0],

@@ -11,10 +11,13 @@ use web_time::Instant;
 use bevy::{
     app::{App, Plugin},
     asset::{Assets, RenderAssetUsages, embedded_asset},
-    camera::{ClearColorConfig, Exposure, Hdr, RenderTarget, visibility::RenderLayers},
+    camera::{
+        Camera3dDepthLoadOp, CameraOutputMode, ClearColorConfig, Exposure, Hdr, RenderTarget,
+        visibility::RenderLayers,
+    },
     core_pipeline::{
         Core3d, Core3dSystems, FullscreenShader,
-        tonemapping::{Tonemapping, tonemapping},
+        tonemapping::{DebandDither, Tonemapping, tonemapping},
     },
     image::Image,
     light::AmbientLight,
@@ -43,7 +46,10 @@ use bevy_ai_skybox::prelude::PrimarySkybox;
 use bevy_geo_frames::{GeoContext, GeoFrame, GeoPosition, GeoRotation};
 use impeller::types::{ComponentId, Timestamp};
 pub use impeller_wkt::SensorCameraConfig;
-use impeller_wkt::{CurrentTimestamp, DbConfig, ThermalTagConfig};
+use impeller_wkt::{
+    AgcMode, CurrentTimestamp, DbConfig, LwirParams, SensorEffect, SensorPalette, ThermalTagConfig,
+    ThrusterThermal,
+};
 
 use crate::object_3d::{ComponentArrayExt, ELLIPSOID_RENDER_LAYER, Object3DState};
 use crate::plugins::render_layer_alloc::{CINEMATIC_EARTH_RENDER_LAYER, THERMAL_MASK_RENDER_LAYER};
@@ -64,7 +70,10 @@ impl Plugin for LocalSensorCameraPlugin {
         app.insert_resource(LocalSensorPreview)
             .init_resource::<LocalSensorImages>()
             .add_plugins(SensorCameraPlugin)
-            .add_systems(Update, update_local_sensor_activity);
+            .add_systems(
+                Update,
+                (update_local_sensor_activity, update_local_auto_agc),
+            );
     }
 }
 
@@ -83,10 +92,23 @@ pub struct SensorCamera {
     pub config_index: usize,
 }
 
+/// Sensor config served by a thermal-mask or occluder camera; both follow the
+/// sensor camera's activity.
 #[derive(Component)]
-struct ThermalMaskCamera {
+pub(crate) struct ThermalMaskPass {
     config_index: usize,
 }
+
+#[derive(Component)]
+struct ThermalMaskCamera;
+
+/// Scene-only depth pass for the thermal-mask target. Bevy shares a depth
+/// texture between cameras with the same render target and MSAA mode; the
+/// thermal-mask camera loads this pass's depth so particles and tagged meshes
+/// remain occluded by ordinary terrain/geometry without contaminating mask
+/// color.
+#[derive(Component)]
+pub(crate) struct ThermalMaskOccluderCamera;
 
 #[derive(Component)]
 struct ThermalMaskProxy;
@@ -108,7 +130,13 @@ pub struct SensorOutputSettings {
     pub agc: Vec4,
     pub sensor: Vec4,
     pub range: Vec4,
+    pub clutter: Vec4,
+    pub clutter_origin: Vec4,
 }
+
+/// Base-octave lattice cells per clutter period. Must match `CLUTTER_PERIOD_CELLS`
+/// in sensor_output.wgsl.
+const CLUTTER_PERIOD_CELLS: f64 = 256.0;
 
 #[derive(Component, Clone, ExtractComponent)]
 struct SensorOutputTarget {
@@ -139,7 +167,11 @@ struct ImageCopier {
 /// machinery as [`ImageCopier`]; its frames are consumed by `update_auto_agc`
 /// and never pushed to the DB.
 #[derive(Clone, Component)]
-struct TempMapCopier(ImageCopier);
+struct TempMapCopier {
+    copier: ImageCopier,
+    /// Sim-time spacing of readbacks, from `agc.update_hz`.
+    interval_us: u64,
+}
 
 /// Suffix distinguishing temperature-map readbacks from DB camera frames in
 /// the shared frame channel.
@@ -151,7 +183,6 @@ pub fn temp_map_msg_name(camera_name: &str) -> String {
 
 const READBACK_BUFFER_COUNT: usize = 4;
 const READBACK_WORKER_COUNT: usize = 2;
-const LWIR_AGC_READBACK_INTERVAL_US: i64 = 100_000;
 const READBACK_MAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Default, Resource)]
@@ -372,7 +403,6 @@ pub struct SensorCameraPlugin;
 
 impl Plugin for SensorCameraPlugin {
     fn build(&self, app: &mut App) {
-        let local = app.world().contains_resource::<LocalSensorPreview>();
         let (tx, rx) = flume::unbounded();
         let readback_status = SensorReadbackStatus::default();
 
@@ -422,12 +452,9 @@ impl Plugin for SensorCameraPlugin {
                     sensor_output_pass
                         .in_set(Core3dSystems::PostProcess)
                         .after(tonemapping),
-                );
-            if !local {
-                render_app
-                    .add_systems(ExtractSchedule, image_copy_extract)
-                    .add_systems(Render, image_copy_driver.after(RenderSystems::Render));
-            }
+                )
+                .add_systems(ExtractSchedule, image_copy_extract)
+                .add_systems(Render, image_copy_driver.after(RenderSystems::Render));
         }
     }
 }
@@ -525,11 +552,15 @@ pub fn spawn_sensor_camera_frustum_sources(
     spawned.0 = true;
 }
 
-#[derive(Clone, Copy)]
-enum SensorPalette {
-    WhiteHot,
-    BlackHot,
-    Ironbow,
+fn effect_palette(effect: &SensorEffect) -> SensorPalette {
+    match effect {
+        SensorEffect::Thermal(thermal) => thermal.palette,
+        SensorEffect::Lwir(lwir) => lwir.palette,
+        // Their shaders never sample the LUT.
+        SensorEffect::Normal | SensorEffect::Depth | SensorEffect::NightVision(_) => {
+            SensorPalette::WhiteHot
+        }
+    }
 }
 
 fn palette_image(palette: SensorPalette) -> Image {
@@ -571,56 +602,42 @@ fn empty_thermal_mask_image() -> Image {
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        vec![0, 0],
-        TextureFormat::R16Float,
+        // RGBA16Float: normalized-temperature times emissivity, emissivity,
+        // reserved, and coverage. Normal alpha blending premultiplies R/G by
+        // coverage. A transparent clear means "no thermal tag".
+        vec![0; 8],
+        TextureFormat::Rgba16Float,
         RenderAssetUsages::default(),
     )
 }
 
 fn thermal_mask_target_image(width: u32, height: u32) -> Image {
-    let mut image = Image::new_target_texture(width, height, TextureFormat::R16Float, None);
+    let mut image = Image::new_target_texture(width, height, TextureFormat::Rgba16Float, None);
     image.texture_descriptor.usage |= TextureUsages::TEXTURE_BINDING;
     image
 }
 
-fn sensor_output_settings(config: &SensorCameraConfig) -> SensorOutputSettings {
-    let value = |path: &[&str], legacy: &str, default: f32| {
-        config.effect_param_f32(path, config.effect_param_f32(&[legacy], default))
-    };
-    let (effect_type, param_a, param_b) = match config.effect.as_str() {
-        "thermal" => (
-            1,
-            value(&["contrast"], "contrast", 1.5),
-            value(&["noise_sigma"], "noise_sigma", 0.02),
-        ),
-        "night_vision" => (
-            2,
-            value(&["gain"], "gain", 2.0),
-            value(&["noise_sigma"], "noise_sigma", 0.04),
-        ),
-        "depth" => (3, 0.0, 0.0),
-        "lwir" => (4, 0.0, 0.0),
-        _ => (0, 0.0, 0.0),
-    };
-    let palette = match config.effect_param_str(
-        &["palette"],
-        if config.effect == "thermal" {
-            "ironbow"
-        } else {
-            "white_hot"
-        },
-    ) {
-        "black_hot" => SensorPalette::BlackHot,
-        "ironbow" => SensorPalette::Ironbow,
-        _ => SensorPalette::WhiteHot,
-    };
-    let palette_index = match palette {
+/// Thermal-mask encoding: R = normalized temperature × emissivity, G =
+/// emissivity. Alpha blending keeps R/G an emissivity-weighted temperature.
+pub(crate) fn thermal_mask_rgba(temperature_c: f32, emissivity: f32) -> Vec4 {
+    let normalized = ((temperature_c - ThrusterThermal::MIN_TEMPERATURE_C)
+        / (ThrusterThermal::MAX_TEMPERATURE_C - ThrusterThermal::MIN_TEMPERATURE_C))
+        .clamp(0.0, 1.0);
+    let emissivity = emissivity.clamp(0.0, 1.0);
+    Vec4::new(normalized * emissivity, emissivity, 0.0, 1.0)
+}
+
+fn sensor_output_settings(
+    config: &SensorCameraConfig,
+    effect: &SensorEffect,
+) -> SensorOutputSettings {
+    let palette_index = match effect_palette(effect) {
         SensorPalette::WhiteHot => 0,
         SensorPalette::BlackHot => 1,
         SensorPalette::Ironbow => 2,
     };
-    SensorOutputSettings {
-        mode: UVec4::new(effect_type, palette_index, 0, 0),
+    let mut settings = SensorOutputSettings {
+        mode: UVec4::new(0, palette_index, 0, 0),
         viewport: Vec4::new(
             config.width as f32,
             config.height as f32,
@@ -634,41 +651,53 @@ fn sensor_output_settings(config: &SensorCameraConfig) -> SensorOutputSettings {
             0.0,
             0.0,
         ),
-        legacy: Vec4::new(
-            param_a,
-            param_b,
-            1.0,
-            value(&["sky_offset_dn"], "sky_offset_dn", 2.0).clamp(0.0, 32.0) / 255.0,
-        ),
-        thermal: Vec4::new(
-            value(&["t_air_c"], "t_air_c", 30.0),
-            value(&["t_sky_zenith_c"], "t_sky_zenith_c", -50.0),
-            value(&["t_base_c"], "t_base_c", 45.0),
-            value(&["sun_gain"], "sun_gain", 10.0),
-        ),
-        agc: Vec4::new(
-            value(&["agc", "min_c"], "agc_min_c", 20.0),
-            value(&["agc", "max_c"], "agc_max_c", 60.0),
-            value(&["agc", "smoothing"], "agc_smoothing", 0.9),
-            value(&["dde"], "dde", 0.6),
-        ),
-        sensor: Vec4::new(
-            value(&["mtf_blur_px"], "mtf_blur_px", 0.65),
-            value(
-                &["temporal_noise_sigma_dn"],
-                "temporal_noise_sigma_dn",
-                2.526,
-            ),
-            value(&["column_fpn_sigma_dn"], "column_fpn_sigma_dn", 0.25),
-            value(&["vignette"], "vignette", 0.1),
-        ),
-        range: Vec4::new(
-            value(&["transmission_km"], "transmission_km", 8.0),
-            value(&["dead_pixel_ppm"], "dead_pixel_ppm", 0.0),
-            value(&["agc", "low"], "agc_low_percentile", 0.01),
-            value(&["agc", "high"], "agc_high_percentile", 0.99),
-        ),
+        legacy: Vec4::ZERO,
+        thermal: Vec4::ZERO,
+        agc: Vec4::ZERO,
+        sensor: Vec4::ZERO,
+        range: Vec4::ZERO,
+        clutter: Vec4::ZERO,
+        clutter_origin: Vec4::ZERO,
+    };
+    match effect {
+        SensorEffect::Normal => {}
+        SensorEffect::Depth => settings.mode.x = 3,
+        SensorEffect::Thermal(thermal) => {
+            settings.mode.x = 1;
+            settings.legacy = Vec4::new(thermal.contrast, thermal.noise_sigma, 0.0, 0.0);
+        }
+        SensorEffect::NightVision(night) => {
+            settings.mode.x = 2;
+            settings.legacy = Vec4::new(night.gain, night.noise_sigma, 0.0, 0.0);
+        }
+        SensorEffect::Lwir(lwir) => {
+            settings.mode.x = 4;
+            settings.lens.z = lwir.agc.stats_range_c[0];
+            settings.lens.w = lwir.agc.stats_range_c[1];
+            settings.legacy = Vec4::new(0.0, 0.0, lwir.agc.gamma, lwir.sky_offset_dn / 255.0);
+            settings.thermal = Vec4::new(
+                lwir.t_air_c,
+                lwir.t_sky_zenith_c,
+                lwir.t_base_c,
+                lwir.sun_gain,
+            );
+            settings.agc = Vec4::new(lwir.agc.min_c, lwir.agc.max_c, 0.0, lwir.dde);
+            settings.sensor = Vec4::new(
+                lwir.mtf_blur_px,
+                lwir.temporal_noise_sigma_dn,
+                lwir.column_fpn_sigma_dn,
+                lwir.vignette,
+            );
+            settings.range = Vec4::new(lwir.transmission_km, lwir.dead_pixel_ppm, 0.0, 0.0);
+            settings.clutter = Vec4::new(
+                lwir.clutter_sigma_c,
+                lwir.clutter_scale_m,
+                lwir.clutter_gain,
+                lwir.clutter_octaves as f32,
+            );
+        }
     }
+    settings
 }
 
 #[expect(clippy::too_many_arguments, reason = "Bevy system parameters")]
@@ -687,6 +716,13 @@ fn spawn_sensor_cameras(
         if config.render_local != local.is_some() {
             continue;
         }
+        let effect = match config.sensor_effect() {
+            Ok(effect) => effect,
+            Err(err) => {
+                bevy::log::error!("sensor camera '{}' not rendered: {err}", config.camera_name);
+                continue;
+            }
+        };
         // LDR clipping erases the radiance variation used for LWIR terrain contrast.
         let hdr_input = config.cinematic || config.effect == "lwir";
         let size = Extent3d {
@@ -724,13 +760,8 @@ fn spawn_sensor_cameras(
                 .0
                 .insert(config.camera_name.clone(), output_image.clone());
         }
-        let mut output_settings = sensor_output_settings(config);
-        let palette = match output_settings.mode.y {
-            1 => SensorPalette::BlackHot,
-            2 => SensorPalette::Ironbow,
-            _ => SensorPalette::WhiteHot,
-        };
-        let palette_lut = images.add(palette_image(palette));
+        let mut output_settings = sensor_output_settings(config, &effect);
+        let palette_lut = images.add(palette_image(effect_palette(&effect)));
         let has_thermal_mask = config.effect == "lwir";
         let thermal_mask = if has_thermal_mask {
             output_settings.mode.z |= 1;
@@ -775,8 +806,12 @@ fn spawn_sensor_cameras(
             height: config.height,
             is_active: false,
         });
-        let temp_map_copier = (!config.render_local && config.effect == "lwir").then(|| {
-            TempMapCopier(ImageCopier {
+        let auto_agc = match effect {
+            SensorEffect::Lwir(LwirParams { agc, .. }) if agc.mode == AgcMode::Auto => Some(agc),
+            _ => None,
+        };
+        let temp_map_copier = auto_agc.map(|agc| TempMapCopier {
+            copier: ImageCopier {
                 buffers: (0..READBACK_BUFFER_COUNT)
                     .map(|_| readback_buffer("sensor_camera_temp_readback"))
                     .collect(),
@@ -788,7 +823,8 @@ fn spawn_sensor_cameras(
                 width: config.width,
                 height: config.height,
                 is_active: false,
-            })
+            },
+            interval_us: (1.0e6 / f64::from(agc.update_hz)).round() as u64,
         });
 
         let perspective = PerspectiveProjection {
@@ -829,6 +865,7 @@ fn spawn_sensor_cameras(
             GlobalTransform::default(),
             crate::spatial::GridCell::default(),
             SensorCamera { config_index: i },
+            effect,
             output_settings,
             output_target,
             ReadbackArmed(false),
@@ -852,12 +889,15 @@ fn spawn_sensor_cameras(
         }
 
         if hdr_input {
-            entity.insert((
-                Hdr,
-                Exposure {
-                    ev100: config.cinematic_ev100(),
-                },
-            ));
+            let ev100 = match effect {
+                SensorEffect::Lwir(lwir) => lwir.ev100,
+                _ => config.cinematic_ev100(),
+            };
+            entity.insert((Hdr, Exposure { ev100 }));
+        }
+        if matches!(effect, SensorEffect::Lwir(_)) {
+            // Auto AGC stretches a flat scene's 1/255 deband dither into a static pattern.
+            entity.insert(DebandDither::Disabled);
         }
 
         if config.cinematic {
@@ -884,21 +924,43 @@ fn spawn_sensor_cameras(
         let sensor_entity = entity.id();
 
         if has_thermal_mask {
+            // These two passes intentionally share the exact target handle and
+            // MSAA mode. Bevy keys its core-3D depth cache by
+            // (NormalizedRenderTarget, Msaa), so the mask pass below loads the
+            // ordinary-scene depth produced by this occluder pass.
             commands.spawn((
                 Camera3d::default(),
-                Camera {
-                    order: camera_order - 1000,
-                    is_active: false,
-                    clear_color: ClearColorConfig::Custom(Color::BLACK),
-                    ..default()
-                },
-                RenderTarget::Image(thermal_mask_target.into()),
-                Projection::Perspective(mask_perspective),
+                thermal_mask_occluder_camera(camera_order),
+                RenderTarget::Image(thermal_mask_target.clone().into()),
+                Projection::Perspective(mask_perspective.clone()),
+                Hdr,
                 Tonemapping::None,
                 bevy::render::view::Msaa::Off,
                 Transform::IDENTITY,
                 GlobalTransform::IDENTITY,
-                ThermalMaskCamera { config_index: i },
+                ThermalMaskOccluderCamera,
+                ThermalMaskPass { config_index: i },
+                sensor_camera_render_layers(config),
+                ChildOf(sensor_entity),
+                Name::new(format!(
+                    "thermal_mask_occluder_camera_{}",
+                    config.camera_name
+                )),
+            ));
+            commands.spawn((
+                thermal_mask_camera_3d(),
+                thermal_mask_camera(camera_order),
+                RenderTarget::Image(thermal_mask_target.into()),
+                Projection::Perspective(mask_perspective),
+                // Without Hdr, Bevy's default deband dither is added to mesh
+                // output in-shader, which would perturb encoded temperatures.
+                Hdr,
+                Tonemapping::None,
+                bevy::render::view::Msaa::Off,
+                Transform::IDENTITY,
+                GlobalTransform::IDENTITY,
+                ThermalMaskCamera,
+                ThermalMaskPass { config_index: i },
                 RenderLayers::layer(THERMAL_MASK_RENDER_LAYER),
                 ChildOf(sensor_entity),
                 Name::new(format!("thermal_mask_camera_{}", config.camera_name)),
@@ -919,15 +981,15 @@ fn spawn_sensor_cameras(
 }
 
 /// Local previews render only visible panes, at the configured wall-clock rate.
-/// No GPU readback or decoder is involved; UI samples the output texture.
+/// UI samples the output texture; only auto-AGC LWIR reads back its temp map.
 fn update_local_sensor_activity(
     configs: Res<SensorCameraConfigs>,
     streams: Query<(
         &crate::ui::video_stream::VideoStream,
         &crate::ui::video_stream::IsTileVisible,
     )>,
-    mut cameras: Query<(&SensorCamera, &mut Camera), Without<ThermalMaskCamera>>,
-    mut mask_cameras: Query<(&ThermalMaskCamera, &mut Camera), Without<SensorCamera>>,
+    mut cameras: Query<(&SensorCamera, &mut Camera), Without<ThermalMaskPass>>,
+    mut passes: Query<(&ThermalMaskPass, &mut Camera), Without<SensorCamera>>,
     mut last_frames: Local<HashMap<usize, Instant>>,
 ) {
     let now = Instant::now();
@@ -946,17 +1008,32 @@ fn update_local_sensor_activity(
         if camera.is_active {
             last_frames.insert(sensor.config_index, now);
         }
-        for (mask, mut mask_camera) in &mut mask_cameras {
-            if mask.config_index == sensor.config_index {
-                mask_camera.is_active = camera.is_active;
+        for (pass, mut pass_camera) in &mut passes {
+            if pass.config_index == sensor.config_index {
+                pass_camera.is_active = camera.is_active;
             }
         }
     }
 }
 
+fn update_local_auto_agc(world: &mut World) {
+    let temp_frames: Vec<_> = world
+        .resource::<SensorFrameReceiver>()
+        .0
+        .try_iter()
+        .map(|(name, _, bytes, _, _)| (name, bytes))
+        .collect();
+    update_auto_agc(world, &temp_frames);
+}
+
 fn sensor_camera_render_layers(config: &SensorCameraConfig) -> RenderLayers {
-    let mut layers = RenderLayers::default()
-        .with(crate::plugins::render_layer_alloc::THRUSTER_PARTICLES_RENDER_LAYER);
+    // LWIR receives exhaust through the temperature/emissivity mask. Keeping
+    // the visible particle layer out of that scene pass prevents visible RGB
+    // art from leaking into the calibrated thermal terrain response.
+    let mut layers = RenderLayers::default();
+    if config.effect != "lwir" {
+        layers = layers.with(crate::plugins::render_layer_alloc::THRUSTER_PARTICLES_RENDER_LAYER);
+    }
     if config.cinematic {
         layers = layers.with(CINEMATIC_EARTH_RENDER_LAYER);
     }
@@ -966,12 +1043,66 @@ fn sensor_camera_render_layers(config: &SensorCameraConfig) -> RenderLayers {
     layers
 }
 
+fn thermal_mask_occluder_camera(camera_order: isize) -> Camera {
+    Camera {
+        order: thermal_mask_camera_order(camera_order) - 1,
+        is_active: false,
+        output_mode: CameraOutputMode::Skip,
+        ..default()
+    }
+}
+
+fn thermal_mask_camera_order(camera_order: isize) -> isize {
+    // Reserve a unique consecutive depth/mask pair for each sensor camera.
+    // All pairs remain well before their visible camera, while adjacent sensor
+    // configs cannot accidentally tie one camera's mask to another's depth.
+    camera_order * 2 - 1000
+}
+
+fn thermal_mask_camera(camera_order: isize) -> Camera {
+    Camera {
+        order: thermal_mask_camera_order(camera_order),
+        is_active: false,
+        clear_color: ClearColorConfig::Custom(Color::linear_rgba(0.0, 0.0, 0.0, 0.0)),
+        // As the target's second camera, Bevy would alpha-blend this already
+        // premultiplied mask over ClearColor; replace it instead.
+        output_mode: CameraOutputMode::Write {
+            blend_state: Some(BlendState::REPLACE),
+            clear_color: ClearColorConfig::None,
+        },
+        ..default()
+    }
+}
+
+fn thermal_mask_camera_3d() -> Camera3d {
+    Camera3d {
+        depth_load_op: Camera3dDepthLoadOp::Load,
+        ..default()
+    }
+}
+
 pub(crate) fn update_sensor_camera_render_layers(
     configs: Res<SensorCameraConfigs>,
-    mut sensor_cameras: Query<(&SensorCamera, &mut RenderLayers)>,
+    mut sensor_cameras: Query<
+        (&SensorCamera, &mut RenderLayers),
+        Without<ThermalMaskOccluderCamera>,
+    >,
+    mut occluder_cameras: Query<
+        (&ThermalMaskPass, &mut RenderLayers),
+        With<ThermalMaskOccluderCamera>,
+    >,
 ) {
     for (sensor_cam, mut layers) in &mut sensor_cameras {
         let Some(config) = configs.0.get(sensor_cam.config_index) else {
+            continue;
+        };
+        let desired_layers = sensor_camera_render_layers(config);
+        if *layers != desired_layers {
+            *layers = desired_layers;
+        }
+    }
+    for (occluder, mut layers) in &mut occluder_cameras {
+        let Some(config) = configs.0.get(occluder.config_index) else {
             continue;
         };
         let desired_layers = sensor_camera_render_layers(config);
@@ -1034,10 +1165,12 @@ fn spawn_thermal_mask_proxies(
             let material = material_cache
                 .entry(key)
                 .or_insert_with(|| {
-                    let apparent_temperature = 20.0 + tag.emissivity * (tag.temperature_c - 20.0);
-                    let encoded = ((apparent_temperature + 100.0) / 500.0).clamp(f32::EPSILON, 1.0);
                     materials.add(StandardMaterial {
-                        base_color: Color::linear_rgba(encoded, 0.0, 0.0, 1.0),
+                        base_color: LinearRgba::from_vec4(thermal_mask_rgba(
+                            tag.temperature_c,
+                            tag.emissivity,
+                        ))
+                        .into(),
                         unlit: true,
                         ..default()
                     })
@@ -1217,6 +1350,12 @@ fn update_sensor_camera_transforms(
         };
         transform.rotation = pose.rotation;
         output.view_rotation = Vec4::from_array(pose.rotation.to_array());
+        if output.clutter.x > 0.0 {
+            // Wrapped in f64: ECEF-scale positions would quantize the noise in f32.
+            let period = f64::from(output.clutter.y) * CLUTTER_PERIOD_CELLS;
+            let origin = pose.translation.rem_euclid(DVec3::splat(period));
+            output.clutter_origin = origin.as_vec3().extend(0.0);
+        }
 
         if let Ok(mut cell) = cells.get_mut(_entity) {
             place_on_grid(&settings, &mut cell, &mut transform, pose.translation);
@@ -1339,7 +1478,7 @@ type ImageCopierQuery<'w, 's> = Query<
     'w,
     's,
     (
-        &'static ImageCopier,
+        Option<&'static ImageCopier>,
         Option<&'static TempMapCopier>,
         &'static ReadbackArmed,
         &'static Camera,
@@ -1361,16 +1500,21 @@ fn image_copy_extract(
         } else {
             readback_armed.0 || camera.is_active
         };
-        let mut main = copier.clone();
-        main.is_active = is_active;
-        copiers.push(main);
-        if let Some(TempMapCopier(temp)) = temp_map_copier {
+        if let Some(copier) = copier {
+            let mut main = copier.clone();
+            main.is_active = is_active;
+            copiers.push(main);
+        }
+        if let Some(TempMapCopier {
+            copier: temp,
+            interval_us,
+        }) = temp_map_copier
+        {
             let mut temp = temp.clone();
             let last = last_temp_readback.get(&temp.camera_name).copied();
+            // abs_diff keeps adapting after a replay seeks backwards.
             temp.is_active = is_active
-                && last.is_none_or(|last| {
-                    current_timestamp.0.0.saturating_sub(last.0) >= LWIR_AGC_READBACK_INTERVAL_US
-                });
+                && last.is_none_or(|last| current_timestamp.0.0.abs_diff(last.0) >= *interval_us);
             if temp.is_active {
                 last_temp_readback.insert(temp.camera_name.clone(), current_timestamp.0);
             }
@@ -1607,6 +1751,9 @@ fn image_copy_driver(
     mut workers: Local<Vec<SensorReadbackWorker>>,
     mut metrics: ResMut<SensorCameraRenderMetrics>,
 ) {
+    if image_copiers.0.is_empty() {
+        return;
+    }
     let _span = tracing::info_span!("sensor_camera_image_copy_driver").entered();
     let copy_start = Instant::now();
     if buffer_toggle.0.len() < image_copiers.0.len() {
@@ -1777,9 +1924,9 @@ pub fn set_cameras_active(world: &mut World, camera_names: &[String], active: bo
             }
         }
     }
-    let mut masks = world.query::<(&ThermalMaskCamera, &mut Camera)>();
-    for (mask, mut camera) in masks.iter_mut(world) {
-        if target_indices.contains(&mask.config_index) {
+    let mut passes = world.query::<(&ThermalMaskPass, &mut Camera)>();
+    for (pass, mut camera) in passes.iter_mut(world) {
+        if target_indices.contains(&pass.config_index) {
             camera.is_active = active;
         }
     }
@@ -1798,29 +1945,27 @@ fn percentile_bin(histogram: &[u32; 256], fraction: f32) -> u8 {
     255
 }
 
-/// Fixed physical range of the temperature-map attachment. Must match the
-/// `TEMP_MAP_MIN_C` / `TEMP_MAP_MAX_C` constants in `sensor_output.wgsl`.
-const TEMP_MAP_MIN_C: f32 = -60.0;
-const TEMP_MAP_MAX_C: f32 = 140.0;
-/// Below this fraction of non-sky pixels the AGC freezes instead of adapting
-/// (Boson-like plateau behavior); it recovers as soon as ground returns.
-const AGC_MIN_GROUND_FRACTION: f32 = 0.02;
-const AGC_MIN_SPAN_C: f32 = 2.0;
-const AGC_MAX_SPAN_C: f32 = 120.0;
-const AGC_GAMMA_RANGE: (f32, f32) = (0.25, 4.0);
-
-fn temp_map_bin_to_c(bin: u8) -> f32 {
-    TEMP_MAP_MIN_C + f32::from(bin) / 255.0 * (TEMP_MAP_MAX_C - TEMP_MAP_MIN_C)
+/// The shader writes the temperature map over `agc.stats_range_c`.
+fn stats_bin_to_c(bin: u8, [low_c, high_c]: [f32; 2]) -> f32 {
+    low_c + f32::from(bin) / 255.0 * (high_c - low_c)
 }
 
-struct AgcUpdate {
-    config_index: usize,
-    camera_name: String,
-    low_c: f32,
-    high_c: f32,
-    median_c: f32,
-    target_median: f32,
-    ground_fraction: f32,
+/// Fraction of the configured outlier cut occupied by clipped hot samples.
+///
+/// Boson's outlier cut keeps unusually hot objects out of level/span while
+/// ACE shifts the remaining shades lighter or darker. The temperature map
+/// clips at the top of `agc.stats_range_c`, so bin 255 is the only indication
+/// that a source exceeds the calibrated scene range. Normalizing its occupancy
+/// by the excluded upper-tail width makes a filled tail a unit response.
+fn clipped_hot_tail_weight(histogram: &[u32; 256], high_fraction: f32) -> f32 {
+    let clipped_count = histogram[255];
+    let excluded_tail_fraction = 1.0 - high_fraction.clamp(0.0, 1.0);
+    if clipped_count == 0 || excluded_tail_fraction <= 0.0 {
+        return 0.0;
+    }
+    let total: u32 = histogram.iter().sum();
+    let clipped_fraction = clipped_count as f32 / total.max(1) as f32;
+    (clipped_fraction / excluded_tail_fraction).min(1.0)
 }
 
 /// Adapt LWIR level/span/gamma from the pre-AGC temperature-map readback.
@@ -1829,92 +1974,83 @@ struct AgcUpdate {
 /// they are independent of the current AGC state: a maneuver through
 /// sky-only views can freeze adaptation but can never latch it.
 pub fn update_auto_agc(world: &mut World, temp_frames: &[(String, Vec<u8>)]) {
-    let configs = world.resource::<SensorCameraConfigs>();
-    let updates: Vec<AgcUpdate> = temp_frames
-        .iter()
-        .filter_map(|(name, bytes)| {
-            let camera_name = name.strip_suffix(TEMP_MAP_SUFFIX)?;
-            let config_index = configs
-                .0
-                .iter()
-                .position(|config| config.camera_name == camera_name)?;
-            let config = &configs.0[config_index];
-            if config.effect != "lwir"
-                || config.effect_param_str(&["agc", "mode"], "manual") != "auto"
-                || bytes.len() < 4
-            {
-                return None;
-            }
-            let mut histogram = [0u32; 256];
-            let mut sky = 0u32;
-            for pixel in bytes.as_chunks::<4>().0 {
-                if pixel[1] >= 128 {
-                    sky += 1;
-                } else {
-                    histogram[pixel[0] as usize] += 1;
-                }
-            }
-            let ground: u32 = histogram.iter().sum();
-            let ground_fraction = ground as f32 / (ground + sky).max(1) as f32;
-            if ground_fraction < AGC_MIN_GROUND_FRACTION {
-                tracing::debug!(
-                    camera = camera_name,
-                    ground_fraction,
-                    "lwir agc frozen: sky-dominant frame"
-                );
-                return None;
-            }
-            let low_fraction = config.effect_param_f32(&["agc", "low"], 0.01);
-            let high_fraction = config.effect_param_f32(&["agc", "high"], 0.99);
-            Some(AgcUpdate {
-                config_index,
-                camera_name: camera_name.to_owned(),
-                low_c: temp_map_bin_to_c(percentile_bin(&histogram, low_fraction)),
-                high_c: temp_map_bin_to_c(percentile_bin(&histogram, high_fraction)),
-                median_c: temp_map_bin_to_c(percentile_bin(&histogram, 0.5)),
-                target_median: config.effect_param_f32(&["agc", "target_median"], 0.35),
-                ground_fraction,
-            })
-        })
-        .collect();
-    if updates.is_empty() {
+    if temp_frames.is_empty() {
         return;
     }
-
-    let mut cameras = world.query::<(&SensorCamera, &mut SensorOutputSettings)>();
-    for (camera, mut settings) in cameras.iter_mut(world) {
-        let Some(update) = updates
-            .iter()
-            .find(|update| update.config_index == camera.config_index)
-        else {
-            continue;
-        };
-        let candidate_min = update.low_c;
-        let candidate_max = update
-            .high_c
-            .max(candidate_min + AGC_MIN_SPAN_C)
-            .min(candidate_min + AGC_MAX_SPAN_C);
-        let history = settings.agc.z.clamp(0.0, 0.999);
-        settings.agc.x = settings.agc.x * history + candidate_min * (1.0 - history);
-        settings.agc.y = settings.agc.y * history + candidate_max * (1.0 - history);
-
-        let span = (settings.agc.y - settings.agc.x).max(1.0e-3);
-        let median_signal = (update.median_c - settings.agc.x) / span;
-        if (0.02..=0.98).contains(&median_signal) {
-            let candidate_gamma = (update.target_median.clamp(0.05, 0.95).ln()
-                / median_signal.ln())
-            .clamp(AGC_GAMMA_RANGE.0, AGC_GAMMA_RANGE.1);
-            settings.legacy.z = settings.legacy.z * history + candidate_gamma * (1.0 - history);
+    world.resource_scope(|world, configs: Mut<SensorCameraConfigs>| {
+        let mut cameras =
+            world.query::<(&SensorCamera, &SensorEffect, &mut SensorOutputSettings)>();
+        for (camera, effect, mut settings) in cameras.iter_mut(world) {
+            let SensorEffect::Lwir(LwirParams { agc, .. }) = effect else {
+                continue;
+            };
+            let Some(config) = configs.0.get(camera.config_index) else {
+                continue;
+            };
+            if let Some((_, bytes)) = temp_frames.iter().find(|(name, _)| {
+                name.strip_suffix(TEMP_MAP_SUFFIX) == Some(config.camera_name.as_str())
+            }) {
+                adapt_agc(&config.camera_name, agc, bytes, &mut settings);
+            }
         }
-        tracing::debug!(
-            camera = update.camera_name,
-            min_c = settings.agc.x,
-            max_c = settings.agc.y,
-            gamma = settings.legacy.z,
-            ground_fraction = update.ground_fraction,
-            "lwir agc update"
-        );
+    });
+}
+
+fn adapt_agc(
+    camera_name: &str,
+    agc: &impeller_wkt::LwirAgc,
+    temp_map: &[u8],
+    settings: &mut SensorOutputSettings,
+) {
+    let mut histogram = [0u32; 256];
+    let mut sky = 0u32;
+    for pixel in temp_map.as_chunks::<4>().0 {
+        if pixel[1] >= 128 {
+            sky += 1;
+        } else {
+            histogram[pixel[0] as usize] += 1;
+        }
     }
+    let ground: u32 = histogram.iter().sum();
+    let ground_fraction = ground as f32 / (ground + sky).max(1) as f32;
+    if ground == 0 || ground_fraction < agc.min_ground_fraction {
+        tracing::debug!(
+            camera = camera_name,
+            ground_fraction,
+            "lwir agc frozen: sky-dominant frame"
+        );
+        return;
+    }
+    let percentile_c =
+        |fraction| stats_bin_to_c(percentile_bin(&histogram, fraction), agc.stats_range_c);
+    let candidate_min = percentile_c(agc.low);
+    let candidate_max = percentile_c(agc.high)
+        .max(candidate_min + agc.min_span_c)
+        .min(candidate_min + agc.max_span_c);
+    let median_c = percentile_c(0.5);
+    let hot_tail_weight = clipped_hot_tail_weight(&histogram, agc.high);
+    let history = agc.smoothing;
+    settings.agc.x = settings.agc.x * history + candidate_min * (1.0 - history);
+    settings.agc.y = settings.agc.y * history + candidate_max * (1.0 - history);
+
+    let span = (settings.agc.y - settings.agc.x).max(1.0e-3);
+    let median_signal = (median_c - settings.agc.x) / span;
+    if (0.02..=0.98).contains(&median_signal) {
+        let target_median =
+            agc.target_median + hot_tail_weight * (agc.hot_tail_median - agc.target_median);
+        let candidate_gamma =
+            (target_median.ln() / median_signal.ln()).clamp(agc.gamma_range[0], agc.gamma_range[1]);
+        settings.legacy.z = settings.legacy.z * history + candidate_gamma * (1.0 - history);
+    }
+    tracing::debug!(
+        camera = camera_name,
+        min_c = settings.agc.x,
+        max_c = settings.agc.y,
+        gamma = settings.legacy.z,
+        clipped_hot_tail_weight = hot_tail_weight,
+        ground_fraction,
+        "lwir agc update"
+    );
 }
 
 #[cfg(test)]
@@ -1944,6 +2080,67 @@ mod tests {
             fps: 30.0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn lwir_scene_excludes_visible_thrusters_but_normal_scene_keeps_them() {
+        let mut config = camera_config([0.0; 3]);
+        let particle_layer = RenderLayers::layer(
+            crate::plugins::render_layer_alloc::THRUSTER_PARTICLES_RENDER_LAYER,
+        );
+        let thermal_layer = RenderLayers::layer(THERMAL_MASK_RENDER_LAYER);
+        let ordinary_scene_layer = RenderLayers::default();
+
+        config.effect = "normal".into();
+        assert!(sensor_camera_render_layers(&config).intersects(&particle_layer));
+
+        config.effect = "lwir".into();
+        let occluder_layers = sensor_camera_render_layers(&config);
+        assert!(occluder_layers.intersects(&ordinary_scene_layer));
+        assert!(!occluder_layers.intersects(&particle_layer));
+        assert!(!occluder_layers.intersects(&thermal_layer));
+    }
+
+    #[test]
+    fn thermal_mask_depth_pass_precedes_mask_and_loads_shared_depth() {
+        let camera_order = -10;
+        let occluder = thermal_mask_occluder_camera(camera_order);
+        let mask = thermal_mask_camera(camera_order);
+        assert_eq!(occluder.order + 1, mask.order);
+        assert!(mask.order < camera_order);
+        assert!(matches!(occluder.output_mode, CameraOutputMode::Skip));
+        let CameraOutputMode::Write { blend_state, .. } = mask.output_mode else {
+            panic!("mask pass must write its target");
+        };
+        assert_eq!(blend_state, Some(BlendState::REPLACE));
+
+        let adjacent_mask = thermal_mask_camera(camera_order - 1);
+        let adjacent_occluder = thermal_mask_occluder_camera(camera_order - 1);
+        assert_ne!(occluder.order, adjacent_mask.order);
+        assert_ne!(mask.order, adjacent_occluder.order);
+
+        let mask_camera = thermal_mask_camera_3d();
+        assert!(matches!(
+            mask_camera.depth_load_op,
+            Camera3dDepthLoadOp::Load
+        ));
+    }
+
+    #[test]
+    fn thermal_mask_uses_rgba16float_and_declared_temperature_range() {
+        let image = thermal_mask_target_image(16, 8);
+        assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba16Float);
+
+        assert_eq!(
+            thermal_mask_rgba(ThrusterThermal::MIN_TEMPERATURE_C, 0.0),
+            Vec4::new(0.0, 0.0, 0.0, 1.0)
+        );
+        assert_eq!(
+            thermal_mask_rgba(ThrusterThermal::MAX_TEMPERATURE_C, 0.95),
+            Vec4::new(0.95, 0.95, 0.0, 1.0)
+        );
+        let encoded = thermal_mask_rgba(120.0, 1.0);
+        assert!((encoded.x - 220.0 / 3100.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -2129,7 +2326,7 @@ mod tests {
     fn depth_effect_uses_output_pipeline_settings() {
         let mut config = camera_config([0.0; 3]);
         config.effect = "depth".into();
-        let settings = sensor_output_settings(&config);
+        let settings = sensor_output_settings(&config, &SensorEffect::Depth);
         assert_eq!(settings.mode.x, 3);
         assert_eq!(settings.viewport, Vec4::new(640.0, 480.0, 0.1, 100_000.0));
         assert_eq!(settings.view_rotation, Vec4::new(0.0, 0.0, 0.0, 1.0));
@@ -2137,18 +2334,57 @@ mod tests {
         assert!((settings.lens.y - 640.0 / 480.0).abs() < f32::EPSILON);
     }
 
-    fn lwir_agc_world(smoothing: f64) -> (World, Entity) {
+    const STATS_RANGE_C: [f32; 2] = [-60.0, 140.0];
+
+    fn lwir_config(smoothing: f64) -> SensorCameraConfig {
         let mut config = camera_config([0.0; 3]);
         config.effect = "lwir".into();
         config.camera_name = "vehicle.ir".into();
+        config.ev100 = Some(13.5);
         config.effect_params = serde_json::json!({
-            "agc": {"mode": "auto", "low": 0.01, "high": 0.99, "smoothing": smoothing}
+            "palette": "black_hot",
+            "t_air_c": 30.0, "t_sky_zenith_c": -50.0, "t_base_c": 45.0,
+            "sun_gain": 10.0, "transmission_km": 8.0,
+            "dde": 0.6, "mtf_blur_px": 0.65, "vignette": 0.1, "sky_offset_dn": 2.0,
+            "temporal_noise_sigma_dn": 2.526, "column_fpn_sigma_dn": 0.25,
+            "dead_pixel_ppm": 0.0,
+            "clutter_sigma_c": 1.5, "clutter_scale_m": 40.0, "clutter_gain": 0.6,
+            "clutter_octaves": 5,
+            "agc": {
+                "mode": "auto", "min_c": 20.0, "max_c": 60.0, "gamma": 1.0,
+                "low": 0.01, "high": 0.99, "target_median": 0.35,
+                "hot_tail_median": 0.5, "smoothing": smoothing,
+                "min_span_c": 2.0, "max_span_c": 120.0, "gamma_range": [0.25, 4.0],
+                "min_ground_fraction": 0.02, "stats_range_c": STATS_RANGE_C,
+                "update_hz": 10.0
+            }
         });
-        let settings = sensor_output_settings(&config);
+        config
+    }
+
+    #[test]
+    fn lwir_profile_fills_every_uniform_slot() {
+        let config = lwir_config(0.9);
+        let effect = config.sensor_effect().unwrap();
+        let settings = sensor_output_settings(&config, &effect);
+        assert_eq!(settings.mode.xy(), UVec2::new(4, 1));
+        assert_eq!(settings.lens.zw(), Vec2::from(STATS_RANGE_C));
+        assert_eq!(settings.legacy, Vec4::new(0.0, 0.0, 1.0, 2.0 / 255.0));
+        assert_eq!(settings.thermal, Vec4::new(30.0, -50.0, 45.0, 10.0));
+        assert_eq!(settings.agc, Vec4::new(20.0, 60.0, 0.0, 0.6));
+        assert_eq!(settings.sensor, Vec4::new(0.65, 2.526, 0.25, 0.1));
+        assert_eq!(settings.range, Vec4::new(8.0, 0.0, 0.0, 0.0));
+        assert_eq!(settings.clutter, Vec4::new(1.5, 40.0, 0.6, 5.0));
+    }
+
+    fn lwir_agc_world(smoothing: f64) -> (World, Entity) {
+        let config = lwir_config(smoothing);
+        let effect = config.sensor_effect().unwrap();
+        let settings = sensor_output_settings(&config, &effect);
         let mut world = World::new();
         world.insert_resource(SensorCameraConfigs(vec![config]));
         let camera = world
-            .spawn((SensorCamera { config_index: 0 }, settings))
+            .spawn((SensorCamera { config_index: 0 }, effect, settings))
             .id();
         (world, camera)
     }
@@ -2172,9 +2408,82 @@ mod tests {
         let bins: Vec<u8> = (100..=200).collect();
         update_auto_agc(&mut world, &[temp_map_frame(&bins, 0)]);
         let settings = world.get::<SensorOutputSettings>(camera).unwrap();
-        assert!((settings.agc.x - temp_map_bin_to_c(101)).abs() < 1.0);
-        assert!((settings.agc.y - temp_map_bin_to_c(199)).abs() < 1.0);
+        assert!((settings.agc.x - stats_bin_to_c(101, STATS_RANGE_C)).abs() < 1.0);
+        assert!((settings.agc.y - stats_bin_to_c(199, STATS_RANGE_C)).abs() < 1.0);
         assert!(settings.agc.y > settings.agc.x);
+    }
+
+    #[test]
+    fn auto_agc_without_clipped_samples_has_no_hot_tail_response() {
+        let mut histogram = [0u32; 256];
+        histogram[100] = 200;
+        histogram[150] = 600;
+        histogram[200] = 200;
+        assert_eq!(clipped_hot_tail_weight(&histogram, 0.99), 0.0);
+    }
+
+    #[test]
+    fn auto_agc_without_outlier_cut_has_no_hot_tail_response() {
+        let mut histogram = [0u32; 256];
+        histogram[150] = 997;
+        histogram[255] = 3;
+        assert_eq!(clipped_hot_tail_weight(&histogram, 1.0), 0.0);
+    }
+
+    #[test]
+    fn auto_agc_clipped_hot_tail_brightens_white_hot_midtones_then_recovers() {
+        let baseline: Vec<u8> = std::iter::repeat_n(100, 200)
+            .chain(std::iter::repeat_n(150, 600))
+            .chain(std::iter::repeat_n(200, 200))
+            .collect();
+        let mut clipped = baseline.clone();
+        clipped.extend_from_slice(&[255; 3]);
+
+        let mut histogram = [0u32; 256];
+        for bin in &clipped {
+            histogram[*bin as usize] += 1;
+        }
+        let expected_weight = (3.0 / 1003.0) / 0.01;
+        assert!((clipped_hot_tail_weight(&histogram, 0.99) - expected_weight).abs() < 1.0e-6);
+
+        let (mut control_world, control_camera) = lwir_agc_world(0.9);
+        let (mut hot_world, hot_camera) = lwir_agc_world(0.9);
+        for _ in 0..100 {
+            update_auto_agc(&mut control_world, &[temp_map_frame(&baseline, 0)]);
+            update_auto_agc(&mut hot_world, &[temp_map_frame(&baseline, 0)]);
+        }
+        update_auto_agc(&mut control_world, &[temp_map_frame(&baseline, 0)]);
+        update_auto_agc(&mut hot_world, &[temp_map_frame(&clipped, 0)]);
+
+        let control = *control_world
+            .get::<SensorOutputSettings>(control_camera)
+            .unwrap();
+        let influenced = *hot_world.get::<SensorOutputSettings>(hot_camera).unwrap();
+        // Outlier cut remains the frozen 1/99 percentile: only the existing
+        // ACE-like gamma path responds to the clipped hot source.
+        assert_eq!(influenced.agc, control.agc);
+        assert!(influenced.legacy.z < control.legacy.z);
+        let background_temperature_c = stats_bin_to_c(150, STATS_RANGE_C);
+        let displayed_signal = |settings: &SensorOutputSettings| {
+            let span = (settings.agc.y - settings.agc.x).max(1.0e-3);
+            ((background_temperature_c - settings.agc.x) / span)
+                .clamp(0.0, 1.0)
+                .powf(settings.legacy.z)
+        };
+        assert!(displayed_signal(&influenced) > displayed_signal(&control));
+
+        for _ in 0..200 {
+            update_auto_agc(&mut control_world, &[temp_map_frame(&baseline, 0)]);
+            update_auto_agc(&mut hot_world, &[temp_map_frame(&baseline, 0)]);
+        }
+        let recovered_control = control_world
+            .get::<SensorOutputSettings>(control_camera)
+            .unwrap();
+        let recovered_hot = hot_world.get::<SensorOutputSettings>(hot_camera).unwrap();
+        assert_eq!(recovered_hot.agc, recovered_control.agc);
+        // The f32 EMA settles on adjacent representable values depending on
+        // approach direction; the residual is far below one display DN.
+        assert!((recovered_hot.legacy.z - recovered_control.legacy.z).abs() < 1.0e-5);
     }
 
     #[test]
@@ -2203,8 +2512,8 @@ mod tests {
             update_auto_agc(&mut world, &[temp_map_frame(&bins, 0)]);
         }
         let settings = world.get::<SensorOutputSettings>(camera).unwrap();
-        assert!((settings.agc.x - temp_map_bin_to_c(101)).abs() < 1.0);
-        assert!((settings.agc.y - temp_map_bin_to_c(199)).abs() < 1.0);
+        assert!((settings.agc.x - stats_bin_to_c(101, STATS_RANGE_C)).abs() < 1.0);
+        assert!((settings.agc.y - stats_bin_to_c(199, STATS_RANGE_C)).abs() < 1.0);
     }
 
     #[test]
@@ -2212,6 +2521,6 @@ mod tests {
         let (mut world, camera) = lwir_agc_world(0.0);
         update_auto_agc(&mut world, &[temp_map_frame(&[150; 1000], 0)]);
         let settings = world.get::<SensorOutputSettings>(camera).unwrap();
-        assert!(settings.agc.y - settings.agc.x >= AGC_MIN_SPAN_C - 1.0e-3);
+        assert!(settings.agc.y - settings.agc.x >= 2.0 - 1.0e-3);
     }
 }

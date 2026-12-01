@@ -43,6 +43,7 @@ Icon = _native.Icon
 VisibilityRange = _native.VisibilityRange
 Thruster = _native.Thruster
 ThrusterLight = _native.ThrusterLight
+ThrusterThermal = _native.ThrusterThermal
 
 schematic = _native.schematic
 from_kdl = _native.from_kdl
@@ -96,6 +97,7 @@ joint = _native.joint
 visibility_range = _native.visibility_range
 icon = _native.icon
 thruster_light = _native.thruster_light
+thruster_thermal = _native.thruster_thermal
 thruster = _native.thruster
 object_3d = _native.object_3d
 line_3d = _native.line_3d
@@ -132,6 +134,7 @@ __all__ = [
     "VisibilityRange",
     "Thruster",
     "ThrusterLight",
+    "ThrusterThermal",
     "Expr",
     "ExprError",
     "ComponentHandle",
@@ -191,6 +194,7 @@ __all__ = [
     "visibility_range",
     "icon",
     "thruster_light",
+    "thruster_thermal",
     "thruster",
     "object_3d",
     "line_3d",
