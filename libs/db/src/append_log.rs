@@ -62,6 +62,8 @@ impl<E: IntoBytes + Immutable> AppendLog<E> {
         file.seek(SeekFrom::Start(FILE_SIZE))?;
         file.write_all(&[0])?;
         let map = Arc::new(memmap2::MmapRaw::map_raw(&file)?);
+        #[cfg(unix)]
+        map.advise(memmap2::Advice::Random)?;
         let map = Self {
             map,
             header_extra: PhantomData,
