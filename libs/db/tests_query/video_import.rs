@@ -1,19 +1,15 @@
-//! `import-video` on an MP4 written by `export-videos`, a fragmented MP4, and
-//! files it must reject without writing anything.
+//! `import-video` copies an MP4 into the asset tree and writes a frame index.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use elodin_db::DB;
-use impeller::types::{Timestamp, msg_id};
-use impeller_wkt::{MsgMetadata, opaque_bytes_msg_schema};
+use impeller::types::{ComponentId, Timestamp};
+use impeller_wkt::{SensorCameraConfig, VIDEO_ASSET_METADATA_KEY};
 use muxide::api::{MuxerBuilder, VideoCodec};
 use openh264::OpenH264API;
 use openh264::encoder::{Encoder, EncoderConfig, FrameRate, IntraFramePeriod, SpsPpsStrategy};
 use openh264::formats::{RgbaSliceU8, YUVBuffer};
-use rtsp_ingest::annexb::{
-    START_CODE, annexb_contains_idr, nal_type, nal_unit_type, split_annexb_nals,
-};
+use rtsp_ingest::annexb::{annexb_contains_idr, nal_type, nal_unit_type, split_annexb_nals};
 
 const WIDTH: usize = 64;
 const HEIGHT: usize = 48;
@@ -44,16 +40,6 @@ fn encode_frames() -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Keeps every NAL unit except SPS and PPS.
-fn without_parameter_sets(annexb: &[u8]) -> Vec<u8> {
-    split_annexb_nals(annexb)
-        .into_iter()
-        .filter(|nal| !matches!(nal_unit_type(nal), Some(nal_type::SPS | nal_type::PPS)))
-        .flat_map(|nal| START_CODE.iter().chain(nal).copied())
-        .collect()
-}
-
-/// Length-prefixed NAL units, as MP4 samples store them.
 fn avcc(annexb: &[u8]) -> Vec<u8> {
     split_annexb_nals(annexb)
         .into_iter()
@@ -72,81 +58,120 @@ fn new_db(path: &Path, start: i64) {
         .expect("set_earliest_timestamp");
 }
 
-#[test]
-fn exported_video_imports_at_the_requested_offset() {
-    let tempdir = tempfile::tempdir().expect("tempdir");
-    let source_path = tempdir.path().join("source");
-    let videos = tempdir.path().join("videos");
-    let target_path = tempdir.path().join("target");
-    let id = msg_id(NAME);
-
-    let source = DB::create(source_path.clone()).expect("DB::create");
-    source
-        .with_state_mut(|state| {
-            state.set_msg_metadata(
-                id,
-                MsgMetadata {
-                    name: NAME.to_string(),
-                    schema: opaque_bytes_msg_schema(),
-                    metadata: HashMap::new(),
-                },
-                &source_path,
-            )
-        })
-        .expect("set_msg_metadata");
-    // The muxer needs SPS/PPS in the first frame only, so later keyframes are
-    // described by the MP4's avcC box alone, like most encoders' output.
-    for (index, frame) in encode_frames().into_iter().enumerate() {
-        let frame = if index == 0 {
-            frame
-        } else {
-            without_parameter_sets(&frame)
-        };
-        source
-            .push_msg(Timestamp(1_000_000 + index as i64 * FRAME_US), id, &frame)
-            .expect("push_msg");
+fn write_clip(path: &Path) -> Vec<Vec<u8>> {
+    let frames = encode_frames();
+    let mut muxer = MuxerBuilder::new(std::fs::File::create(path).expect("create mp4"))
+        .video(VideoCodec::H264, WIDTH as u32, HEIGHT as u32, 25.0)
+        .build()
+        .expect("muxer");
+    for (index, frame) in frames.iter().enumerate() {
+        muxer
+            .write_video(index as f64 / 25.0, frame, annexb_contains_idr(frame))
+            .expect("write_video");
     }
-    source.flush_all().expect("flush_all");
-    drop(source);
-    elodin_db::export_videos::run(source_path, videos.clone(), None, 25).expect("export_videos");
+    muxer.finish().expect("finish");
+    frames
+}
+
+fn index_rows(db: &DB, name: &str) -> (Vec<i64>, Vec<i64>) {
+    let id = ComponentId::new(name);
+    db.with_state(|state| {
+        let component = state
+            .get_component(id)
+            .unwrap_or_else(|| panic!("{name} index missing"));
+        let (timestamps, data) = component
+            .time_series
+            .get_range(&(Timestamp(i64::MIN)..Timestamp(i64::MAX)))
+            .expect("index samples");
+        let timestamps = timestamps.iter().map(|timestamp| timestamp.0).collect();
+        let values = data
+            .chunks_exact(8)
+            .map(|bytes| i64::from_le_bytes(bytes.try_into().expect("i64")))
+            .collect();
+        (timestamps, values)
+    })
+}
+
+fn assert_untouched(db_path: &Path, name: &str) {
+    assert!(
+        !db_path
+            .join("assets/videos")
+            .join(format!("{name}.mp4"))
+            .exists()
+    );
+    let db = DB::open(db_path.to_path_buf()).expect("DB::open");
+    assert!(db.with_state(|state| state.get_component(ComponentId::new(name)).is_none()));
+}
+
+#[test]
+fn imported_video_is_an_asset_indexed_by_frame() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let clip = tempdir.path().join(format!("{NAME}.mp4"));
+    let db_path = tempdir.path().join("db");
+    write_clip(&clip);
+    let clip_bytes = std::fs::read(&clip).expect("read clip");
 
     let start = 50_000_000;
     let offset = 5_000_000;
-    new_db(&target_path, start);
-    elodin_db::import_video::run(
-        target_path.clone(),
-        videos.join(format!("{NAME}.mp4")),
-        None,
-        Some(offset),
-        None,
-    )
-    .expect("import_video");
+    new_db(&db_path, start);
+    elodin_db::import_video::run(db_path.clone(), clip.clone(), None, Some(offset), None)
+        .expect("import_video");
 
-    let target = DB::open(target_path).expect("DB::open");
-    target.with_state(|state| {
-        let log = state.get_msg_log(id).expect("imported message log");
-        let expected: Vec<_> = (0..FRAMES as i64)
-            .map(|index| Timestamp(start + offset + index * FRAME_US))
-            .collect();
-        assert_eq!(log.timestamps(), expected.as_slice());
-        assert_eq!(log.metadata().map(|meta| meta.name.as_str()), Some(NAME));
+    let asset = db_path.join("assets/videos").join(format!("{NAME}.mp4"));
+    assert_eq!(std::fs::read(&asset).expect("asset"), clip_bytes);
 
-        let keyframes: Vec<_> = log
-            .timestamps()
-            .iter()
-            .map(|ts| log.get(*ts).expect("frame"))
-            .filter(|frame| annexb_contains_idr(frame))
-            .collect();
-        assert!(keyframes.len() > 1, "expected several keyframes");
-        for frame in keyframes {
-            assert!(
-                split_annexb_nals(&frame)
-                    .iter()
-                    .any(|nal| nal_unit_type(nal) == Some(nal_type::SPS)),
-                "every keyframe carries an SPS"
-            );
-        }
+    let db = DB::open(db_path.clone()).expect("DB::open");
+    let (timestamps, values) = index_rows(&db, NAME);
+    let frames: Vec<i64> = (0..FRAMES as i64).collect();
+    assert_eq!(&values[..FRAMES], frames.as_slice());
+    assert_eq!(values[FRAMES], -1);
+    let expected: Vec<i64> = (0..FRAMES as i64)
+        .map(|index| start + offset + index * FRAME_US)
+        .collect();
+    assert_eq!(&timestamps[..FRAMES], expected.as_slice());
+    assert!(timestamps[FRAMES] > expected[FRAMES - 1]);
+    let metadata = db.with_state(|state| {
+        state
+            .get_component_metadata(ComponentId::new(NAME))
+            .expect("metadata")
+            .clone()
     });
+    assert_eq!(
+        metadata.video_asset(),
+        Some(format!("videos/{NAME}.mp4").as_str())
+    );
+    assert_eq!(
+        metadata
+            .metadata
+            .get(VIDEO_ASSET_METADATA_KEY)
+            .map(String::as_str),
+        metadata.video_asset()
+    );
+
+    let exported = tempdir.path().join("exported");
+    elodin_db::export_videos::run(db_path, exported.clone(), None, 25).expect("export_videos");
+    assert_eq!(
+        std::fs::read(exported.join(format!("{NAME}.mp4"))).expect("exported mp4"),
+        clip_bytes
+    );
+}
+
+#[test]
+fn start_timestamp_places_the_first_frame() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let clip = tempdir.path().join(format!("{NAME}.mp4"));
+    let db_path = tempdir.path().join("db");
+    write_clip(&clip);
+    new_db(&db_path, 1_000_000);
+
+    let start = 10_000_000;
+    elodin_db::import_video::run(db_path.clone(), clip, None, None, Some(start))
+        .expect("import_video");
+    let db = DB::open(db_path).expect("DB::open");
+    let (timestamps, values) = index_rows(&db, NAME);
+    assert_eq!(timestamps[0], start);
+    assert_eq!(values[0], 0);
+    assert_eq!(timestamps[1] - timestamps[0], FRAME_US);
 }
 
 #[test]
@@ -155,7 +180,6 @@ fn reordered_frames_are_rejected() {
     let mp4_path = tempdir.path().join("bframes.mp4");
     let db_path = tempdir.path().join("db");
 
-    // Decode order I P B with display order I B P.
     let frames = encode_frames();
     let mut muxer = MuxerBuilder::new(std::fs::File::create(&mp4_path).expect("create mp4"))
         .video(VideoCodec::H264, WIDTH as u32, HEIGHT as u32, 25.0)
@@ -177,13 +201,11 @@ fn reordered_frames_are_rejected() {
     let err = elodin_db::import_video::run(db_path.clone(), mp4_path, None, None, None)
         .expect_err("B-frames are rejected");
     assert!(err.to_string().contains("B-frames"), "{err}");
-
-    let db = DB::open(db_path).expect("DB::open");
-    assert!(db.with_state(|state| state.get_msg_log(msg_id("bframes")).is_none()));
+    assert_untouched(&db_path, "bframes");
 }
 
 #[test]
-fn fragmented_video_starts_at_the_requested_timestamp() {
+fn fragmented_video_is_rejected() {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let mp4_path = tempdir.path().join(format!("{NAME}.mp4"));
     let db_path = tempdir.path().join("db");
@@ -203,7 +225,6 @@ fn fragmented_video_starts_at_the_requested_timestamp() {
         .new_with_fragment()
         .expect("fragmented muxer");
     let mut mp4 = muxer.init_segment();
-    // In 90 kHz ticks, each frame is presented one frame after it is decoded.
     for (index, frame) in frames.iter().enumerate() {
         let dts = index as u64 * 3_600;
         muxer
@@ -213,49 +234,71 @@ fn fragmented_video_starts_at_the_requested_timestamp() {
     mp4.extend(muxer.flush_segment().expect("media segment"));
     std::fs::write(&mp4_path, mp4).expect("write mp4");
 
-    let start = 10_000_000;
     new_db(&db_path, 1_000_000);
-    elodin_db::import_video::run(db_path.clone(), mp4_path, None, None, Some(start))
-        .expect("import_video");
-
-    let db = DB::open(db_path).expect("DB::open");
-    db.with_state(|state| {
-        let log = state
-            .get_msg_log(msg_id(NAME))
-            .expect("imported message log");
-        assert_eq!(log.timestamps().first(), Some(&Timestamp(start)));
-        assert_eq!(log.timestamps().len(), FRAMES);
-    });
+    let err = elodin_db::import_video::run(db_path.clone(), mp4_path, None, None, Some(10_000_000))
+        .expect_err("fragmented video is rejected");
+    assert!(err.to_string().contains("fragmented"), "{err}");
+    assert_untouched(&db_path, NAME);
 }
 
 #[test]
-fn undecodable_frame_writes_nothing() {
+fn sensor_camera_name_is_rejected() {
     let tempdir = tempfile::tempdir().expect("tempdir");
-    let mp4_path = tempdir.path().join(format!("{NAME}.mp4"));
+    let clip = tempdir.path().join(format!("{NAME}.mp4"));
     let db_path = tempdir.path().join("db");
+    write_clip(&clip);
+    new_db(&db_path, 1_000_000);
 
-    let mut muxer = MuxerBuilder::new(std::fs::File::create(&mp4_path).expect("create mp4"))
-        .video(VideoCodec::H264, WIDTH as u32, HEIGHT as u32, 25.0)
-        .build()
-        .expect("muxer");
-    for (index, frame) in encode_frames().iter().enumerate() {
-        muxer
-            .write_video(index as f64 / 25.0, frame, annexb_contains_idr(frame))
-            .expect("write_video");
+    let db = DB::open(db_path.clone()).expect("DB::open");
+    let camera = SensorCameraConfig {
+        camera_name: NAME.to_string(),
+        format: "rgba".to_string(),
+        ..Default::default()
+    };
+    let sensor_json = serde_json::to_string(&vec![camera]).expect("sensor json");
+    db.with_state_mut(|state| {
+        state
+            .db_config
+            .metadata
+            .insert("sensor_cameras".to_string(), sensor_json);
+    });
+    db.save_db_state().expect("save_db_state");
+    drop(db);
+
+    let err =
+        elodin_db::import_video::run(db_path.clone(), clip, Some(NAME.to_string()), None, None)
+            .expect_err("sensor camera name is rejected");
+    assert!(err.to_string().contains("sensor camera"), "{err}");
+    assert_untouched(&db_path, NAME);
+}
+
+#[test]
+fn sample_past_the_end_of_the_file_is_rejected() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let clip = tempdir.path().join(format!("{NAME}.mp4"));
+    let db_path = tempdir.path().join("db");
+    write_clip(&clip);
+
+    let mut bytes = std::fs::read(&clip).expect("read clip");
+    let stsz = bytes
+        .windows(4)
+        .position(|window| window == b"stsz")
+        .expect("stsz");
+    let size_at = stsz + 8;
+    let sample_size = u32::from_be_bytes(bytes[size_at..size_at + 4].try_into().unwrap());
+    if sample_size == 0 {
+        let count =
+            u32::from_be_bytes(bytes[size_at + 4..size_at + 8].try_into().unwrap()) as usize;
+        let last = size_at + 8 + (count - 1) * 4;
+        bytes[last..last + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    } else {
+        bytes[size_at..size_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
     }
-    muxer.finish().expect("finish");
-
-    // Point the last frame's first NAL length past the end of its sample.
-    let (mp4, mut bytes) = re_mp4::Mp4::read_file(&mp4_path).expect("parse mp4");
-    let track = mp4.tracks().values().next().expect("video track");
-    let offset = track.samples[FRAMES - 1].offset as usize;
-    bytes[offset..offset + 4].copy_from_slice(&u32::MAX.to_be_bytes());
-    std::fs::write(&mp4_path, bytes).expect("write mp4");
+    std::fs::write(&clip, bytes).expect("write clip");
 
     new_db(&db_path, 1_000_000);
-    elodin_db::import_video::run(db_path.clone(), mp4_path, None, None, None)
-        .expect_err("an undecodable frame fails the import");
-
-    let db = DB::open(db_path).expect("DB::open");
-    assert!(db.with_state(|state| state.get_msg_log(msg_id(NAME)).is_none()));
+    let err = elodin_db::import_video::run(db_path.clone(), clip, None, None, None)
+        .expect_err("a sample past the end fails the import");
+    assert!(err.to_string().contains("truncated"), "{err}");
+    assert_untouched(&db_path, NAME);
 }
