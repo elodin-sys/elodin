@@ -2093,6 +2093,9 @@ playback timestamps are normalized to the beginning of each exported file.</p>
 <li>
 <p>A name that already has frames only accepts video that starts after its last frame.</p>
 </li>
+<li>
+<p>Every frame is read and checked before anything is written, so a rejected file leaves the database unchanged.</p>
+</li>
 </ul>
 <h6 id="example-11"><strong>Example</strong></h6>
 <pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> First frame 5 s after the recording starts</span></span>
