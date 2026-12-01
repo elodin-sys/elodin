@@ -76,7 +76,6 @@ impl Server {
         let elodin_db::Server { listener, db } = db;
         let start_time = start_timestamp.unwrap_or_else(Timestamp::now);
         init_db(&db, world.world_mut(), start_time)?;
-        db.set_simulation_timestamp(start_time);
         if std::env::var_os(impeller_wkt::EDITOR_STARTUP_GATE_ENV).is_some() {
             hold_for_editor_startup(&db);
             info!("simulation held at tick zero until editor startup completes");
@@ -871,7 +870,6 @@ impl WriteBehind {
                                 from = to;
                             }
                         });
-                        db.set_simulation_timestamp(batch.timestamp);
                         db.last_updated.update_max(batch.timestamp);
                     }
                     let end = Instant::now();
@@ -1321,7 +1319,6 @@ async fn tick(
             0.0
         };
         if !sync.writes_behind() {
-            db.set_simulation_timestamp(batch_end_timestamp);
             db.last_updated.update_max(batch_end_timestamp);
         }
         let cycle = (end_tick, deferred);

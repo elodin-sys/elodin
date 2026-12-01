@@ -258,8 +258,6 @@ pub struct DB {
     /// Bumped whenever `db_config` changes (metadata patch or asset write), so
     /// subscribers can be woken to re-read the config without polling (RFD #724).
     pub db_config_gen: AtomicCell<u64>,
-    // Set only by an embedded, running simulation. Standalone databases use wall time.
-    simulation_timestamp: AtomicI64,
     // Wall-clock timestamp at the moment the DB start anchor was set.
     db_start_wall_clock: AtomicCell<Timestamp>,
     /// When true, last_updated advances with playback position instead of
@@ -402,7 +400,6 @@ impl DB {
             last_updated: AtomicCell::new(Timestamp(i64::MIN)),
             earliest_timestamp: AtomicCell::new(now),
             db_config_gen: AtomicCell::new(0),
-            simulation_timestamp: AtomicI64::new(i64::MIN),
             db_start_wall_clock: AtomicCell::new(now),
             followed_components: RwLock::new(HashSet::default()),
             has_followed_components: std::sync::atomic::AtomicBool::new(false),
@@ -680,17 +677,7 @@ impl DB {
         self.save_db_state()
     }
 
-    /// Date incoming, unstamped writes on the same timeline as the live simulation.
-    pub fn set_simulation_timestamp(&self, timestamp: Timestamp) {
-        self.simulation_timestamp
-            .store(timestamp.0, atomic::Ordering::Relaxed);
-    }
-
     pub fn apply_implicit_timestamp(&self) -> Timestamp {
-        let sim_time = self.simulation_timestamp.load(atomic::Ordering::Relaxed);
-        if sim_time != i64::MIN {
-            return Timestamp(sim_time);
-        }
         let start = self.earliest_timestamp.latest();
         let base = self.db_start_wall_clock.latest();
         let now = Timestamp::now();
@@ -910,7 +897,6 @@ impl DB {
             last_updated: AtomicCell::new(Timestamp(last_updated)),
             earliest_timestamp: AtomicCell::new(earliest_timestamp),
             db_config_gen: AtomicCell::new(0),
-            simulation_timestamp: AtomicI64::new(i64::MIN),
             db_start_wall_clock: AtomicCell::new(now),
             followed_components: RwLock::new(HashSet::default()),
             has_followed_components: std::sync::atomic::AtomicBool::new(false),
@@ -4560,20 +4546,6 @@ mod tests {
             assert_eq!(s.db_config.skybox_active(), None);
             assert_eq!(s.db_config.skybox_active_desired(), Some(None));
         });
-    }
-
-    #[test]
-    fn unstamped_input_follows_simulation_time() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = DB::create(dir.path().join("db")).unwrap();
-        let standalone_time = db.apply_implicit_timestamp();
-        assert!(standalone_time >= db.earliest_timestamp.latest());
-        db.last_updated.store(standalone_time);
-        // A slow or paused simulation can be far behind wall time and other writers.
-        for micros in [10_000, 10_000, 12_000, 0] {
-            db.set_simulation_timestamp(Timestamp(micros));
-            assert_eq!(db.apply_implicit_timestamp(), Timestamp(micros));
-        }
     }
 
     #[test]

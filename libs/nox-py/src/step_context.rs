@@ -163,7 +163,6 @@ mod tests {
         pyo3::prepare_freethreaded_python();
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
-        db.set_simulation_timestamp(Timestamp(100));
         let id = msg_id("truncate.failure");
         db.push_msg(Timestamp(100), id, b"keep").unwrap();
         let ticks = Arc::new(AtomicU64::new(7));
@@ -188,7 +187,6 @@ mod tests {
         });
         assert_eq!(ticks.load(Ordering::SeqCst), 7);
         assert_eq!(ctx.timestamp.load(Ordering::SeqCst), 100);
-        assert_eq!(db.apply_implicit_timestamp(), Timestamp(100));
         db.with_state_mut(|state| {
             let log = state.get_or_insert_msg_log(id, &db.path).unwrap();
             assert_eq!(log.get_index(0).unwrap().1.as_ref(), b"keep");
@@ -198,7 +196,6 @@ mod tests {
         ctx.truncate().unwrap();
         assert_eq!(ticks.load(Ordering::SeqCst), 0);
         assert_eq!(ctx.timestamp.load(Ordering::SeqCst), 10);
-        assert_eq!(db.apply_implicit_timestamp(), Timestamp(10));
         db.with_state_mut(|state| {
             assert!(
                 state
@@ -557,7 +554,6 @@ impl StepContext {
         self.db
             .truncate()
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        self.db.set_simulation_timestamp(self.start_timestamp);
         self.tick_counter.store(0, Ordering::SeqCst);
         // Reset timestamp to start_timestamp (tick 0) so any subsequent write_component()
         // calls in this callback write at the correct timestamp
