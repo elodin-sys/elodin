@@ -39,8 +39,39 @@ MotorRpm = ty.Annotated[
 ]
 
 
+MotorRotation = ty.Annotated[
+    jax.Array,
+    el.Component(
+        "motor_rotation",
+        el.ComponentType(el.PrimitiveType.F64, (4,)),
+        metadata={
+            "element_names": "m1,m2,m3,m4",
+            "display_interpolation": "linear",
+            "record_every_tick": "true",
+        },
+    ),
+]
+
+
+def integrate_rotation(rotation, rpm, dt, yaw_factor):
+    # RPM * 360 / 60 = degrees/second. Rotor spin opposes body reaction torque.
+    # Keep complete revolutions: wrapping here loses motion between telemetry samples.
+    return rotation - jnp.sign(yaw_factor) * rpm * (6.0 * dt)
+
+
+@el.map
+def update_rotation(rotation: MotorRotation, rpm: MotorRpm) -> MotorRotation:
+    return integrate_rotation(
+        rotation,
+        rpm,
+        Config.GLOBAL.fast_loop_time_step,
+        Config.GLOBAL.frame.motor_matrix[2],
+    )
+
+
 @dataclass
 class Motors(el.Archetype):
+    motor_rotation: MotorRotation = field(default_factory=lambda: jnp.zeros(4))
     motor_input: MotorInput = field(default_factory=lambda: jnp.zeros(4))
     motor_pwm: MotorPwm = field(default_factory=lambda: jnp.zeros(4))
     motor_rpm: MotorRpm = field(default_factory=lambda: jnp.zeros(4))

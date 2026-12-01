@@ -5,7 +5,7 @@ The drone GLB follows `Config.GLOBAL.drone_glb`.
 
 from __future__ import annotations
 
-import elodin.ui as ui
+from elodin import ui
 
 DEFAULT_DRONE_GLB = "talon-quad-v2.glb"
 
@@ -88,6 +88,11 @@ def build(*, drone_glb: str = DEFAULT_DRONE_GLB) -> ui.Schematic:
         ui.object_3d(
             "drone.world_pos",
             mesh=ui.glb(drone_glb),
+            animate=[
+                ui.joint(f"Rotor_{i + 1}", f"(0, drone.motor_rotation[{i}], 0)") for i in range(4)
+            ]
+            if drone_glb == "edu-450-v2-drone.glb"
+            else [],
             icon=ui.icon(
                 builtin="flight",
                 color=ui.color(0, 188, 212),

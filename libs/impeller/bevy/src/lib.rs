@@ -48,6 +48,7 @@ pub use impeller_wkt::{ComponentPart, ComponentPath};
 
 pub use address;
 pub use url;
+mod interpolation;
 pub mod playback;
 pub mod prefetch;
 pub mod replay;
@@ -709,9 +710,15 @@ impl TelemetryCache {
             );
             return;
         }
+        if self.is_covered(&component_id, &(start..end)) {
+            return;
+        }
         let intervals = self.coverage.entry(component_id).or_default();
         intervals.push((start.0, end.0));
         merge_intervals(intervals);
+        // New coverage can enable interpolation at a paused playhead even when
+        // all samples were already cached.
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn mark_page_covered(
@@ -957,18 +964,31 @@ pub fn apply_cached_data(
     adapters: bevy::prelude::Res<ComponentAdapters>,
     path_reg: bevy::prelude::Res<ComponentPathRegistry>,
     mut commands: Commands,
+    metadata: Res<ComponentMetadataRegistry>,
     mut last_applied: bevy::prelude::Local<(Timestamp, u64)>,
 ) {
     let ts = current_ts.0;
     let cache_gen = cache.generation;
-    if ts == last_applied.0 && cache_gen == last_applied.1 {
+    if ts == last_applied.0
+        && cache_gen == last_applied.1
+        && !bevy::prelude::DetectChanges::is_changed(&metadata)
+    {
         return;
     }
     *last_applied = (ts, cache_gen);
     for component_id in cache.component_ids().copied().collect::<Vec<_>>() {
-        let Some(value) = cache.get_at_or_before(&component_id, ts) else {
+        let Some(held) = cache.get_at_or_before(&component_id, ts) else {
             continue;
         };
+        let interpolated = metadata
+            .get(&component_id)
+            .filter(|m| {
+                m.metadata
+                    .get("display_interpolation")
+                    .is_some_and(|v| v == "linear")
+            })
+            .and_then(|_| interpolation::sample_linear(&cache, &component_id, ts));
+        let value = interpolated.as_ref().unwrap_or(held);
         let Some(&entity) = entity_map.get(&component_id) else {
             continue;
         };

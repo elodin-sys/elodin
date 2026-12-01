@@ -1,5 +1,6 @@
 #!/usr/bin/env uv run
 
+import os
 import sys
 
 import elodin as el
@@ -114,10 +115,14 @@ TALON_QUAD_CONFIG = Config(
     simulation_time=30.0,
     sensor_noise=True,
 )
-TALON_QUAD_CONFIG.set_as_global()
-# EDU_450_CONFIG.set_as_global()
-
 args = sys.argv[1:]
+model = os.environ.get("ELODIN_DRONE_MODEL", "talon")
+if model == "edu-450":
+    EDU_450_CONFIG.set_as_global()
+elif model == "talon":
+    TALON_QUAD_CONFIG.set_as_global()
+else:
+    raise ValueError(f"Unknown ELODIN_DRONE_MODEL {model!r}; expected talon or edu-450")
 world, drone = world()
 if "--telemetry" in args:
     exec = world.build(

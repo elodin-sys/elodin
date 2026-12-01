@@ -182,7 +182,7 @@ viewport hdr=#true {
   - `glb`: `path` (required), `scale` (default 1.0), `translate` `(x,y,z)` (default 0s), `rotate` `(deg_x,deg_y,deg_z)` in degrees (default 0s). On DB record, local paths are stored as `db:…` and served over HTTP on replay; see [DB Asset Server](/reference/db-asset-server). Material overrides (both open-ended strengths, default 0.0 = use the GLB's own materials):
     - `emissivity`: brightens the surface — boosts the model's emissive by `4 × emissivity`, modulated by its base-color texture so the pattern still shows.
     - `glow` + `glow_color` (named color or tuple string, default white): view-dependent fresnel rim, in multiples of white — lights the silhouette so bloom can halo it. Only reads as a glow on an `hdr=#true` viewport; pair with [viewport bloom](#viewport-bloom) and keep `glow` above the bloom `threshold`.
-    - `animate` child nodes (optional, multiple): For rigged GLB models, animate specific joints/bones.
+    - `animate` child nodes (optional, multiple): Animate named GLB nodes, including joints/bones.
       - `joint`: required string; the exact name of the joint/bone in the GLB file.
       - `rotation_vector`: required EQL expression; must evaluate to a 3-element vector `(x, y, z)` where:
         - The vector direction is the rotation axis.
@@ -743,6 +743,29 @@ vector_arrow
   color 64 128 255
 }
 ```
+
+**Continuous rotation during playback**
+
+For a spinning rotor, record an **unwrapped** angle in degrees: retain full
+revolutions instead of reducing each sample modulo 360. An F32 or F64 component
+can opt into interpolation for display with
+`metadata={"display_interpolation": "linear"}` in its Python `el.Component`
+declaration. The editor interpolates numeric values at the playback time before
+evaluating animation expressions, so multiple revolutions between samples are
+preserved. Pause and backward seeking use that same recorded phase.
+
+This only affects displayed component values; raw telemetry and plotted
+histories are unchanged. Other components retain sample-and-hold behavior.
+Interpolation requires matching floating-point shapes and a covered cache
+interval. Without a neighboring sample or complete coverage, the editor holds
+the preceding value; it does not extrapolate. Wrapped angles and quaternions
+should not use ordinary linear interpolation. See the drone example's EDU-450
+configuration for RPM-driven propellers.
+
+For sparse telemetry, also include `"record_every_tick": "true"` in the metadata of
+the interpolated component when repeated values represent a stopped interval.
+The drone rotor phase does this so a later restart does not interpolate motion
+through an earlier stationary interval.
 
 Rigged GLB model with animated joints:
 
