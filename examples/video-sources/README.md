@@ -15,11 +15,13 @@ ui.video_stream("ball.cam", name="Camera")
 
 The editor plays whatever the database holds under that name. When a sensor
 camera with that name is registered (`world.sensor_camera(entity=ball, name="cam")`
-becomes `ball.cam`), the frames are raw pixels from the render server. Otherwise
-they are H.264, written by `elodinsink`, `rtsp-streamer`, or
-`elodin-db import-video`. The schematic you build for a simulation keeps working
-for a bench test or a flight, as long as the real camera is stored under the
-same name.
+becomes `ball.cam`), the frames are raw pixels from the render server. When a
+component of that name has `video.asset` metadata, the panel plays the MP4 that
+`elodin-db import-video` copied to `assets/videos/` and uses the component as a
+frame index. Otherwise the frames are H.264 written by `elodinsink` or
+`rtsp-streamer`. The schematic you build for a simulation keeps working for a
+bench test or a flight, as long as the real camera is stored under the same
+name.
 
 `VIDEO_SOURCE` picks the source. Each one records to its own database,
 `./video-sources-<source>-db`:
@@ -81,8 +83,10 @@ the clip's counter reads 0, and at 8 s it reads 3.
 - `--start-timestamp` places the first frame at an absolute timestamp instead,
   for example a µs value copied from the editor's TIME field.
 - `--name` defaults to the file name without its extension.
-- The video must be H.264 without B-frames. For any other file, `import-video`
-  prints the `ffmpeg` command that converts it. Keyframes a second or two apart
-  keep scrubbing responsive.
-- Import while the database is stopped. Importing more video under an existing
-  name must start after its last frame.
+- The video must be non-fragmented H.264 without B-frames. `import-video`
+  copies that file unchanged and writes one `i64` sample index per frame.
+  For any other file it prints the `ffmpeg` command that converts it, and for
+  a fragmented file the command that remuxes it with `+faststart`. Keyframes
+  a second or two apart keep scrubbing responsive.
+- Import while the database is stopped. A name can hold one clip, and it
+  cannot be a raw sensor camera or an existing component.

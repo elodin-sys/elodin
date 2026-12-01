@@ -71,6 +71,7 @@ Same layout as the simulation asset root (see elodin-simulation skill):
 | `skyboxes/manifest.ron` + `*.cubemap.ktx2` | Named skyboxes |
 | `terrains/…` | Terrain atlases for `world_mesh` |
 | `color_schemes/…` | Optional theme JSON (local editor; not required for replay of built-in names) |
+| `videos/<name>.mp4` | H.264 copied by `elodin-db import-video`. Component `<name>` is an `i64` frame index (`video.asset` metadata holds the key); a final `-1` sample ends the clip. The asset server answers a single `Range` with `206`. |
 
 `schematic.active` metadata points at the active KDL asset key (usually `schematics/main.kdl`). Consumers fetch that KDL over HTTP — there is no inline KDL mirror in DB metadata.
 
