@@ -40,7 +40,7 @@ BOSON_640P = {
             "smoothing": 0.9,
             "min_span_c": 2.0,
             "max_span_c": 120.0,
-            "gamma_range": [0.25, 4.0],
+            "gamma_range": [0.25, 2.0],
             "min_ground_fraction": 0.02,
             "stats_range_c": [0.0, 100.0],
             "update_hz": 10.0,
