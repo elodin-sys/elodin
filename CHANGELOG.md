@@ -5,6 +5,9 @@
 - **(feat)** LWIR `clutter_*` keys add world-anchored terrain temperature detail finer than the terrain texture, faded below the pixel footprint so distant ground does not shimmer. The rc-jet Boson profile is retuned with it to the reference flight's straight-down texture and tone.
 - **(fix)** LWIR cameras no longer render Bevy's deband dither, which auto AGC stretched into a fixed pattern on flat scenes.
 - **(fix)** `just install`, `run_visual_check.sh` and `run_maneuver_check.sh` use the binary cargo built when `CARGO_TARGET_DIR` is set, instead of a stale `target/release` one.
+- **(feat)** `video_stream` panels play every video source: H.264 from `elodinsink`, `rtsp-streamer` or `elodin-db import-video`, and a sensor camera's frames when the panel has the camera's name, with its frustum color on the tab and its inspector. A schematic built for a simulation keeps working for a flight that stores its camera under the same name. `sensor_view` and `ui.sensor_view` remain as aliases; the editor and `elodin.ui` now write `video_stream`.
+- **(feat)** Add `elodin-db import-video` to add an H.264 MP4 to an existing database, its first frame at an offset from the playback start or at an absolute timestamp.
+- **(feat:examples)** Add a video-sources example: one video panel fed by a simulated camera, a live H.264 stream, or an MP4 imported after the run.
 
 ## v0.21
 

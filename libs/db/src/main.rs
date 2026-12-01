@@ -70,6 +70,12 @@ enum Commands {
         about = "Export video message logs to MP4 files"
     )]
     ExportVideos(ExportVideosArgs),
+    #[cfg(feature = "video-export")]
+    #[command(
+        name = "import-video",
+        about = "Import an H.264 MP4 into a database as a video message log"
+    )]
+    ImportVideo(ImportVideoArgs),
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -373,6 +379,28 @@ struct ExportVideosArgs {
         help = "Frame rate when SPS has no timing_info"
     )]
     fps: u32,
+}
+
+#[cfg(feature = "video-export")]
+#[derive(clap::Args, Clone, Debug)]
+struct ImportVideoArgs {
+    #[clap(help = "Path to the database directory")]
+    path: PathBuf,
+    #[clap(help = "MP4 or MOV file with an H.264 video track")]
+    video: PathBuf,
+    #[clap(long, help = "Message name for the video (defaults to the file stem)")]
+    name: Option<String>,
+    #[clap(
+        long,
+        help = "Microseconds from the database's playback start to the first frame (default 0)"
+    )]
+    offset: Option<i64>,
+    #[clap(
+        long,
+        conflicts_with = "offset",
+        help = "Absolute timestamp in microseconds for the first frame"
+    )]
+    start_timestamp: Option<i64>,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -853,6 +881,15 @@ async fn main() -> miette::Result<()> {
             elodin_db::export_videos::run(args.path, args.output, args.pattern, args.fps)
                 .into_diagnostic()
         }
+        #[cfg(feature = "video-export")]
+        Commands::ImportVideo(args) => elodin_db::import_video::run(
+            args.path,
+            args.video,
+            args.name,
+            args.offset,
+            args.start_timestamp,
+        )
+        .into_diagnostic(),
     }
 }
 

@@ -40,6 +40,7 @@ This document contains the help content for the Elodin command-line programs.
 * [`elodin-db query`↴](#elodin-db-query)
 * [`elodin-db export`↴](#elodin-db-export)
 * [`elodin-db export-videos`↴](#elodin-db-export-videos)
+* [`elodin-db import-video`↴](#elodin-db-import-video)
 
 ---
 
@@ -500,6 +501,7 @@ python examples/drone/main.py bench --ticks 1000 --profile
 * `query` — Run an EQL or SQL query and print results (table, CSV, parquet, or arrow-ipc)
 * `export` — Export database contents to parquet, arrow-ipc, or csv files
 * `export-videos` — Export video message logs to MP4 files
+* `import-video` — Import an H.264 MP4 into a database as a video message log
 
 
 ## `elodin-db run`
@@ -1225,7 +1227,8 @@ Video is stored in Elodin DB as **message logs**: each frame is a timestamped bi
 
 - **GStreamer + elodinsink**: A GStreamer pipeline (e.g. `videotestsrc` → `x264enc` → `h264parse` → `elodinsink`) sends H.264 frames over TCP to the database. The `elodinsink` plugin uses a configurable message name (e.g. `test-video`) that becomes the log name. See the Video Streaming Example in the repository (`examples/video-stream/`) for a full setup.
 - **Sensor cameras**: `world.sensor_camera(...)` registers camera metadata and the headless render server writes raw RGBA frames into the database. `export-videos` detects these streams from `sensor_cameras` metadata and encodes them during export.
-- **Schematic**: A `video_stream "name"` entry in the schematic ties a video tile in the Elodin Editor to that message name; the same name is used when exporting with `export-videos`.
+- **Recorded files**: [`elodin-db import-video`](#elodin-db-import-video) adds an H.264 MP4 to an existing database at a chosen time.
+- **Schematic**: A `video_stream "name"` entry in the schematic ties a video tile in the Elodin Editor to that message name, whichever of these wrote it; the same name is used when exporting with `export-videos`.
 
 For H.264 streams, resolution and frame rate are read from the SPS in the first keyframe and no re-encoding is done. For `sensor_camera` streams, resolution and frame rate come from the camera metadata and raw RGBA frames are encoded during export. Output files use fast-start layout for web and player compatibility.
 
@@ -1247,4 +1250,48 @@ elodin-db export-videos ./my-database -o ./videos --pattern "test-*"
 
 # Use a specific default FPS when SPS has no timing info
 elodin-db export-videos ./my-database -o ./videos --fps 60
+```
+
+
+## `elodin-db import-video`
+
+Import the video track of an MP4 or MOV file into an existing database as a video message log, so a `video_stream` panel with the same name plays it in sync with the recording. H.264 samples are copied without re-encoding, with SPS/PPS repeated ahead of every keyframe, the same shape `elodinsink` writes.
+
+Import while the database is stopped.
+
+**Usage:** `elodin-db import-video [OPTIONS] <PATH> <VIDEO>`
+
+###### **Arguments**
+
+* `<PATH>` — Path to the database directory
+* `<VIDEO>` — MP4 or MOV file with an H.264 video track
+
+###### **Options**
+
+* `--name <NAME>` — Message name for the video. Defaults to the file name without its extension, the name `export-videos` gives its output.
+* `--offset <OFFSET>` — Microseconds from the database's playback start to the first frame. The playback start is the recorded start time, or the first sample when none was recorded. Default: `0`.
+* `--start-timestamp <START_TIMESTAMP>` — Absolute timestamp in microseconds for the first frame, for example a value copied with the editor TIME field's **µs** button. Conflicts with `--offset`.
+
+Later frames keep their spacing from the file, so frame `i` lands at the first frame's timestamp plus its presentation time.
+
+###### **Requirements**
+
+- The video must be H.264 without B-frames, since the database stores frames in display order. Other files are rejected with the conversion command:
+
+  ```bash
+  ffmpeg -i in.mp4 -c:v libx264 -bf 0 -g 30 -pix_fmt yuv420p -an out.mp4
+  ```
+
+  Keyframes a second or two apart (`-g` frames) keep scrubbing in the editor responsive.
+- The name must not belong to a sensor camera that records raw frames.
+- A name that already has frames only accepts video that starts after its last frame.
+
+###### **Example**
+
+```bash
+# First frame 5 s after the recording starts
+elodin-db import-video ./flight-db flight.mp4 --name drone.fpv --offset 5000000
+
+# First frame at an absolute timestamp copied from the editor
+elodin-db import-video ./flight-db flight.mp4 --name drone.fpv --start-timestamp 1764547200000000
 ```

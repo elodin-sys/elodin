@@ -53,8 +53,7 @@ A schematic document is a `.kdl` file. The following top-level nodes are recogni
 | `query_table` | SQL query result table |
 | `query_plot` | SQL query-driven plot |
 | `action_pane` | Button executing a Lua command |
-| `video_stream` | H.264 video stream viewer |
-| `sensor_view` | Raw RGBA sensor camera view |
+| `video_stream` | H.264 or sensor camera video viewer (`sensor_view` is an alias) |
 | `log_stream` | Scrolling log message viewer |
 | `data_overview` | Auto-generated component overview |
 | `schematic_tree` | Schematic tree navigator |

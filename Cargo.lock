@@ -5797,6 +5797,7 @@ dependencies = [
  "postcard-schema",
  "prost 0.14.4",
  "rayon",
+ "re_mp4",
  "reflink-copy",
  "reqwest",
  "rtsp-ingest",
@@ -10468,6 +10469,7 @@ dependencies = [
  "num-bigint",
  "num-integer",
  "num-traits",
+ "serde",
 ]
 
 [[package]]
@@ -12634,6 +12636,19 @@ dependencies = [
  "stellarator",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "re_mp4"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53ef25007ba23c2d16bd49d891e2c25d893d14af28e2861b50a80411fe8424da"
+dependencies = [
+ "byteorder",
+ "num-rational",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

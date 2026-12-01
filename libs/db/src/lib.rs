@@ -82,6 +82,8 @@ mod follow_identity;
 mod follow_stream;
 #[cfg(feature = "grpc")]
 pub mod grpc;
+#[cfg(feature = "video-export")]
+pub mod import_video;
 pub mod list_components;
 pub mod merge;
 pub mod msg_log;

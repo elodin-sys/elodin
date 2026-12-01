@@ -151,8 +151,7 @@ The playhead's UTC timestamp aims the sun. Pin it with `sun direction="(x, y, z)
 - `query_plot`: `name` (required pane title), `query` (required), `refresh_interval` in ms (default 1000), `auto_refresh` (default false), `color` (default white), `type` (`eql` default, or `sql`), `mode` (`timeseries` default, or `xy` for numeric X-axis labels), `x_label` (optional X-axis label for XY mode), `y_label` (optional Y-axis label).
 - `data_overview`: `name` (optional pane title).
 - `schematic_tree`: `name` (optional pane title). (Hierarchy/Inspector sidebars are implicit and not serialized.)
-- `sensor_view`: positional `camera_name` (required; the full sensor camera name in `"entity.camera"` format, e.g., `"drone.scene_cam"`), `name` (optional display label). Displays raw RGBA frames from a sensor camera registered via `world.sensor_camera()`. Frames are rendered continuously by the headless render server at the camera's configured `fps` and pushed to the DB; the panel reads them by timestamp. Unlike `video_stream` (which decodes H.264), `sensor_view` displays raw pixel data directly — no codec involved. Sensor cameras registered with `create_frustum=True` are also available as frustum sources in 3D viewports with `show_frustums=#true`, including coverage and 2D projection overlays. Ellipsoid debug objects are hidden from sensor cameras by default; pass `show_ellipsoids=True` to `world.sensor_camera()` to render them. With `world.sensor_camera(render_local=True)`, the pane instead renders the replayed scene directly in the editor, including WebGL browsers. Particles appear on desktop and WebGPU. It shares the schematic environment and records no video; the atmosphere remains on the primary cinematic viewport.
-- `video_stream`: positional `msg_name` (required; the message name matching the `elodinsink` `msg-name` property), `name` (optional display label; defaults to `"Video Stream <msg_name>"`). Displays an H.264 video stream received by Elodin DB. The video source can be a GStreamer pipeline using `elodinsink`, an OBS Studio SRT stream via a receiver pipeline, or any source that sends H.264 NAL units to Elodin DB. See the [OBS Studio Integration](#obs-studio-integration) section below.
+- `video_stream`: positional `msg_name` (required; the name the video is stored under in Elodin DB), `name` (optional display label; defaults to `"Video Stream <msg_name>"`). Plays the video stored under `msg_name` whatever wrote it, so one schematic serves a simulation, a bench test, and a flight. When a sensor camera registered via `world.sensor_camera()` has that full `"entity.camera"` name (e.g. `"drone.scene_cam"`), the panel shows the frames the headless render server renders at the camera's `fps`, its tab carries the camera's frustum color, and the inspector shows the camera. Otherwise the panel decodes H.264 written by a GStreamer pipeline ending in `elodinsink` (its `msg-name` property), an OBS Studio SRT stream via a receiver pipeline, `rtsp-streamer`, or `elodin-db import-video`; see the [OBS Studio Integration](#obs-studio-integration) section below. Sensor cameras registered with `create_frustum=True` are also available as frustum sources in 3D viewports with `show_frustums=#true`, including coverage and 2D projection overlays. Ellipsoid debug objects are hidden from sensor cameras by default; pass `show_ellipsoids=True` to `world.sensor_camera()` to render them. With `world.sensor_camera(render_local=True)`, the pane instead renders the replayed scene directly in the editor, including WebGL browsers. Particles appear on desktop and WebGPU. It shares the schematic environment and records no video; the atmosphere remains on the primary cinematic viewport. `sensor_view` is accepted as an alias.
 - `dashboard`: layout node (Bevy UI style). Key properties: `name` (optional), `display` (`flex` default, or `grid`/`block`/`none`), `box_sizing` (`border-box` default or `content-box`), `position_type` (`relative` default or `absolute`), `overflow` (per-axis; defaults visible), `overflow_clip_margin` (visual_box + margin, defaults content-box / 0), sizing (`left`/`right`/`top`/`bottom`/`width`/`height`/`min_*`/`max_*` accept `auto`, `px`, `%`, `vw`, `vh`, `vmin`, `vmax`; default `auto`), `aspect_ratio` (optional f32), alignment (`align_items`/`justify_items`/`align_self`/`justify_self`/`align_content`/`justify_content`, all default to `default` variants), flex (`flex_direction`, `flex_wrap`, `flex_grow` default 0, `flex_shrink` default 1, `flex_basis` default `auto`, `row_gap`/`column_gap` default `auto`), `children` (nested dashboard nodes), colors via `bg`/`background` child (default transparent), `text` (optional), `font_size` (default 16), `text_color` child (default white), spacing via `margin`/`padding`/`border` children with `left`/`right`/`top`/`bottom`.
 
 ### viewport bloom
@@ -413,7 +412,6 @@ panel =
   | query_plot
   | data_overview
   | schematic_tree
-  | sensor_view
   | video_stream
   | dashboard
   | split
@@ -502,10 +500,7 @@ data_overview = "data_overview"
 schematic_tree = "schematic_tree"
                [name=string]
 
-sensor_view = "sensor_view" <camera_name>
-            [name=string]
-
-video_stream = "video_stream" <msg_name>
+video_stream = ("video_stream" | "sensor_view") <msg_name>
              [name=string]
 
 dashboard      = "dashboard" { dashboard_node }+
@@ -705,10 +700,10 @@ vector_arrow "rocket.velocity" origin="rocket.world_pos" scale=0.5 {
 
 In this example, all elements use the NED (North-East-Down) coordinate frame. The camera is positioned 10 meters East and looks at the origin. Individual elements can override the global frame with their own `frame` attribute.
 
-Sensor camera panel (from `world.sensor_camera(..., fps=...)`; frames render automatically):
+Sensor camera panel (from `world.sensor_camera(..., fps=...)`; frames render automatically). A flight recording that stores its camera's H.264 under the same name plays in the same panel:
 
 ```kdl
-sensor_view "drone.scene_cam" name="Forward Camera"
+video_stream "drone.scene_cam" name="Forward Camera"
 ```
 
 Viewport + sensor cameras side by side:
@@ -717,8 +712,8 @@ Viewport + sensor cameras side by side:
 hsplit {
     viewport name="3D View" show_grid=#true
     vsplit {
-        sensor_view "drone.scene_cam" name="RGB Camera"
-        sensor_view "drone.thermal_cam" name="Thermal"
+        video_stream "drone.scene_cam" name="RGB Camera"
+        video_stream "drone.thermal_cam" name="Thermal"
     }
 }
 ```

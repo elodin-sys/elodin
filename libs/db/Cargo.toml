@@ -45,7 +45,14 @@ grpc = [
     "tokio/sync",
 ]
 parquet = ["dep:parquet"]
-video-export = ["dep:muxide", "dep:scuffle-h264", "dep:openh264", "dep:serde_json"]
+video-export = [
+    "dep:muxide",
+    "dep:scuffle-h264",
+    "dep:openh264",
+    "dep:serde_json",
+    "dep:re_mp4",
+    "dep:rtsp-ingest",
+]
 mcap-export = ["dep:mcap", "dep:base64", "dep:serde_json", "dep:impeller-kdl"]
 tracy = ["dep:tracing-tracy", "dep:tracy-client-sys"]
 # Check browser origins (localhost, same-host, or ELODIN_DB_ALLOWED_ORIGINS).
@@ -160,10 +167,12 @@ postcard-c-codegen.path = "../postcard-c/codegen"
 hostname = "0.4.1"
 reflink-copy = "0.1.28"
 
-# video export
+# video export and import
 muxide = { workspace = true, optional = true }
 openh264 = { version = "0.8", optional = true }
 scuffle-h264 = { version = "0.2", optional = true }
+re_mp4 = { version = "0.6", optional = true }
+rtsp-ingest = { path = "../rtsp-ingest", optional = true }
 
 # foxglove-compatible mcap export
 mcap = { version = "0.25", optional = true }
@@ -208,6 +217,10 @@ path = "tests_query/sensor_camera_export.rs"
 name = "rtsp_ingest_export"
 path = "tests_query/rtsp_ingest_export.rs"
 
+[[test]]
+name = "video_import"
+path = "tests_query/video_import.rs"
+
 [dev-dependencies]
 goldie = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -216,7 +229,6 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net",
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
 zerocopy.version = "0.8.2"
-rtsp-ingest.path = "../rtsp-ingest"
 openh264 = "0.8"
 scuffle-h264 = "0.2"
 
