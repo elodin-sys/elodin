@@ -459,7 +459,7 @@ world.run(
     db_path=params.db_path or os.environ.get("ELODIN_DB_PATH"),
     post_step=post_step,
     # Keep telemetry available for replay when the editor launches the simulation.
-    interactive=os.environ.get("ELODIN_EDITOR_STARTUP_GATE") == "1",
+    interactive=os.environ.get("ELODIN_INTERACTIVE") == "1",
     start_timestamp=START_TIMESTAMP_US,
     log_level="warn",
 )
