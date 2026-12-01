@@ -70,6 +70,103 @@ mod tests {
     }
 
     #[test]
+    async fn test_read_only_server_rejects_writes_and_stays_open() {
+        let temp_dir = std::env::temp_dir().join(format!("elodin_db_ro_{}", fastrand::u64(..)));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let component_id = ComponentId::new("ro.value");
+        let data_path = temp_dir.join(component_id.to_string()).join("data");
+        {
+            let db = DB::create(temp_dir.clone()).unwrap();
+            db.with_state_mut(|state| {
+                state
+                    .insert_component_with_start_timestamp(
+                        component_id,
+                        elodin_db::ComponentSchema::new(PrimType::U64, &[]),
+                        Timestamp(0),
+                        &db.path,
+                    )
+                    .unwrap();
+                state
+                    .get_component(component_id)
+                    .unwrap()
+                    .time_series
+                    .push_buf(Timestamp(20), &2u64.to_le_bytes())
+                    .unwrap();
+            });
+            db.set_component_metadata(ComponentMetadata {
+                component_id,
+                name: "ro.value".into(),
+                metadata: Default::default(),
+            })
+            .unwrap();
+            db.flush_all().unwrap();
+        }
+        let data_before = std::fs::read(&data_path).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Server::from_listener_read_only(listener, &temp_dir).unwrap();
+        stellar(move || async { server.run().await });
+
+        let mut client = Client::connect(addr).await.unwrap();
+        let metadata = SetComponentMetadata::new(component_id, "hijack");
+        client.send((&metadata).with_request_id(7)).await.0.unwrap();
+        let err = client.recv::<DumpMetadataResp>(7).await.unwrap_err();
+        match err {
+            impeller_stellar::Error::Response(response) => {
+                assert!(response.description.contains("read-only"), "{response}");
+            }
+            other => panic!("expected read-only error response, got {other:?}"),
+        }
+
+        let config = SetDbConfig {
+            recording: Some(false),
+            metadata: [("ui.theme".to_string(), "dark".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        client.send((&config).with_request_id(9)).await.0.unwrap();
+        let err = client.recv::<DumpMetadataResp>(9).await.unwrap_err();
+        match err {
+            impeller_stellar::Error::Response(response) => {
+                assert!(response.description.contains("read-only"), "{response}");
+            }
+            other => panic!("expected read-only error response, got {other:?}"),
+        }
+
+        let mut packet = LenPacket::table([1, 0], 16).with_request_id(8);
+        packet.extend_from_slice(&9u64.to_le_bytes());
+        packet.extend_aligned(&[42i64]);
+        client.send(packet).await.0.unwrap();
+        let err = client.recv::<DumpMetadataResp>(8).await.unwrap_err();
+        match err {
+            impeller_stellar::Error::Response(response) => {
+                assert!(response.description.contains("read-only"), "{response}");
+            }
+            other => panic!("expected read-only error response, got {other:?}"),
+        }
+
+        let series = client
+            .request(&GetTimeSeries {
+                id: [1, 0],
+                range: Timestamp(0)..Timestamp(100),
+                component_id,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(series.timestamps().unwrap(), &[Timestamp(20)]);
+        assert_eq!(
+            u64::from_le_bytes(series.data().unwrap().try_into().unwrap()),
+            2
+        );
+
+        client.request(&DumpMetadata).await.unwrap();
+        assert_eq!(std::fs::read(&data_path).unwrap(), data_before);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
     async fn test_time_series_predecessor_request() {
         let (addr, _db) = setup_test_db().await.unwrap();
         let mut client = Client::connect(addr).await.unwrap();
