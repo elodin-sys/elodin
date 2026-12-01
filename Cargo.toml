@@ -69,7 +69,7 @@ members = [
 exclude = ["fsw/sensor-fw", "fsw/blackbox", "docs/memserve"]
 
 [workspace.package]
-version = "0.21.1-alpha.0"
+version = "0.21.2-alpha.0"
 edition = "2024"
 repository = "https://github.com/elodin-sys/elodin"
 
@@ -107,8 +107,8 @@ inherits = "release"
 lto = "thin"
 
 [workspace.dependencies]
-# v0.5.5
-bevy-cesium = { git = "https://github.com/elodin-sys/bevy-cesium", rev = "518dc6b842e8cc571ad40147f9abd13e566e2e26" }
+# v0.5.7
+bevy-cesium = { git = "https://github.com/elodin-sys/bevy-cesium", rev = "18cbe4b26235d5127fdaab08334ef127a2595b11" }
 db-macros.path = "libs/db/macros"
 roci.path = "fsw/roci"
 roci.default-features = false

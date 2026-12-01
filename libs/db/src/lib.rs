@@ -78,6 +78,7 @@ pub mod export_mcap;
 pub mod export_videos;
 pub mod fix_timestamps;
 pub mod follow;
+mod follow_identity;
 mod follow_stream;
 #[cfg(feature = "grpc")]
 pub mod grpc;
@@ -268,11 +269,15 @@ pub struct DB {
     /// Fast-path flag: true when `followed_components` is non-empty.
     /// Avoids acquiring the read lock on every `apply_value` call.
     has_followed_components: std::sync::atomic::AtomicBool,
+    /// True when this database was opened with [`DB::open_read_only`]. Every
+    /// mutation entry point rejects with [`Error::ReadOnly`], and time-series
+    /// files are mapped read-only.
+    pub read_only: AtomicBool,
     /// True on a follower replica: the asset tree is a read-only mirror of the
     /// source, so client-originated asset writes (Impeller `StoreAsset`) are
     /// rejected, matching the HTTP `PUT` 405 gate. Otherwise a TCP client could
     /// diverge the mirror until the next full mirror pass (RFD #724).
-    pub assets_read_only: std::sync::atomic::AtomicBool,
+    pub assets_read_only: AtomicBool,
     /// Serializes follower full-tree asset mirrors so overlapping
     /// `SetDbConfig`-driven syncs can't prune/download against each other
     /// (RFD #724, Bug 1). Idle on a non-follower DB. Only present with the asset
@@ -398,12 +403,21 @@ impl DB {
             db_start_wall_clock: AtomicCell::new(now),
             followed_components: RwLock::new(HashSet::default()),
             has_followed_components: std::sync::atomic::AtomicBool::new(false),
-            assets_read_only: std::sync::atomic::AtomicBool::new(false),
+            read_only: AtomicBool::new(false),
+            assets_read_only: AtomicBool::new(false),
             #[cfg(feature = "axum")]
             asset_mirror: crate::assets_http::AssetMirrorCoordinator::default(),
         };
         db.save_db_state()?;
         Ok(db)
+    }
+
+    pub(crate) fn ensure_writable(&self) -> Result<(), Error> {
+        if self.read_only.load(atomic::Ordering::Acquire) {
+            Err(Error::ReadOnly)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn with_state<O, F: FnOnce(&State) -> O>(&self, f: F) -> O {
@@ -418,6 +432,7 @@ impl DB {
 
     /// Sets a component's metadata and wakes real-time streams to re-send it.
     pub fn set_component_metadata(&self, metadata: ComponentMetadata) -> Result<(), Error> {
+        self.ensure_writable()?;
         self.with_state_mut(|state| state.set_component_metadata(metadata, &self.path))?;
         self.metadata_gen.fetch_add(1, atomic::Ordering::SeqCst);
         Ok(())
@@ -435,6 +450,7 @@ impl DB {
     }
 
     pub fn save_db_state(&self) -> Result<(), Error> {
+        self.ensure_writable()?;
         let earliest = self.earliest_timestamp.latest();
         let has_data = self.last_updated.latest().0 != i64::MIN;
         self.with_state_mut(|state| {
@@ -457,6 +473,7 @@ impl DB {
     /// as an asset via [`store_asset`](Self::store_asset) (RFD #724), so a patch
     /// only repoints `schematic.active`; this never carries inline content.
     pub fn apply_set_db_config(&self, update: SetDbConfig) -> Result<bool, Error> {
+        self.ensure_writable()?;
         // A follower must re-mirror when the pointer moves (`schematic.active`,
         // `skybox.active`) *or* when asset bytes change under an unchanged
         // pointer — the latter arrives as an `assets.revision` bump (RFD #724).
@@ -494,6 +511,7 @@ impl DB {
     /// trigger spurious re-syncs. The follow stream applies source patches via
     /// `apply_set_db_config` directly and is unaffected.
     pub fn apply_set_db_config_from_client(&self, update: SetDbConfig) -> Result<bool, Error> {
+        self.ensure_writable()?;
         const GUARDED_KEYS: [&str; 3] = [
             "schematic.active",
             "skybox.active",
@@ -516,6 +534,7 @@ impl DB {
     /// every asset write (HTTP `PUT`, `StoreAsset`) so consumers reload/re-mirror
     /// when bytes change without the `schematic.active` pointer moving.
     pub fn bump_assets_revision(&self) -> Result<(), Error> {
+        self.ensure_writable()?;
         self.with_state_mut(|s| s.db_config.bump_assets_revision());
         self.save_db_state()?;
         self.db_config_gen.fetch_add(1, atomic::Ordering::SeqCst);
@@ -542,6 +561,12 @@ impl DB {
     /// (same path as tree ingest), so uploads route their assets through the
     /// Asset Server too. Unparsable or non-schematic `.kdl` is stored verbatim.
     pub fn store_asset(&self, key: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.ensure_writable().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "database is read-only",
+            )
+        })?;
         let assets_dir = crate::assets_http::assets_dir(&self.path);
         crate::assets::write_uploaded_asset(&assets_dir, key, bytes)?;
         // Bytes changed: bump the revision so followers re-mirror and editors
@@ -574,6 +599,7 @@ impl DB {
     /// validated as a readable in-tree asset so the pointer never dangles.
     /// Consumers fetch the bytes over the Asset Server HTTP (RFD #724).
     pub fn set_active_schematic(&self, key: &str) -> Result<(), Error> {
+        self.ensure_writable()?;
         let assets_dir = crate::assets_http::assets_dir(&self.path);
         // Validate the asset exists and is readable before repointing.
         crate::assets_http::read_asset_file(&assets_dir, key)?;
@@ -629,12 +655,12 @@ impl DB {
     ///
     /// This effectively resets the database to an empty state, ready for fresh data.
     /// The vtable generation is incremented to signal that clients should refresh their views.
-    pub fn truncate(&self) {
-        self.with_state(|state| {
-            state.truncate_all();
-        });
+    pub fn truncate(&self) -> Result<(), Error> {
+        self.ensure_writable()?;
+        self.with_state_mut(|state| state.truncate_all())?;
         self.last_updated.store(Timestamp(i64::MIN));
         self.vtable_gen.fetch_add(1, atomic::Ordering::SeqCst);
+        Ok(())
     }
 
     /// Set the earliest timestamp for this database.
@@ -642,6 +668,7 @@ impl DB {
     /// This is typically called during initialization to set the starting timestamp
     /// for the simulation. If not called, defaults to the current system time.
     pub fn set_earliest_timestamp(&self, timestamp: Timestamp) -> Result<(), Error> {
+        self.ensure_writable()?;
         self.with_state_mut(|state| {
             state.db_config.set_time_start_timestamp_micros(timestamp.0);
         });
@@ -659,6 +686,16 @@ impl DB {
     }
 
     pub fn open(path: PathBuf) -> Result<Self, Error> {
+        Self::open_with(path, false)
+    }
+
+    /// Open an existing database without persisting anything and with every
+    /// time-series file mapped read-only. Missing databases are not created.
+    pub fn open_read_only(path: PathBuf) -> Result<Self, Error> {
+        Self::open_with(path, true)
+    }
+
+    fn open_with(path: PathBuf, read_only: bool) -> Result<Self, Error> {
         let mut component_metadata = HashMap::new();
         let mut components = HashMap::new();
         let mut msg_logs = HashMap::new();
@@ -677,6 +714,7 @@ impl DB {
                 || path.file_name() == Some(OsStr::new("msgs"))
                 || path.file_name() == Some(OsStr::new("assets"))
                 || path.file_name() == Some(OsStr::new("simulation_source"))
+                || path.file_name() == Some(OsStr::new("follow_messages"))
             {
                 trace!("Skipping non-component directory: {}", path.display());
                 continue;
@@ -712,7 +750,7 @@ impl DB {
                 .get(&component_id)
                 .map(|m| m.name.clone())
                 .unwrap_or_else(|| component_id.to_string());
-            let component = Component::open(&path, component_id, name, schema.clone())?;
+            let component = Component::open(&path, component_id, name, schema.clone(), read_only)?;
 
             // Check if this component is a timestamp source - if so, exclude from time calculations
             let is_timestamp_source = component_metadata
@@ -748,7 +786,11 @@ impl DB {
                     .and_then(|p| p.to_str())
                     .and_then(|p| p.parse().ok())
                     .ok_or(Error::InvalidMsgId)?;
-                let msg_log = MsgLog::open(path)?;
+                let msg_log = if read_only {
+                    MsgLog::open_read_only(path)?
+                } else {
+                    MsgLog::open(path)?
+                };
                 if let Some(first_timestamp) = msg_log.timestamps().first()
                     && first_timestamp.0 != 0
                 {
@@ -858,16 +900,21 @@ impl DB {
             db_start_wall_clock: AtomicCell::new(now),
             followed_components: RwLock::new(HashSet::default()),
             has_followed_components: std::sync::atomic::AtomicBool::new(false),
-            assets_read_only: std::sync::atomic::AtomicBool::new(false),
+            read_only: AtomicBool::new(read_only),
+            assets_read_only: AtomicBool::new(read_only),
             #[cfg(feature = "axum")]
             asset_mirror: crate::assets_http::AssetMirrorCoordinator::default(),
         };
-        // Save updated version info
-        db.save_db_state()?;
+        // A read-only open keeps the in-memory version bump but must not
+        // rewrite `db_state` on an archival database.
+        if !read_only {
+            db.save_db_state()?;
+        }
         Ok(db)
     }
 
     pub fn insert_vtable(&self, vtable: VTableMsg) -> Result<(), Error> {
+        self.ensure_writable()?;
         info!(id = ?vtable.id, "inserting vtable");
 
         // Find byte ranges that are used as timestamp sources
@@ -1041,7 +1088,24 @@ impl DB {
         Ok(())
     }
 
+    /// Existing message log for a subscribe. Read-only databases do not create
+    /// a log directory for a stream that was never recorded.
+    fn msg_log_for_stream(&self, id: PacketId) -> Result<MsgLog, Error> {
+        if self.read_only.load(atomic::Ordering::Acquire) {
+            self.with_state(|state| {
+                state
+                    .msg_logs
+                    .get(&id)
+                    .cloned()
+                    .ok_or(Error::MsgNotFound(id))
+            })
+        } else {
+            self.with_state_mut(|state| state.get_or_insert_msg_log(id, &self.path).cloned())
+        }
+    }
+
     pub fn push_msg(&self, timestamp: Timestamp, id: PacketId, msg: &[u8]) -> Result<(), Error> {
+        self.ensure_writable()?;
         let exists = self.with_state(|s| {
             if let Some(msg_log) = s.msg_logs.get(&id) {
                 msg_log.push(timestamp, msg)?;
@@ -1073,6 +1137,8 @@ impl DB {
         values: &[(ComponentId, Vec<u8>)],
         repair_partial: bool,
     ) -> Result<(), ComponentRowApplyError> {
+        self.ensure_writable()
+            .map_err(ComponentRowApplyError::Internal)?;
         self.with_state_mut(|state| {
             let mut seen = HashSet::with_capacity(values.len());
             let mut occurrences = Vec::with_capacity(values.len());
@@ -1192,12 +1258,13 @@ impl DB {
 
     /// Truncate a specific message log (clears all messages, preserves metadata).
     /// Used when the log hits MapOverflow so sensor camera frames can continue.
-    pub fn truncate_msg_log(&self, id: PacketId) {
+    pub fn truncate_msg_log(&self, id: PacketId) -> Result<(), Error> {
         self.with_state_mut(|s| {
             if let Some(log) = s.msg_logs.get(&id) {
-                log.truncate();
+                log.truncate()?;
             }
-        });
+            Ok(())
+        })
     }
 
     pub fn get_or_insert_fixed_rate_state(
@@ -1482,13 +1549,22 @@ impl State {
     }
 
     /// Truncate all components and message logs, clearing all data while preserving schemas and metadata.
-    pub fn truncate_all(&self) {
+    pub fn truncate_all(&self) -> Result<(), Error> {
+        // Persist every new log identity before clearing any component or log.
+        // A preparation failure may invalidate follow cursors, but must leave
+        // all samples intact and let the caller retain its simulation clock.
+        let prepared = self
+            .msg_logs
+            .values()
+            .map(|log| log.prepare_truncate())
+            .collect::<Result<Vec<_>, _>>()?;
         for component in self.components.values() {
             component.truncate();
         }
-        for msg_log in self.msg_logs.values() {
-            msg_log.truncate();
+        for log in prepared {
+            log.commit();
         }
+        Ok(())
     }
 }
 
@@ -1668,8 +1744,13 @@ impl Component {
         component_id: ComponentId,
         name: String,
         schema: ComponentSchema,
+        read_only: bool,
     ) -> Result<Self, Error> {
-        let time_series = TimeSeries::open(path, name)?;
+        let time_series = if read_only {
+            TimeSeries::open_read_only(path, name)?
+        } else {
+            TimeSeries::open(path, name)?
+        };
         Ok(Component {
             component_id,
             time_series,
@@ -1861,6 +1942,13 @@ impl Server {
         Server::from_listener(listener, path)
     }
 
+    pub fn new_read_only(path: impl AsRef<Path>, addr: SocketAddr) -> Result<Server, Error> {
+        let path = path.as_ref();
+        info!(?addr, "listening read-only with path {:?}", path.display());
+        let listener = TcpListener::bind(addr)?;
+        Server::from_listener_read_only(listener, path)
+    }
+
     pub fn from_listener(listener: TcpListener, path: impl AsRef<Path>) -> Result<Server, Error> {
         let path = path.as_ref().to_path_buf();
         let db = if path.exists() {
@@ -1869,6 +1957,15 @@ impl Server {
             DB::create(path)?
         };
         let db = Arc::new(db);
+        Ok(Server { listener, db })
+    }
+
+    /// Serve an existing database. Does not create a database when `path` is missing.
+    pub fn from_listener_read_only(
+        listener: TcpListener,
+        path: impl AsRef<Path>,
+    ) -> Result<Server, Error> {
+        let db = Arc::new(DB::open_read_only(path.as_ref().to_path_buf())?);
         Ok(Server { listener, db })
     }
 
@@ -1942,6 +2039,7 @@ async fn handle_conn_inner<A: AsyncRead + AsyncWrite + Send + Sync + 'static>(
             }
             Ok(PacketAction::StartFollowStream {
                 target_packet_size,
+                indexed,
                 req_id: follow_req_id,
             }) => {
                 // The connection is now dedicated to the follow stream.
@@ -1955,6 +2053,7 @@ async fn handle_conn_inner<A: AsyncRead + AsyncWrite + Send + Sync + 'static>(
                     sink.writer(),
                     target_packet_size,
                     follow_req_id,
+                    indexed,
                 )
                 .await?;
                 return Ok(());
@@ -1994,6 +2093,7 @@ enum PacketAction {
     /// Transition the connection into follow-stream mode.
     StartFollowStream {
         target_packet_size: u32,
+        indexed: bool,
         req_id: u8,
     },
 }
@@ -2398,14 +2498,19 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
             let update = m.parse::<SetDbConfig>()?;
             // A rejected patch (read-only follower guarding its replicated
             // asset pointers) is logged but must not drop the connection; the
-            // echoed config lets the client observe the actual state.
+            // echoed config lets the client observe the actual state. A fully
+            // read-only database reports `Error::ReadOnly` like other writes.
             if let Err(err) = db.apply_set_db_config_from_client(update) {
+                if matches!(err, Error::ReadOnly) {
+                    return Err(err);
+                }
                 tracing::warn!(?err, "rejected db config patch");
             }
             tx.send_msg(&db.client_db_config()).await?;
         }
         Packet::Msg(m) if m.id == StoreAsset::ID => {
             let StoreAsset { key, bytes } = m.parse::<StoreAsset>()?;
+            db.ensure_writable()?;
             // A bad/unwritable asset (or a read-only follower rejecting the
             // write) is logged but must not drop the connection.
             match db.store_asset_from_client(&key, &bytes) {
@@ -2425,6 +2530,7 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
             tx.send_msg(&db.client_db_config()).await?;
         }
         Packet::Table(table) => {
+            db.ensure_writable()?;
             let _table_span = tracing::info_span!("sink_table").entered();
             trace!(table.len = table.buf.len(), "sinking table");
             let table_id = table.id;
@@ -2719,19 +2825,18 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
                 msg.id = ?id,
                 "setting msg metadata"
             );
+            db.ensure_writable()?;
             db.with_state_mut(|s| s.set_msg_metadata(id, metadata, &db.path))?;
         }
         Packet::Msg(m) if m.id == MsgStream::ID => {
             let MsgStream { msg_id } = m.parse::<MsgStream>()?;
-            let msg_log =
-                db.with_state_mut(|s| s.get_or_insert_msg_log(msg_id, &db.path).cloned())?;
+            let msg_log = db.msg_log_for_stream(msg_id)?;
             let req_id = m.req_id;
             stellarator::spawn(handle_msg_stream(msg_id, req_id, msg_log, tx.tx.clone()));
         }
         Packet::Msg(m) if m.id == FixedRateMsgStream::ID => {
             let FixedRateMsgStream { msg_id, fixed_rate } = m.parse::<FixedRateMsgStream>()?;
-            let msg_log =
-                db.with_state_mut(|s| s.get_or_insert_msg_log(msg_id, &db.path).cloned())?;
+            let msg_log = db.msg_log_for_stream(msg_id)?;
             let stream_state =
                 db.get_or_insert_fixed_rate_state(fixed_rate.stream_id, fixed_rate.behavior);
             {
@@ -2773,6 +2878,7 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
         }
         Packet::Msg(m) if m.id == SaveArchive::ID => {
             let SaveArchive { path, format } = m.parse()?;
+            db.ensure_writable()?;
             db.save_archive(&path, format)?;
             tx.send_msg(&ArchiveSaved { path }).await?;
         }
@@ -2823,15 +2929,20 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
         }
         Packet::Msg(m) if m.id == FollowStream::ID => {
             let follow = m.parse::<FollowStream>()?;
+            let indexed = match m.parse::<FollowStreamV2>() {
+                Ok(extension) if extension.version == 2 => true,
+                Ok(_) => return Err(Error::FollowProtocolUnsupported),
+                Err(_) => false,
+            };
             return Ok(PacketAction::StartFollowStream {
                 target_packet_size: follow.target_packet_size,
+                indexed,
                 req_id: m.req_id,
             });
         }
         Packet::Msg(m) if m.id == TimestampedMsgStream::ID => {
             let stream = m.parse::<TimestampedMsgStream>()?;
-            let msg_log =
-                db.with_state_mut(|s| s.get_or_insert_msg_log(stream.msg_id, &db.path).cloned())?;
+            let msg_log = db.msg_log_for_stream(stream.msg_id)?;
             let req_id = m.req_id;
             stellarator::spawn(handle_timestamped_msg_stream(
                 stream.msg_id,
@@ -3711,6 +3822,73 @@ impl AtomicTimestampExt for AtomicCell<Timestamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_truncate_preserves_all_components_logs_and_clock() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = DB::create(directory.path().join("db")).unwrap();
+        let component_id = ComponentId::new("truncate.component");
+        db.with_state_mut(|state| {
+            state
+                .insert_component_with_start_timestamp(
+                    component_id,
+                    ComponentSchema::new(PrimType::F64, &[]),
+                    Timestamp(0),
+                    &db.path,
+                )
+                .unwrap();
+            state.components[&component_id]
+                .time_series
+                .push_buf(Timestamp(10), &42.0_f64.to_le_bytes())
+                .unwrap();
+        });
+        for id in [[71, 1], [71, 2], [71, 3]] {
+            db.push_msg(Timestamp(100), id, b"keep").unwrap();
+        }
+        // Fail on the last log, after earlier identities have been prepared.
+        let last_id = db.with_state(|state| *state.msg_logs.keys().last().unwrap());
+        let pending = db
+            .path
+            .join("msgs")
+            .join(u16::from_le_bytes(last_id).to_string())
+            .join("follow_generation.pending");
+        std::fs::create_dir(&pending).unwrap();
+        let generation = db.vtable_gen.latest();
+        let last_updated = db.last_updated.latest();
+        assert!(db.truncate().is_err());
+        assert_eq!(db.vtable_gen.latest(), generation);
+        assert_eq!(db.last_updated.latest(), last_updated);
+        db.with_state(|state| {
+            let (timestamp, value) = state.components[&component_id]
+                .time_series
+                .latest()
+                .unwrap();
+            assert_eq!(*timestamp, Timestamp(10));
+            assert_eq!(value, &42.0_f64.to_le_bytes());
+            for log in state.msg_logs.values() {
+                assert_eq!(log.get_index(0).unwrap().1.as_ref(), b"keep");
+            }
+        });
+
+        std::fs::remove_dir(pending).unwrap();
+        db.truncate().unwrap();
+        assert_eq!(db.last_updated.latest(), Timestamp(i64::MIN));
+        assert_eq!(db.vtable_gen.latest(), generation + 1);
+        db.with_state(|state| {
+            assert!(
+                state.components[&component_id]
+                    .time_series
+                    .latest()
+                    .is_none()
+            );
+            assert!(
+                state
+                    .msg_logs
+                    .values()
+                    .all(|log| log.timestamps().is_empty())
+            );
+        });
+    }
 
     fn stream_layout_component(
         path: &Path,
@@ -4625,5 +4803,117 @@ mod tests {
 
         assert!(db.set_active_schematic("schematics/missing.kdl").is_err());
         db.with_state(|s| assert_eq!(s.db_config.schematic_active(), None));
+    }
+
+    #[test]
+    fn read_only_open_rejects_writes_and_preserves_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let component_id = ComponentId::new("archive.value");
+        {
+            let db = DB::create(path.clone()).unwrap();
+            db.with_state_mut(|state| {
+                state
+                    .insert_component_with_start_timestamp(
+                        component_id,
+                        ComponentSchema::new(PrimType::F64, &[]),
+                        Timestamp(0),
+                        &db.path,
+                    )
+                    .unwrap();
+                state.components[&component_id]
+                    .time_series
+                    .push_buf(Timestamp(10), &1.0_f64.to_le_bytes())
+                    .unwrap();
+            });
+            db.set_component_metadata(ComponentMetadata {
+                component_id,
+                name: "archive.value".into(),
+                metadata: Default::default(),
+            })
+            .unwrap();
+            db.flush_all().unwrap();
+        }
+
+        let db_state_before = std::fs::read(path.join("db_state")).unwrap();
+        let data_path = path.join(component_id.to_string()).join("data");
+        let data_before = std::fs::read(&data_path).unwrap();
+        assert!(DB::open_read_only(dir.path().join("missing")).is_err());
+
+        let db = DB::open_read_only(path.clone()).unwrap();
+        assert!(db.read_only.load(atomic::Ordering::Acquire));
+        assert!(db.assets_read_only.load(atomic::Ordering::Acquire));
+
+        let err = db
+            .set_component_metadata(ComponentMetadata {
+                component_id,
+                name: "hijacked".into(),
+                metadata: Default::default(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+
+        let err = db
+            .apply_set_db_config(SetDbConfig {
+                metadata: [("ui.theme".to_string(), "dark".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+
+        let err = db.store_asset("schematics/evil.kdl", b"nope").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let err = db
+            .insert_vtable(VTableMsg {
+                id: [1, 0],
+                vtable: vtable(std::iter::empty()),
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+
+        let err = db.push_msg(Timestamp(11), [9, 9], b"nope").unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+
+        let err = db.set_earliest_timestamp(Timestamp(1)).unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+
+        let err = db
+            .with_state(|state| {
+                state.components[&component_id]
+                    .time_series
+                    .push_buf(Timestamp(11), &2.0_f64.to_le_bytes())
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+
+        db.with_state(|state| {
+            let (timestamp, value) = state.components[&component_id]
+                .time_series
+                .latest()
+                .unwrap();
+            assert_eq!(*timestamp, Timestamp(10));
+            assert_eq!(value, &1.0_f64.to_le_bytes());
+            assert_eq!(
+                state.component_metadata[&component_id].name,
+                "archive.value"
+            );
+            assert!(!state.db_config.metadata.contains_key("ui.theme"));
+        });
+
+        drop(db);
+        assert_eq!(
+            std::fs::read(path.join("db_state")).unwrap(),
+            db_state_before
+        );
+        assert_eq!(std::fs::read(&data_path).unwrap(), data_before);
+        assert!(!path.join("msgs").join("2313").exists());
+        assert!(
+            !crate::assets_http::assets_dir(&path)
+                .join("schematics/evil.kdl")
+                .exists()
+        );
     }
 }

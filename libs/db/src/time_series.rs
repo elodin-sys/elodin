@@ -40,9 +40,26 @@ impl TimeSeries {
     }
 
     pub fn open(path: impl AsRef<Path>, name: String) -> Result<Self, Error> {
+        Self::open_inner(path, name, false)
+    }
+
+    pub fn open_read_only(path: impl AsRef<Path>, name: String) -> Result<Self, Error> {
+        Self::open_inner(path, name, true)
+    }
+
+    fn open_inner(path: impl AsRef<Path>, name: String, read_only: bool) -> Result<Self, Error> {
         let path = path.as_ref();
-        let index = AppendLog::open(path.join("index"))?;
-        let data = AppendLog::open(path.join("data"))?;
+        let (index, data) = if read_only {
+            (
+                AppendLog::open_read_only(path.join("index"))?,
+                AppendLog::open_read_only(path.join("data"))?,
+            )
+        } else {
+            (
+                AppendLog::open(path.join("index"))?,
+                AppendLog::open(path.join("data"))?,
+            )
+        };
         let data_waker = Arc::new(WaitQueue::new());
         let time_series = Self {
             name: Arc::new(RwLock::new(name)),

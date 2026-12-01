@@ -1,6 +1,12 @@
 # Changelog
 
 ## unreleased
+
+## v0.21
+
+### v0.21.1
+- **(feat)** Add revision 6 flight-controller bring-up: a G0 debug probe with CMSIS-DAP and the UART3 and UART6 consoles, an H747 self-test, and ExpressLRS 4.1 flashing for the onboard ESP32-C3. Stacked factory boards use `bringup-stacked.sh`. (#1011)
+- **(perf)** Speed up dense plots and cold seeks in the browser editor. A line plot keeps one envelope per pixel column, and a seek leaves in-flight prefetch for playback-only series in place. (#1009)
 - **(feat)** Export a versioned passive model ABI for C++ programs that own their own loop: typed component metadata, named row interfaces, caller-owned time/reset, static and shared CMake targets, build provenance and runtime SBOM, a composition-only C++17 wrapper with typed reads and writes, and an optional caller-driven native-hook loader. `package.py --cpu native|generic` compiles the step on the machine that packages, so a model exported elsewhere builds on RHEL 8 with Rust and Python 3.11 alone. `elodin determinism inspect` exposes validated witness schemas to outside runtimes.
 - **(feat)** Run a simulation from C or C++ without Python: `JaxSim.export_model` writes its step as StableHLO and as an object compiled ahead of time by the Cranelift backend, and `libs/elodin-model` packages it as a shared library with a C header and a CMake package, linking the precompiled step (`aot`) or compiling it when opened (`jit`).
 - **(feat:examples)** Add a ball-cpp example: the ball simulation stepped by a standalone C++ program built with CMake, verified tick for tick against the ball example run in Elodin.
@@ -28,13 +34,18 @@
 - **(fix)** Correct Cranelift loops in functions that use a tensor of more than 64 elements when the body passes one loop variable on to a later one, as in `x, x_prev = f(x), x`: `x_prev` received the updated `x`.
 - **(fix)** Compile multi-entity Cranelift simulations that use `lax.cond` around a large lookup table, which exhausted memory, or `jnp.linalg.solve`, which failed to compile. An intermediate too large for the simulation thread's stack is now a compile error.
 - **(fix)** Compile Cranelift systems whose helper returns the same value for more than one output.
+- **(fix)** Cranelift integer division and remainder by zero (`//`, `lax.div`, `lax.rem`) return XLA's values instead of crashing the simulation. With several entities this includes lanes that a `jnp.where` discards.
+- **(fix)** Cranelift compiles linear algebra across entities: `jnp.linalg` SVD, `eigh` and QR, which failed to compile or gave wrong results, and LAPACK-backed calls such as an inverse in systems with tensors over 64 elements, which failed to compile.
+- **(fix)** A Cranelift lowering that produces the wrong number of values for a result is a compile error naming the op, instead of a crash or wrong values further on.
 - **(fix)** Real-time simulations with a pacing lead start at wall-clock speed instead of sprinting through the lead interval.
 - **(fix)** The render server no longer warns every second that a sensor camera that does not move has a stale pose. Its pose is recorded only when it changes, so its last sample stays current.
 - **(feat)** A new database copies only its source `assets/` folder's schematics and the files they reference, and later schematic stores copy their own missing references, instead of copying the whole folder. A recording from the repository root no longer carries 3 GB of unused terrain.
 - **(fix)** Recording looks for assets in `./assets`, then the simulation's own `assets/`, then the nearest `assets/` above it, so assets such as the Falcon 9 map overlays load when the simulation runs from the repository root. Earlier folders win when a file exists in several.
 - **(doc)** Note in the quickstart that the macOS CLI needs Homebrew's `ffmpeg@8` at runtime.
-
-## v0.21
+- **(fix)** The editor queues database requests while all 255 request IDs are in use instead of dropping them, so a recording opened with many reads in flight no longer stays without vehicle positions or plot data. A request that cannot be sent fails like a refused one and is retried.
+- **(fix)** In the browser editor, a seek drops series reads that are still waiting to be sent, so the reads for the new position go out first.
+- **(fix)** In the browser editor, playback skips a gap only where every series it shows was read and found empty, so opening a recording or clicking the timeline while playing no longer jumps toward the end.
+- **(feat)** The browser editor loads up to sixteen terrain tiles at once and shares one terrain-provider sign-in between them. A host page can deliver prepared terrain package files itself through `globalThis.elodinFetchPackage`; see the browser editor README.
 
 ### v0.21.0
 

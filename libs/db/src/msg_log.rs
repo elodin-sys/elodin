@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     fs::File,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use impeller::{buf::UmbraBuf, types::Timestamp};
@@ -21,6 +21,20 @@ pub struct MsgLog {
     waker: Arc<WaitQueue>,
     metadata: Option<MsgMetadata>,
     path: PathBuf,
+    pub(crate) follow_generation: Arc<Mutex<[u8; 16]>>,
+}
+
+/// Holds the generation lock until an already-prepared truncation is applied.
+pub(crate) struct PreparedTruncate<'a> {
+    log: &'a MsgLog,
+    _generation: MutexGuard<'a, [u8; 16]>,
+}
+
+impl PreparedTruncate<'_> {
+    pub(crate) fn commit(self) {
+        self.log.timestamps.truncate();
+        self.log.bufs.truncate();
+    }
 }
 
 impl MsgLog {
@@ -43,14 +57,31 @@ impl MsgLog {
             bufs,
             metadata: None,
             path: path.to_path_buf(),
+            follow_generation: Arc::new(Mutex::new({
+                let generation = fastrand::u128(..).to_le_bytes();
+                crate::follow_identity::write(&path.join("follow_generation"), generation)?;
+                generation
+            })),
         };
         Ok(time_series)
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_inner(path, false)
+    }
+
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_inner(path, true)
+    }
+
+    fn open_inner(path: impl AsRef<Path>, read_only: bool) -> Result<Self, Error> {
         let path = path.as_ref();
-        let timestamps = AppendLog::open(path.join("timestamps"))?;
-        let bufs = BufLog::open(path, DATA_LOG_SEGMENT_LIMIT)?;
+        let timestamps = if read_only {
+            AppendLog::open_read_only(path.join("timestamps"))?
+        } else {
+            AppendLog::open(path.join("timestamps"))?
+        };
+        let bufs = BufLog::open(path, DATA_LOG_SEGMENT_LIMIT, read_only)?;
         let waker = Arc::new(WaitQueue::new());
         let metadata_path = path.join("metadata");
         let metadata = if metadata_path.exists() {
@@ -58,11 +89,18 @@ impl MsgLog {
         } else {
             None
         };
+        let generation_path = path.join("follow_generation");
+        let follow_generation = if read_only {
+            crate::follow_identity::read(&generation_path)?.unwrap_or([0; 16])
+        } else {
+            crate::follow_identity::load_or_create(&generation_path)?
+        };
         let time_series = Self {
             waker,
             timestamps,
             bufs,
             path: path.to_path_buf(),
+            follow_generation: Arc::new(Mutex::new(follow_generation)),
             metadata,
         };
         Ok(time_series)
@@ -154,9 +192,21 @@ impl MsgLog {
     ///
     /// Extra `data_log.N` segments are dropped so the next write starts at
     /// `data_log` again.
-    pub fn truncate(&self) {
-        self.timestamps.truncate();
-        self.bufs.truncate();
+    pub fn truncate(&self) -> Result<(), Error> {
+        self.prepare_truncate()?.commit();
+        Ok(())
+    }
+
+    /// Complete fallible identity writes before any samples are removed.
+    pub(crate) fn prepare_truncate(&self) -> Result<PreparedTruncate<'_>, Error> {
+        let mut generation = self.follow_generation.lock().unwrap();
+        let next = fastrand::u128(..).to_le_bytes();
+        crate::follow_identity::write(&self.path.join("follow_generation"), next)?;
+        *generation = next;
+        Ok(PreparedTruncate {
+            log: self,
+            _generation: generation,
+        })
     }
 
     pub fn set_metadata(&mut self, metadata: MsgMetadata) -> Result<(), Error> {
@@ -211,10 +261,15 @@ impl BufLog {
         })
     }
 
-    fn open(path: &Path, segment_limit: u64) -> Result<Self, Error> {
-        let data_logs = Arc::new(DataLogSegment::new(AppendLog::open(data_log_path(
-            path, 0,
-        ))?));
+    fn open(path: &Path, segment_limit: u64, read_only: bool) -> Result<Self, Error> {
+        let open_log = |segment: PathBuf| -> Result<AppendLog<()>, Error> {
+            if read_only {
+                AppendLog::open_read_only(segment)
+            } else {
+                AppendLog::open(segment)
+            }
+        };
+        let data_logs = Arc::new(DataLogSegment::new(open_log(data_log_path(path, 0))?));
         let mut current = data_logs.clone();
         let mut index = 1u32;
         loop {
@@ -222,13 +277,13 @@ impl BufLog {
             if !segment_path.exists() {
                 break;
             }
-            let next = Arc::new(DataLogSegment::new(AppendLog::open(segment_path)?));
+            let next = Arc::new(DataLogSegment::new(open_log(segment_path)?));
             *current.next.lock().unwrap() = Some(next.clone());
             current = next;
             index = index.checked_add(1).ok_or(Error::MapOverflow)?;
         }
         Ok(Self {
-            offsets: AppendLog::open(path.join("offsets"))?,
+            offsets: open_log(path.join("offsets"))?,
             data_logs,
             path: Arc::new(path.to_path_buf()),
             segment_limit,
@@ -379,6 +434,44 @@ fn data_log_path(path: &Path, segment_index: u32) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_generation_write_does_not_truncate_messages() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = super::MsgLog::create(directory.path()).unwrap();
+        log.push(impeller::types::Timestamp(100), b"keep").unwrap();
+        let generation = *log.follow_generation.lock().unwrap();
+        std::fs::create_dir(directory.path().join("follow_generation.pending")).unwrap();
+        assert!(log.truncate().is_err());
+        assert_eq!(*log.follow_generation.lock().unwrap(), generation);
+        assert_eq!(log.get_index(0).unwrap().1.as_ref(), b"keep");
+    }
+
+    #[test]
+    fn replication_generation_survives_reopen_and_changes_on_truncate() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("log");
+        let log = super::MsgLog::create(&path).unwrap();
+        let first = *log.follow_generation.lock().unwrap();
+        log.push(impeller::types::Timestamp(100), b"same").unwrap();
+        log.sync_all().unwrap();
+        drop(log);
+        let log = super::MsgLog::open(&path).unwrap();
+        assert_eq!(*log.follow_generation.lock().unwrap(), first);
+        log.truncate().unwrap();
+        let next = *log.follow_generation.lock().unwrap();
+        assert_ne!(next, first);
+        log.push(impeller::types::Timestamp(100), b"same").unwrap();
+        log.sync_all().unwrap();
+        drop(log);
+        assert_eq!(
+            *super::MsgLog::open(&path)
+                .unwrap()
+                .follow_generation
+                .lock()
+                .unwrap(),
+            next
+        );
+    }
     use super::*;
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -414,7 +507,7 @@ mod tests {
         log.push(Timestamp(2), &[2u8; 20]).unwrap();
         assert!(temp.path().join("data_log.1").exists());
 
-        log.truncate();
+        log.truncate().unwrap();
         assert!(log.timestamps().is_empty());
         assert!(!temp.path().join("data_log.1").exists());
         log.push(Timestamp(3), &[3u8; 20]).unwrap();
@@ -451,7 +544,7 @@ mod tests {
             })
         };
         std::thread::yield_now();
-        log.truncate();
+        log.truncate().unwrap();
         reader.join().unwrap();
         assert!(log.timestamps().is_empty());
         assert!(!temp.path().join("data_log.1").exists());

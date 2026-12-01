@@ -15,6 +15,9 @@ Install the elodin-db from the [releases](https://github.com/elodin-sys/elodin/r
 # - Using the ./examples/db-config.lua config
 # - Setting log level to warn (optional)
 elodin-db run [::]:2240 $HOME/.local/share/elodin/db --config examples/db-config.lua --log-level warn
+
+# Open an archival database without accepting writes (no asset ingest, HTTP PUT, or client telemetry):
+elodin-db run [::]:2240 ./archive-db --read-only
 ```
 
 ### gRPC API for foreign clients
@@ -143,6 +146,23 @@ The follower will:
 1. Synchronize all existing metadata and schemas from the source.
 2. Backfill all historical component time-series data and message logs.
 3. Stream real-time updates as they arrive on the source.
+
+Message replication preserves every log occurrence, including messages with
+identical timestamps and payloads. On reconnect, the follower validates its
+existing prefix before appending new entries. Source and follower must both
+support indexed follow replication; upgrade the source first. Older followers
+remain supported but do not gain this guarantee.
+
+Truncating or replacing a source message log stops replication with an explicit
+history-divergence error. A replica with missing or different entries in its
+stored prefix also stops;
+stop the follower, truncate its database (or use a fresh database), and restart
+it to resynchronize. Truncating a follower message log also resets its binding
+to the source history. Local writers should use
+different message IDs from the followed source.
+
+If preparing a truncation fails, samples are preserved. Already-persisted log
+identities may have changed, so followers may still require resynchronization.
 
 Connect the Elodin Editor to the follower to view the replicated data:
 

@@ -70,6 +70,103 @@ mod tests {
     }
 
     #[test]
+    async fn test_read_only_server_rejects_writes_and_stays_open() {
+        let temp_dir = std::env::temp_dir().join(format!("elodin_db_ro_{}", fastrand::u64(..)));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let component_id = ComponentId::new("ro.value");
+        let data_path = temp_dir.join(component_id.to_string()).join("data");
+        {
+            let db = DB::create(temp_dir.clone()).unwrap();
+            db.with_state_mut(|state| {
+                state
+                    .insert_component_with_start_timestamp(
+                        component_id,
+                        elodin_db::ComponentSchema::new(PrimType::U64, &[]),
+                        Timestamp(0),
+                        &db.path,
+                    )
+                    .unwrap();
+                state
+                    .get_component(component_id)
+                    .unwrap()
+                    .time_series
+                    .push_buf(Timestamp(20), &2u64.to_le_bytes())
+                    .unwrap();
+            });
+            db.set_component_metadata(ComponentMetadata {
+                component_id,
+                name: "ro.value".into(),
+                metadata: Default::default(),
+            })
+            .unwrap();
+            db.flush_all().unwrap();
+        }
+        let data_before = std::fs::read(&data_path).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Server::from_listener_read_only(listener, &temp_dir).unwrap();
+        stellar(move || async { server.run().await });
+
+        let mut client = Client::connect(addr).await.unwrap();
+        let metadata = SetComponentMetadata::new(component_id, "hijack");
+        client.send((&metadata).with_request_id(7)).await.0.unwrap();
+        let err = client.recv::<DumpMetadataResp>(7).await.unwrap_err();
+        match err {
+            impeller_stellar::Error::Response(response) => {
+                assert!(response.description.contains("read-only"), "{response}");
+            }
+            other => panic!("expected read-only error response, got {other:?}"),
+        }
+
+        let config = SetDbConfig {
+            recording: Some(false),
+            metadata: [("ui.theme".to_string(), "dark".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        client.send((&config).with_request_id(9)).await.0.unwrap();
+        let err = client.recv::<DumpMetadataResp>(9).await.unwrap_err();
+        match err {
+            impeller_stellar::Error::Response(response) => {
+                assert!(response.description.contains("read-only"), "{response}");
+            }
+            other => panic!("expected read-only error response, got {other:?}"),
+        }
+
+        let mut packet = LenPacket::table([1, 0], 16).with_request_id(8);
+        packet.extend_from_slice(&9u64.to_le_bytes());
+        packet.extend_aligned(&[42i64]);
+        client.send(packet).await.0.unwrap();
+        let err = client.recv::<DumpMetadataResp>(8).await.unwrap_err();
+        match err {
+            impeller_stellar::Error::Response(response) => {
+                assert!(response.description.contains("read-only"), "{response}");
+            }
+            other => panic!("expected read-only error response, got {other:?}"),
+        }
+
+        let series = client
+            .request(&GetTimeSeries {
+                id: [1, 0],
+                range: Timestamp(0)..Timestamp(100),
+                component_id,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(series.timestamps().unwrap(), &[Timestamp(20)]);
+        assert_eq!(
+            u64::from_le_bytes(series.data().unwrap().try_into().unwrap()),
+            2
+        );
+
+        client.request(&DumpMetadata).await.unwrap();
+        assert_eq!(std::fs::read(&data_path).unwrap(), data_before);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
     async fn test_time_series_predecessor_request() {
         let (addr, _db) = setup_test_db().await.unwrap();
         let mut client = Client::connect(addr).await.unwrap();
@@ -2175,6 +2272,149 @@ mod tests {
         sleep(Duration::from_millis(500)).await;
 
         Ok((src_addr, src_db, fol_addr, fol_db))
+    }
+
+    #[test]
+    async fn test_follow_equal_timestamps_in_backfill_and_later_iterations() {
+        let (_, source, _, follower) = setup_follow_pair(1500).await.unwrap();
+        let id = impeller::types::msg_id("equal_follow_timestamps");
+        source.push_msg(Timestamp(100), id, b"A").unwrap();
+        source.push_msg(Timestamp(100), id, b"B").unwrap();
+        assert!(wait_for_msg_count(&follower, id, 2, Duration::from_secs(5)).await);
+        // Arrival after the source has advanced its cursor, including identical bytes.
+        source.push_msg(Timestamp(100), id, b"B").unwrap();
+        assert!(wait_for_msg_count(&follower, id, 3, Duration::from_secs(5)).await);
+        follower.with_state_mut(|state| {
+            let log = state.get_or_insert_msg_log(id, &follower.path).unwrap();
+            assert_eq!(log.timestamps(), &[Timestamp(100); 3]);
+            assert_eq!(log.get_index(0).unwrap().1.as_ref(), b"A");
+            assert_eq!(log.get_index(1).unwrap().1.as_ref(), b"B");
+            assert_eq!(log.get_index(2).unwrap().1.as_ref(), b"B");
+        });
+    }
+
+    #[test]
+    async fn test_follow_legacy_request_remains_timestamped() {
+        let (address, source) = setup_test_db().await.unwrap();
+        let id = impeller::types::msg_id("legacy_follow");
+        source.push_msg(Timestamp(100), id, b"A").unwrap();
+        source.push_msg(Timestamp(100), id, b"B").unwrap();
+        let mut client = Client::connect(address).await.unwrap();
+        client
+            .send(&FollowStream {
+                target_packet_size: 1500,
+            })
+            .await
+            .0
+            .unwrap();
+        for expected in [b"A", b"B"] {
+            let packet = futures_lite::future::race(client.rx.next_grow(vec![0; 128]), async {
+                sleep(Duration::from_secs(5)).await;
+                panic!("legacy follow request did not stream messages");
+            })
+            .await
+            .unwrap();
+            let impeller::types::OwnedPacket::Msg(message) = packet else {
+                panic!("expected a legacy timestamped message");
+            };
+            assert_eq!(message.id, id);
+            assert_eq!(message.timestamp, Some(Timestamp(100)));
+            assert_eq!(&*message.buf, expected);
+        }
+    }
+
+    #[test]
+    async fn test_follow_reopen_equal_occurrences_and_source_truncation() {
+        use stellarator::{
+            struc_con::{Joinable, ThreadBuilder},
+            util::CancelToken,
+        };
+        let (address, source) = setup_test_db().await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("follower");
+        let follower = Arc::new(DB::create(path.clone()).unwrap());
+        let id = impeller::types::msg_id("repeated_occurrences");
+        for _ in 0..600 {
+            source.push_msg(Timestamp(100), id, b"same").unwrap();
+        }
+        let start = |db: Arc<DB>, cancel: CancelToken| {
+            ThreadBuilder::default()
+                .cancel_token(cancel)
+                .stellar(move || {
+                    elodin_db::follow::run_follower(
+                        elodin_db::follow::FollowConfig {
+                            source_addr: address,
+                            reconnect_delay: Duration::from_millis(100),
+                            ..Default::default()
+                        },
+                        db,
+                    )
+                })
+        };
+        let cancel = CancelToken::default();
+        let task = start(follower.clone(), cancel.clone());
+        assert!(wait_for_msg_count(&follower, id, 600, Duration::from_secs(5)).await);
+        cancel.cancel();
+        assert!(task.join().await.unwrap().is_none());
+        follower.flush_all().unwrap();
+        drop(follower);
+
+        source.push_msg(Timestamp(100), id, b"same").unwrap();
+        source.push_msg(Timestamp(100), id, b"different").unwrap();
+        let follower = Arc::new(DB::open(path).unwrap());
+        let task = start(follower.clone(), CancelToken::default());
+        assert!(wait_for_msg_count(&follower, id, 602, Duration::from_secs(5)).await);
+        follower.with_state_mut(|state| {
+            let log = state.get_or_insert_msg_log(id, &follower.path).unwrap();
+            assert_eq!(log.timestamps(), &[Timestamp(100); 602]);
+            for index in 0..601 {
+                assert_eq!(log.get_index(index).unwrap().1.as_ref(), b"same");
+            }
+            assert_eq!(log.get_index(601).unwrap().1.as_ref(), b"different");
+        });
+
+        // An identical prefix after truncation is a different source history.
+        source.truncate_msg_log(id).unwrap();
+        for _ in 0..602 {
+            source.push_msg(Timestamp(100), id, b"same").unwrap();
+        }
+        let result = futures_lite::future::race(task.join(), async {
+            sleep(Duration::from_secs(5)).await;
+            panic!("follower did not report the truncated source");
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Some(Err(Error::FollowHistoryChanged { id: found })) if found == id)
+        );
+        assert_eq!(
+            follower.with_state_mut(|s| s
+                .get_or_insert_msg_log(id, &follower.path)
+                .unwrap()
+                .timestamps()
+                .len()),
+            602
+        );
+    }
+
+    #[test]
+    async fn test_follow_large_message_and_subsequent_message() {
+        let (_, source, _, follower) = setup_follow_pair(1500).await.unwrap();
+        let id = impeller::types::msg_id("large_follow_message");
+        let payload = vec![0xa5; 32 * 1024 * 1024];
+        source.push_msg(Timestamp(100), id, &payload).unwrap();
+        source
+            .push_msg(Timestamp(101), id, b"after large frame")
+            .unwrap();
+        assert!(wait_for_msg_count(&follower, id, 2, Duration::from_secs(30)).await);
+        follower.with_state_mut(|state| {
+            let log = state.get_or_insert_msg_log(id, &follower.path).unwrap();
+            assert!(
+                log.get_index(0).unwrap().1.as_ref() == payload.as_slice(),
+                "large replicated payload differs from the source"
+            );
+            assert_eq!(log.get_index(1).unwrap().1.as_ref(), b"after large frame");
+        });
     }
 
     /// Helper: register a VTable and send typed component samples over an
