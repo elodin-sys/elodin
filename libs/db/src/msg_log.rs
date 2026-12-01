@@ -67,9 +67,21 @@ impl MsgLog {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_inner(path, false)
+    }
+
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_inner(path, true)
+    }
+
+    fn open_inner(path: impl AsRef<Path>, read_only: bool) -> Result<Self, Error> {
         let path = path.as_ref();
-        let timestamps = AppendLog::open(path.join("timestamps"))?;
-        let bufs = BufLog::open(path, DATA_LOG_SEGMENT_LIMIT)?;
+        let timestamps = if read_only {
+            AppendLog::open_read_only(path.join("timestamps"))?
+        } else {
+            AppendLog::open(path.join("timestamps"))?
+        };
+        let bufs = BufLog::open(path, DATA_LOG_SEGMENT_LIMIT, read_only)?;
         let waker = Arc::new(WaitQueue::new());
         let metadata_path = path.join("metadata");
         let metadata = if metadata_path.exists() {
@@ -77,14 +89,18 @@ impl MsgLog {
         } else {
             None
         };
+        let generation_path = path.join("follow_generation");
+        let follow_generation = if read_only {
+            crate::follow_identity::read(&generation_path)?.unwrap_or([0; 16])
+        } else {
+            crate::follow_identity::load_or_create(&generation_path)?
+        };
         let time_series = Self {
             waker,
             timestamps,
             bufs,
             path: path.to_path_buf(),
-            follow_generation: Arc::new(Mutex::new(crate::follow_identity::load_or_create(
-                &path.join("follow_generation"),
-            )?)),
+            follow_generation: Arc::new(Mutex::new(follow_generation)),
             metadata,
         };
         Ok(time_series)
@@ -245,10 +261,15 @@ impl BufLog {
         })
     }
 
-    fn open(path: &Path, segment_limit: u64) -> Result<Self, Error> {
-        let data_logs = Arc::new(DataLogSegment::new(AppendLog::open(data_log_path(
-            path, 0,
-        ))?));
+    fn open(path: &Path, segment_limit: u64, read_only: bool) -> Result<Self, Error> {
+        let open_log = |segment: PathBuf| -> Result<AppendLog<()>, Error> {
+            if read_only {
+                AppendLog::open_read_only(segment)
+            } else {
+                AppendLog::open(segment)
+            }
+        };
+        let data_logs = Arc::new(DataLogSegment::new(open_log(data_log_path(path, 0))?));
         let mut current = data_logs.clone();
         let mut index = 1u32;
         loop {
@@ -256,13 +277,13 @@ impl BufLog {
             if !segment_path.exists() {
                 break;
             }
-            let next = Arc::new(DataLogSegment::new(AppendLog::open(segment_path)?));
+            let next = Arc::new(DataLogSegment::new(open_log(segment_path)?));
             *current.next.lock().unwrap() = Some(next.clone());
             current = next;
             index = index.checked_add(1).ok_or(Error::MapOverflow)?;
         }
         Ok(Self {
-            offsets: AppendLog::open(path.join("offsets"))?,
+            offsets: open_log(path.join("offsets"))?,
             data_logs,
             path: Arc::new(path.to_path_buf()),
             segment_limit,

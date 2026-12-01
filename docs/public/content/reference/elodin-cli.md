@@ -130,6 +130,10 @@ Launch the Elodin editor (default)
 
   Default value: `[::]:2240`
 
+* `--read-only` — Open an existing database directory read-only and reject
+  client writes. Time-series files are mapped read-only. Asset ingest and HTTP
+  asset uploads are disabled. Requires a database directory.
+
 * `--schematic <PATH>` — Open this schematic after connecting. Accepts a
   `.kdl` file or a Python script that defines `build() -> elodin.ui.Schematic`.
   Relative paths are resolved from the current directory, then from a
@@ -144,6 +148,7 @@ Launch the Elodin editor (default)
 elodin editor dbs/apollo --replay
 elodin editor dbs/apollo --schematic schematics/review.kdl
 elodin editor dbs/apollo --schematic assets/schematics/main.py
+elodin editor --read-only dbs/apollo
 ```
 
 ###### **Environment**
@@ -172,6 +177,9 @@ Run an Elodin simulation in headless mode (not available on Windows)
 
 * `--addr <ADDR>` — Address to use when launching a Python simulation or
   serving a database directory. Default: `[::]:2240`.
+
+* `--read-only` — Serve an existing database directory read-only. Same rules as
+  `elodin editor --read-only`.
 
 For campaigns, use `elodin monte-carlo run` (below).
 
