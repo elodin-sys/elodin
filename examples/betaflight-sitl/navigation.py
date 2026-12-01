@@ -16,7 +16,7 @@ from enum import IntEnum
 import numpy as np
 
 from guidance import TrackState
-from vision import GateCandidate
+from vision import FPV_INTRINSICS, FPV_MOUNT, GateCandidate, gate_object_corners
 
 _G = 9.81
 _GRAVITY_L = np.array([0.0, 0.0, -_G], dtype=np.float64)
@@ -66,6 +66,9 @@ class NavParams:
     buffer_s: float = 0.5
     close_range_m: float = 2.0
     max_range_m: float = 40.0
+    # Public inner opening. Reset requires every corner of this square to fall
+    # inside the image; the centre being in frame is not enough.
+    opening_m: float = 2.5
     telemetry_hz: float = 50.0
     normal_vertical_max: float = 0.34
 
@@ -463,7 +466,7 @@ class GateNavigator:
         the innovation.
         """
 
-        delay = max(0.0, self._history[-1][0] - float(sample_time)) if self._history else 0.0
+        delay = self._exposure_delay(sample_time)
         measurement = np.zeros((3, _STATE))
         measurement[:, 0:3] = -np.eye(3)
         measurement[:, 3:6] = delay * np.eye(3)
@@ -486,11 +489,7 @@ class GateNavigator:
     ) -> None:
         candidate, measured, covariance, _sample_position, _relative = located
         self._x[9:12] = measured
-        self._P[9:12, :] = 0.0
-        self._P[:, 9:12] = 0.0
-        self._P[9:12, 9:12] = self._P[0:3, 0:3] + covariance
-        self._P[9:12, 0:3] = self._P[0:3, 0:3]
-        self._P[0:3, 9:12] = self._P[0:3, 0:3]
+        self._assign_gate_from_exposure(candidate.sample_time, covariance)
         self._track = TrackCode.TENTATIVE
         # Age from when the update is applied. The image time can be up to the
         # buffer length earlier, which would mark a new track as already coasting.
@@ -518,14 +517,78 @@ class GateNavigator:
         self._yaw = _wrap(self._yaw + kalman * innovation)
         self._yaw_var = (1.0 - kalman) * self._yaw_var
 
+    def _exposure_delay(self, sample_time: float) -> float:
+        if not self._history:
+            return 0.0
+        return max(0.0, self._history[-1][0] - float(sample_time))
+
+    def _assign_gate_from_exposure(self, sample_time: float, measurement_cov: np.ndarray) -> None:
+        """Set the gate block from ``g = p(image) + noise``.
+
+        The image-time position is the same rewind the vision update uses, so
+        the gate stays correlated with velocity and acceleration error. Zeroing
+        those blocks makes the covariance indefinite once the vehicle is moving.
+        """
+
+        delay = self._exposure_delay(sample_time)
+        position_cov = self._P[0:3, 0:3]
+        velocity_cov = self._P[3:6, 3:6]
+        position_velocity = self._P[0:3, 3:6]
+        velocity_position = self._P[3:6, 0:3]
+        position_bias = self._P[0:3, 6:9]
+        velocity_bias = self._P[3:6, 6:9]
+        gate_position = position_cov - delay * velocity_position
+        gate_velocity = position_velocity - delay * velocity_cov
+        gate_bias = position_bias - delay * velocity_bias
+        gate_var = (
+            position_cov
+            - delay * velocity_position
+            - delay * position_velocity
+            + (delay**2) * velocity_cov
+            + measurement_cov
+        )
+        self._P[9:12, :] = 0.0
+        self._P[:, 9:12] = 0.0
+        self._P[9:12, 9:12] = gate_var
+        self._P[9:12, 0:3] = gate_position
+        self._P[0:3, 9:12] = gate_position.T
+        self._P[9:12, 3:6] = gate_velocity
+        self._P[3:6, 9:12] = gate_velocity.T
+        self._P[9:12, 6:9] = gate_bias
+        self._P[6:9, 9:12] = gate_bias.T
+        self._P = 0.5 * (self._P + self._P.T)
+
     def _predicted_fully_visible(self) -> bool:
+        """True only when the whole inner opening projects inside the image."""
+
         relative = _rotation_body_from_local(self._q) @ (self._x[9:12] - self._x[0:3])
         distance = float(np.linalg.norm(relative))
         if distance < self.params.close_range_m or distance > self.params.max_range_m:
             return False
-        azimuth = math.atan2(float(relative[1]), float(relative[0]))
-        elevation = math.atan2(float(relative[2]), math.hypot(relative[0], relative[1]))
-        return abs(azimuth) < math.radians(40.0) and abs(elevation) < math.radians(25.0)
+        yaw = self._yaw
+        cosine, sine = math.cos(yaw), math.sin(yaw)
+        gate_rotation = np.array(
+            [[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        body_from_local = _rotation_body_from_local(self._q)
+        intrinsics = FPV_INTRINSICS
+        for corner in gate_object_corners(self.params.opening_m):
+            corner_l = self._x[9:12] + gate_rotation @ corner
+            body = body_from_local @ (corner_l - self._x[0:3])
+            camera = FPV_MOUNT.body_to_camera(body, point=True)
+            if float(camera[2]) <= 1e-8:
+                return False
+            pixel_u = intrinsics.fx * float(camera[0]) / float(camera[2]) + intrinsics.cx
+            pixel_v = intrinsics.fy * float(camera[1]) / float(camera[2]) + intrinsics.cy
+            if (
+                pixel_u < 0.0
+                or pixel_v < 0.0
+                or pixel_u > intrinsics.width
+                or pixel_v > intrinsics.height
+            ):
+                return False
+        return True
 
     def _plane_behind(self) -> bool:
         normal = np.array([math.cos(self._yaw), math.sin(self._yaw), 0.0])

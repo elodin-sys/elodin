@@ -264,6 +264,86 @@ def test_rejection_streak_resets_only_when_the_gate_is_in_view():
     ] == []
 
 
+def test_clipped_opening_does_not_replace_the_current_gate():
+    """A centre still inside the old angular window is not a full opening."""
+
+    traj = straight_run(
+        duration_s=7.0,
+        speed_mps=1.2,
+        rest_s=0.5,
+        seed=31,
+        gate_center=(8.0, 2.5, 1.5),
+    )
+    far = GatePose(
+        np.eye(3),
+        np.zeros(3),
+        np.array([18.0, 6.0, 0.0]),
+        np.array([1.0, 0.0, 0.0]),
+        np.array([1.0, 0.0, 0.0]),
+        19.0,
+    )
+    clipped_frames = []
+
+    def spoof(index, stamp, navigator):
+        if stamp < 4.0 or index % 15 != 0 or navigator.estimate(float(stamp)).gate is None:
+            return []
+        relative = navigator.estimate(float(stamp)).relative_body()[:3]
+        distance = float(np.linalg.norm(relative))
+        azimuth = math.atan2(float(relative[1]), float(relative[0]))
+        elevation = math.atan2(float(relative[2]), math.hypot(relative[0], relative[1]))
+        centre_in_old_window = (
+            distance > 2.0
+            and abs(azimuth) < math.radians(40.0)
+            and abs(elevation) < math.radians(25.0)
+        )
+        if not centre_in_old_window or navigator._predicted_fully_visible():
+            return []
+        clipped_frames.append(float(stamp))
+        return [GateCandidate(float(stamp), np.zeros((4, 2)), 0.4, far, 0.2, False)]
+
+    _navigator, estimates = _run(traj, on_pad_s=0.5, extra_candidates=spoof)
+    assert clipped_frames
+    held = [
+        item.gate.center.copy() for item in estimates if abs(item.time - clipped_frames[0]) < _DT
+    ]
+    assert held
+    assert [
+        item
+        for item in estimates
+        if item.time > clipped_frames[0]
+        and (item.gate is None or item.gate.track is TrackCode.EMPTY)
+    ] == []
+    final = estimates[-1]
+    assert final.gate is not None
+    assert np.linalg.norm(final.gate.center - held[0]) < 3.0
+
+
+def test_moving_reacquisition_keeps_a_physical_covariance():
+    traj = straight_run(duration_s=5.0, speed_mps=2.0, rest_s=0.5, seed=32)
+    navigator = GateNavigator()
+    saw_reacquisition = False
+    for index, stamp in enumerate(traj.time):
+        candidate = traj.candidates[index]
+        estimate = navigator.step(
+            float(stamp),
+            traj.gyro[index],
+            traj.specific_force[index],
+            barometer=float(traj.barometer[index]),
+            magnetometer=traj.magnetometer[index],
+            candidates=[] if candidate is None else [candidate],
+            on_pad=float(stamp) <= 0.5,
+            next_gate_index=0 if stamp < 3.0 else 1,
+        )
+        if stamp <= 3.0 or estimate.gate is None or estimate.gate.track is TrackCode.EMPTY:
+            continue
+        if not saw_reacquisition:
+            saw_reacquisition = True
+            assert np.min(np.linalg.eigvalsh(navigator._P)) >= -1e-8
+        if 3.2 < stamp < 3.4:
+            assert abs(float(np.linalg.norm(estimate.velocity)) - 2.0) < 2.0
+    assert saw_reacquisition
+
+
 def test_image_time_updates_are_less_biased_than_arrival_time():
     truth = straight_run(duration_s=5.0, speed_mps=4.0, seed=10, pixel_sigma=0.0)
     delay_s = 0.2
