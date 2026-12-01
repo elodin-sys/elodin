@@ -40,6 +40,11 @@ pub struct Args {
     #[clap(long, default_value = "[::]:2240")]
     addr: SocketAddr,
 
+    /// Open an existing database directory read-only and reject client writes.
+    /// Time-series files are mapped read-only. Asset ingest and HTTP asset uploads are disabled.
+    #[clap(long)]
+    pub read_only: bool,
+
     /// Open this schematic after connecting. Accepts a `.kdl` file or a Python
     /// script that defines `build() -> elodin.ui.Schematic`. Relative paths are
     /// resolved from the current directory, then from a database directory when
@@ -89,6 +94,7 @@ impl Default for Args {
         Self {
             sim: DEFAULT_SIM,
             addr: default_sim_addr(),
+            read_only: false,
             schematic: None,
             kdl: None,
             replay: false,
@@ -360,6 +366,24 @@ impl std::str::FromStr for Simulator {
     }
 }
 
+fn embedded_database(
+    args: &Args,
+    cancel_token: CancelToken,
+) -> miette::Result<Option<super::db::DbServer>> {
+    if args.read_only && !matches!(args.sim, Simulator::Db(_)) {
+        return Err(miette!("--read-only requires an Elodin database directory"));
+    }
+    match &args.sim {
+        Simulator::Db(path) => Ok(Some(super::db::serve(
+            path.clone(),
+            args.addr,
+            args.read_only,
+            cancel_token,
+        )?)),
+        _ => Ok(None),
+    }
+}
+
 impl Cli {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn run_sim(
@@ -474,14 +498,7 @@ impl Cli {
         use_plan_addr(&mut args)?;
 
         let cancel_token = CancelToken::new();
-        let db_server = match &args.sim {
-            Simulator::Db(path) => Some(super::db::serve(
-                path.clone(),
-                args.addr,
-                cancel_token.clone(),
-            )?),
-            _ => None,
-        };
+        let db_server = embedded_database(&args, cancel_token.clone())?;
         let thread = self.run_sim(
             &args,
             rt,
@@ -550,14 +567,7 @@ impl Cli {
         use_plan_addr(&mut args)?;
 
         let cancel_token = CancelToken::new();
-        let db_server = match &args.sim {
-            Simulator::Db(path) => Some(super::db::serve(
-                path.clone(),
-                args.addr,
-                cancel_token.clone(),
-            )?),
-            _ => None,
-        };
+        let db_server = embedded_database(&args, cancel_token.clone())?;
         let thread = self.run_sim(
             &args,
             rt,
@@ -755,6 +765,36 @@ mod tests {
             Simulator::from_str(dir.path().to_str().unwrap()).unwrap(),
             Simulator::Db(dir.path().to_path_buf())
         );
+    }
+
+    #[test]
+    fn parses_read_only_with_a_database_directory() {
+        #[derive(clap::Parser)]
+        struct EditorArgs {
+            #[command(flatten)]
+            args: Args,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("db_state"), []).unwrap();
+        let parsed =
+            EditorArgs::try_parse_from(["elodin", "--read-only", dir.path().to_str().unwrap()])
+                .unwrap();
+        assert!(parsed.args.read_only);
+        assert_eq!(parsed.args.sim, Simulator::Db(dir.path().to_path_buf()));
+    }
+
+    #[test]
+    fn read_only_rejects_a_simulation_file() {
+        let args = Args {
+            sim: Simulator::File(PathBuf::from("main.py")),
+            read_only: true,
+            ..Args::default()
+        };
+        match embedded_database(&args, CancelToken::new()) {
+            Err(error) => assert!(error.to_string().contains("database directory")),
+            Ok(_) => panic!("expected --read-only to reject a simulation file"),
+        }
     }
 
     #[test]
