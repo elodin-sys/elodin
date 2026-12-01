@@ -52,31 +52,30 @@ The Elodin simulation world.
     Load a GLB asset as an Elodin Scene Archetype.
     - `url`: the URL or filepath of the GLB asset
 
-- `sensor_camera(entity, name, width=None, height=None, fov=None, near=0.01, far=1000.0, pos_offset=[0,0,0], rot_offset=[0,0,0], format="rgba", effect="normal", effect_params={}, camera_model=None, lens_hfov=None, create_frustum=False, show_ellipsoids=False, frustums_color=None, projection_color=None, frustums_thickness=0.006, frustums_up_marker="none", frustums_up_marker_overlay=True, fps=None, cinematic=False, ev100=None, bloom=None, environment=None, frustums_face_alpha=0.17647059)` -> None
+- `sensor_camera(entity, name, width, height, fov=None, near=0.01, far=1000.0, pos_offset=[0,0,0], rot_offset=[0,0,0], format="rgba", effect="normal", effect_params={}, lens_hfov=None, create_frustum=False, show_ellipsoids=False, frustums_color=None, projection_color=None, frustums_thickness=0.006, frustums_up_marker="none", frustums_up_marker_overlay=True, fps=30.0, cinematic=False, ev100=None, bloom=None, environment=None, frustums_face_alpha=0.17647059)` -> None
 
     Register a virtual sensor camera on an entity. The headless GPU render-server emits one frame per camera every `1 / fps` µs of simulation time and pushes the bytes back to the database. The simulation reads frames asynchronously with `ctx.read_msg("entity.name", timestamp=...)`.
 
     - `entity` : [elodin.EntityId], the entity the camera is attached to.
     - `name` : `string`, the camera name. Combined with the entity name to form the full identifier (e.g., entity `"drone"` + name `"scene_cam"` → `"drone.scene_cam"`).
-    - `width` : `int | None`, frame width in pixels. Required unless supplied by `camera_model`.
-    - `height` : `int | None`, frame height in pixels. Required unless supplied by `camera_model`.
-    - `fov` : `float | None`, vertical field of view in degrees. Defaults to `90.0` without a model. Mutually exclusive with `lens_hfov`.
+    - `width` : `int`, frame width in pixels.
+    - `height` : `int`, frame height in pixels.
+    - `fov` : `float | None`, vertical field of view in degrees. Defaults to `90.0`. Mutually exclusive with `lens_hfov`.
     - `near` : `float`, near clipping plane, defaults to `0.01`.
     - `far` : `float`, far clipping plane, defaults to `1000.0`.
     - `pos_offset` : `list[float]`, body-frame translation from the entity origin in metres, defaults to `[0, 0, 0]`. Applied first.
     - `rot_offset` : `list[float]`, body-frame rotation as `[roll, pitch, yaw]` in **degrees** (intrinsic X/Y/Z, aerospace convention), defaults to `[0, 0, 0]` (camera looks along body +X with body +Z as up). Applied around the camera's own axes after `pos_offset` and inherits the entity's attitude — when the host banks, the camera image banks with it.
     - `format` : `string`, `"rgba"` (RGBA8), `"gray8"` (luma), or `"h264"` (Annex-B encoded in the render server). `h264` uses a GPU encoder when available (`h264_nvenc`, `h264_videotoolbox`) and OpenH264 otherwise. Override with `ELODIN_H264_ENCODER=cpu|auto|<ffmpeg-name>`. Defaults to `"rgba"`.
     - `effect` : `string`, final GPU sensor-output effect: `"normal"`, `"thermal"`, `"night_vision"`, `"depth"`, or `"lwir"`. Defaults to `"normal"`. `"depth"` uses real linearized camera depth.
-    - `effect_params` : `dict`, effect-specific nested parameters. LWIR supports `palette`, `agc`, `dde`, `mtf_blur_px`, detector noise, scene temperatures, atmospheric transmission, and `sky_offset_dn` (cosmetic sky black level). Auto AGC adapts from the scene temperature statistics with sky masked out and freezes on sky-only views.
-    - `camera_model` : `string | None`, calibrated camera preset. `"boson640p"` supplies 640×512, 60 Hz, the Boson+ detector defaults, and an 18° horizontal lens.
+    - `effect_params` : `dict`, every look value of the effect; Elodin supplies no defaults. A missing, unknown, or out-of-range key raises `ValueError` naming each offending key. See [sensor effect parameters](#sensor-effect-parameters).
     - `lens_hfov` : `float | None`, physical horizontal field of view in degrees. Converted to vertical `fov` using the resolved image aspect ratio. Mutually exclusive with `fov`.
     - `create_frustum` : `bool`, draw this camera's 3D frustum in schematic viewports that enable `show_frustums`. Defaults to `False`.
     - `frustums_color` : three- or four-element normalized RGB(A) list for the frustum edges.
     - `projection_color` : three- or four-element normalized RGB(A) list for the separate 2D far-plane projection overlay.
     - `show_ellipsoids` : `bool`, render ellipsoid debug objects in this sensor camera. Defaults to `False`.
-    - `fps` : `float | None`, target rendering rate in frames per second of sim time. The renderer treats this as a target — if the GPU cannot sustain it (e.g., several high-resolution cameras), frames are spaced further apart in sim time but the simulation never blocks. Defaults to the camera-model rate, or `30.0` without a model.
+    - `fps` : `float | None`, target rendering rate in frames per second of sim time. The renderer treats this as a target — if the GPU cannot sustain it (e.g., several high-resolution cameras), frames are spaced further apart in sim time but the simulation never blocks. Defaults to `30.0`.
     - `cinematic` : `bool`, same meaning as KDL `viewport cinematic=#true`. When true, the sibling render-server loads the cinematic Earth stack for this camera. Defaults to `False`.
-    - `ev100` : `float | None`, camera exposure. With `cinematic=True` the default is `13.5`. Requires `cinematic=True`.
+    - `ev100` : `float | None`, camera exposure. With `cinematic=True` the default is `13.5`. Required with `effect="lwir"`, where it sets the exposure of the scene pass the pseudo-temperature is derived from; otherwise requires `cinematic=True`.
     - `bloom` : `dict | None`, viewport bloom settings (`preset`, `intensity`, `threshold`, `threshold_softness`). `None` with `cinematic=True` uses the cinematic preset. Requires `cinematic=True`.
     - `environment` : `dict | None`, schematic `environment { }` (`sun`, `ambient_scale`, `sky_color`, `atmosphere`, `earth`). `earth` may be `True` for the house look. Omitted with `cinematic=True` implies Earth, a 100 klx sun, and ambient `0.05`. Requires `cinematic=True`.
     - `frustums_face_alpha` : `float`, opacity of the filled 3D frustum volume from `0.0` to `1.0`, independent of edge and 2D-projection alpha. Defaults to the historical `45/255` (`0.17647059`).
@@ -97,18 +96,10 @@ The Elodin simulation world.
     - `emissivity` : `float`, value from `0.0` to `1.0`. Defaults to `1.0`.
 
     ```python
+    from boson640p import BOSON_640P  # examples/rc-jet/boson640p.py
+
     world.thermal_tag(target_drone, temperature_c=18.0, emissivity=0.92)
-    world.sensor_camera(
-        entity=aircraft,
-        name="ir_cam",
-        camera_model="boson640p",
-        lens_hfov=18.0,
-        effect="lwir",
-        effect_params={
-            "palette": "white_hot",
-            "agc": {"mode": "auto", "low": 0.01, "high": 0.99},
-        },
-    )
+    world.sensor_camera(entity=aircraft, name="ir_cam", **BOSON_640P)
     ```
 
 - `run(system, simulation_rate, generate_real_time, telemetry_rate, default_playback_speed, max_ticks, optimize, is_canceled, pre_step, post_step, db_path, interactive, start_timestamp, log_level, backend, on_receipt, workers, pre_commit, timing, synchronous_commits, determinism_trace)` -> None
@@ -193,6 +184,37 @@ The Elodin simulation world.
 - `replay_pre_commit(trace, pre_commit, live=False)` -> `dict`
 
     Run `pre_commit`, the same list of hooks as the run that recorded the witness file `trace`, on the rows it kept exactly, without the systems, recipes or DB, and compare what each hook writes with the recording. Uses the witness last prepared on this world. Before each hook, the world holds the rows that hook saw in the run, and its external channels hold the recorded bytes unless `live`. Hooks whose stage the witness leaves out are not run. Stops at the first mismatch. Returns `ticks` replayed, `skipped_ticks` that kept only digests, `records` and `bytes` compared, and `first_mismatch` or `None`.
+
+### Sensor effect parameters
+
+`sensor_camera(effect_params=...)` must state every key of its effect, so each sensor module's characterization lives in the simulation. Keep one profile dict per module and splat it, as [examples/rc-jet/boson640p.py](https://github.com/elodin-sys/elodin/blob/main/examples/rc-jet/boson640p.py) (Boson+ 640) and the Falcon 9 `IR_CAM_EFFECT_PARAMS` do. `normal` and `depth` take no keys. `thermal` takes `palette`, `contrast` (`0..=100`) and `noise_sigma` (`0..=1`); `night_vision` takes `gain` (`0..=100`) and `noise_sigma` (`0..=1`).
+
+`lwir` also requires the camera's `ev100` (`-10..=30`). Temperatures are in °C within `-100..=3000`; DN are 8-bit output counts.
+
+| Key | Range | Meaning |
+|---|---|---|
+| `palette` | `white_hot`, `black_hot`, `ironbow` | Output palette |
+| `t_air_c`, `t_sky_zenith_c` | °C | Air and horizon-haze temperature; cold zenith sky |
+| `t_base_c`, `sun_gain` | °C, `0..=1000` | Surface temperature is `t_base_c + sun_gain * (2 * luminance - 1)` |
+| `transmission_km` | `0.001..=1000` | Atmospheric e-folding distance toward `t_air_c` |
+| `clutter_sigma_c` | `0..=50` | RMS of world-anchored terrain temperature detail; `0` disables it |
+| `clutter_scale_m`, `clutter_gain`, `clutter_octaves` | `0.01..=10000`, `0..=1`, integer `1..=8` | Coarsest clutter wavelength, amplitude ratio per halving, octave count. Octaves finer than the pixel footprint fade out |
+| `dde` | `0..=8` | Digital detail enhancement gain |
+| `mtf_blur_px` | `0..=1` | Optical blur, as a weight toward the 4-neighbour mean |
+| `vignette` | `0..=1` | Edge darkening |
+| `sky_offset_dn` | `0..=32` | Cosmetic black level on untagged sky |
+| `temporal_noise_sigma_dn`, `column_fpn_sigma_dn` | `0..=64` | Per-frame noise; fixed column pattern |
+| `dead_pixel_ppm` | `0..=1000000` | Stuck pixels per million |
+| `agc.mode` | `auto`, `manual` | `manual` holds `min_c`..`max_c` at `gamma`; `auto` starts there and adapts |
+| `agc.min_c`, `agc.max_c`, `agc.gamma` | °C, °C, `0.1..=10` | Display window and transfer gamma |
+| `agc.low`, `agc.high` | `0..=1` | Histogram percentiles mapped to the window edges |
+| `agc.target_median`, `agc.hot_tail_median` | `0.05..=0.95` | Output median target; target once the clipped hot tail fills the excluded percentile |
+| `agc.smoothing` | `0..=0.999` | Weight kept from the previous window at each update |
+| `agc.min_span_c`, `agc.max_span_c` | `0.001..=3100` | Window span limits |
+| `agc.gamma_range` | `[low, high]` within `0.1..=10` | Adaptive gamma limits |
+| `agc.min_ground_fraction` | `0..=1` | Below this non-sky fraction the window holds |
+| `agc.stats_range_c` | `[low, high]` °C | Range of the 8-bit statistics map; narrower gives finer bins |
+| `agc.update_hz` | `0.01..=1000` | Statistics readback rate |
 
 ### Backend Selection
 

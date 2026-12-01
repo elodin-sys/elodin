@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use crate::object_3d::create_object_3d_entity;
 use crate::plugins::thruster_particles::{ThrusterParticleDiagnostics, ThrusterParticlesPlugin};
 use crate::sensor_camera::{
-    HeadlessMode, SensorCameraConfigs, SensorCameraPlugin, SensorCameraRenderMetrics,
+    HeadlessMode, SensorCamera, SensorCameraConfigs, SensorCameraPlugin, SensorCameraRenderMetrics,
     SensorCamerasSpawned, SensorReadbackStatus, TEMP_MAP_SUFFIX, set_cameras_active,
     set_readback_armed, update_auto_agc,
 };
@@ -48,7 +48,7 @@ use impeller_bevy::{CommandsExt, ConnectionAddr, MsgPacketTx, PacketTx};
 use impeller_kdl::FromKdl;
 use impeller_wkt::{
     CurrentTimestamp, DbConfig, DumpMetadata, GetTimeSeriesPredecessor, LastUpdated, MsgMetadata,
-    SchematicElem, SetMsgMetadata, opaque_bytes_msg_schema,
+    SchematicElem, SensorEffect, SensorPalette, SetMsgMetadata, opaque_bytes_msg_schema,
 };
 
 const SENSOR_CAMERA_CONFIG_WARMUP_CYCLES: usize = 600;
@@ -1033,19 +1033,25 @@ fn dispatch_sensor_frames(
 ) -> Vec<(String, Timestamp, Vec<u8>)> {
     let configs = app.world().resource::<SensorCameraConfigs>();
     let msg_tx = app.world().get_resource::<MsgPacketTx>().cloned();
+    let mut effects = app.world().try_query::<(&SensorCamera, &SensorEffect)>();
     frames
         .into_iter()
         .filter_map(|(camera_name, timestamp, bytes)| {
-            let Some(config) = configs
+            let Some((config_index, config)) = configs
                 .0
                 .iter()
-                .find(|config| config.camera_name == camera_name)
+                .enumerate()
+                .find(|(_, config)| config.camera_name == camera_name)
             else {
                 return Some((camera_name, timestamp, bytes));
             };
             if config.format == "gray8" {
-                let monochrome_lwir = config.effect == "lwir"
-                    && config.effect_param_str(&["palette"], "white_hot") != "ironbow";
+                let monochrome_lwir = effects.as_mut().is_some_and(|effects| {
+                    effects.iter(app.world()).any(|(camera, effect)| {
+                        camera.config_index == config_index
+                            && matches!(effect, SensorEffect::Lwir(lwir) if lwir.palette != SensorPalette::Ironbow)
+                    })
+                });
                 return match rgba_to_gray8(&bytes, config.width, config.height, monochrome_lwir) {
                     Ok(gray) => Some((camera_name, timestamp, gray)),
                     Err(err) => {
