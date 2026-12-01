@@ -193,6 +193,7 @@ Prefer Bevy's native window screenshot path over OS screen capture. It captures 
 | Exit after write | `ELODIN_SCREENSHOT_EXIT=1` (required for bounded runs) |
 | Sim time | `ELODIN_SCREENSHOT_TIME` (seconds after the recording's first sample; holds the playhead there, paused; the delay is then settle time) |
 | Tab | `ELODIN_SCREENSHOT_TAB` (a named split's title; warns at capture when no tab has it) |
+| Sequence | `ELODIN_SCREENSHOT_SEQUENCE=/abs/path/schedule.json` (replaces `ELODIN_SCREENSHOT`; `{"captures":[{"time_s":5.5,"path":"/abs/out.png","tab":"Main View"}]}` with strictly increasing times; plays forward once, pausing only to write each PNG, so particle trails carry between captures; each capture waits until the recording reaches `time_s`, and exits with an error if the recording stops advancing for 30 s short of it) |
 
 The plugin queues `Screenshot::primary_window()`, waits until the PNG is non-empty on disk (async GPU readback), then sends `AppExit::Success` when exit is requested. Do **not** kill the process on a timer alone — that tears down the render thread mid-readback and yields a missing/empty PNG.
 

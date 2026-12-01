@@ -303,11 +303,15 @@ They travel with the recording and display place names, roads and airport surfac
 Use **Overlays on/off** in the viewport to toggle them; the button's tooltip links
 to their sources. These overlays are independent of the terrain provider.
 
-The **Infrared** pane follows the booster beside the color Chase view. It renders
-the scene locally, including in WebGL browsers; its particles need desktop or
-WebGPU. This is a grayscale IR-style visualization, not a calibrated
-plume-temperature measurement. The DB stores
-the camera configuration; this preview does not add recorded video frames.
+The **Infrared** pane follows the booster beside the color Chase view. It is an
+LWIR sensor camera rendered locally, including in WebGL browsers; its particles
+need desktop or WebGPU. The Merlin plume and the exhaust, pad and landing smoke
+carry apparent-temperature `thermal` profiles: the plume saturates, while the
+smoke reads cooler than the plume but warmer than the booster. Auto AGC fits the
+rest of the scene. Every sensor value (scene temperatures, detector, AGC) is in
+`IR_CAM_EFFECT_PARAMS` in `sim.py`; terrain clutter is off. This is not a
+calibrated plume-temperature measurement. The DB stores the camera
+configuration; this preview does not add recorded video frames.
 
 ```text
 examples/falcon9/

@@ -1229,6 +1229,13 @@ Video is stored in Elodin DB as **message logs**: each frame is a timestamped bi
 
 For H.264 streams, resolution and frame rate are read from the SPS in the first keyframe and no re-encoding is done. For `sensor_camera` streams, resolution and frame rate come from the camera metadata and raw RGBA frames are encoded during export. Output files use fast-start layout for web and player compatibility.
 
+The output directory also contains `video-timestamps.json`. Its
+`ElodinVideoTimestampManifestV1` records the exact database timestamp of every
+frame actually written to each MP4 (`frame_timestamps_us`), together with the
+source frame count and any skipped leading, malformed, or missing frames. This
+sidecar is the authoritative way to preserve absolute database time because MP4
+playback timestamps are normalized to the beginning of each exported file.
+
 ###### **Example**
 
 ```bash
