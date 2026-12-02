@@ -299,6 +299,133 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn read_video_at_returns_selected_timestamp_and_payload() {
+        pyo3::prepare_freethreaded_python();
+        let clip = super::video_fixture::import_clip();
+        let ctx = StepContext::new(
+            clip.db.clone(),
+            Arc::new(AtomicU64::new(0)),
+            Timestamp(clip.first),
+            0,
+            Timestamp(clip.first),
+            None,
+            Default::default(),
+            new_video_readers(),
+        );
+        Python::with_gil(|py| {
+            assert!(
+                ctx.read_video_at(py, clip.name, clip.first - 1, "rgba")
+                    .unwrap()
+                    .is_none()
+            );
+            let (timestamp, rgba) = ctx
+                .read_video_at(py, clip.name, clip.first + 1, "rgba")
+                .unwrap()
+                .unwrap();
+            assert_eq!(timestamp, clip.first);
+            assert_eq!(
+                rgba.call_method0("__len__")
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                clip.width * clip.height * 4
+            );
+            let (_, annexb) = ctx
+                .read_video_at(py, clip.name, clip.first, "annexb")
+                .unwrap()
+                .unwrap();
+            let annexb = annexb
+                .call_method0("tolist")
+                .unwrap()
+                .extract::<Vec<u8>>()
+                .unwrap();
+            assert_eq!(&annexb[..4], &[0, 0, 0, 1]);
+            let err = ctx
+                .read_video_at(py, clip.name, clip.first, "png")
+                .unwrap_err();
+            assert!(PyErr::from(err).is_instance_of::<pyo3::exceptions::PyValueError>(py));
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod video_fixture {
+    use std::sync::Arc;
+
+    use elodin_db::DB;
+    use impeller::types::Timestamp;
+    use muxide::api::{MuxerBuilder, VideoCodec};
+    use openh264::OpenH264API;
+    use openh264::encoder::{Encoder, EncoderConfig, FrameRate, IntraFramePeriod, SpsPpsStrategy};
+    use openh264::formats::{RgbaSliceU8, YUVBuffer};
+
+    pub(crate) struct ImportedClip {
+        pub db: Arc<DB>,
+        pub name: &'static str,
+        pub first: i64,
+        pub width: usize,
+        pub height: usize,
+        _dir: tempfile::TempDir,
+    }
+
+    pub(crate) fn import_clip() -> ImportedClip {
+        const WIDTH: usize = 64;
+        const HEIGHT: usize = 48;
+        const FRAMES: usize = 4;
+        let dir = tempfile::tempdir().unwrap();
+        let clip_path = dir.path().join("cam.mp4");
+        let db_path = dir.path().join("db");
+        let config = EncoderConfig::new()
+            .skip_frames(false)
+            .max_frame_rate(FrameRate::from_hz(25.0))
+            .sps_pps_strategy(SpsPpsStrategy::ConstantId)
+            .intra_frame_period(IntraFramePeriod::from_num_frames(10));
+        let mut encoder =
+            Encoder::with_api_config(OpenH264API::from_source(), config).expect("openh264 init");
+        let mut muxer = MuxerBuilder::new(std::fs::File::create(&clip_path).unwrap())
+            .video(VideoCodec::H264, WIDTH as u32, HEIGHT as u32, 25.0)
+            .build()
+            .expect("muxer");
+        for step in 0..FRAMES {
+            let frame: Vec<u8> = (0..WIDTH * HEIGHT)
+                .flat_map(|pixel| [pixel as u8, (step * 40) as u8, 128, 255])
+                .collect();
+            let encoded = encoder
+                .encode(&YUVBuffer::from_rgb_source(RgbaSliceU8::new(
+                    &frame,
+                    (WIDTH, HEIGHT),
+                )))
+                .expect("encode")
+                .to_vec();
+            muxer
+                .write_video(step as f64 / 25.0, &encoded, step == 0)
+                .expect("write_video");
+        }
+        muxer.finish().expect("finish");
+
+        let first = 1_000_000;
+        let db = DB::create(db_path.clone()).unwrap();
+        db.set_earliest_timestamp(Timestamp(first)).unwrap();
+        drop(db);
+        elodin_db::import_video::run(
+            db_path.clone(),
+            clip_path,
+            Some("cam".to_string()),
+            None,
+            None,
+        )
+        .expect("import");
+        ImportedClip {
+            db: Arc::new(DB::open(db_path).unwrap()),
+            name: "cam",
+            first,
+            width: WIDTH,
+            height: HEIGHT,
+            _dir: dir,
+        }
+    }
 }
 
 #[pymethods]

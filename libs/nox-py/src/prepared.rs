@@ -963,4 +963,19 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn video_history_selects_exact_or_at_or_before() {
+        let clip = crate::step_context::video_fixture::import_clip();
+        let history = HistoryHandle::video(clip.name, elodin_db::video_frames::VideoFormat::AnnexB);
+        let select = |at, selection| history.select(&clip.db, Timestamp(at), selection).unwrap();
+
+        assert_eq!(select(clip.first - 1, Selection::AtOrBefore), None);
+        let exact = select(clip.first, Selection::Exact).unwrap();
+        assert_eq!(exact.0, Timestamp(clip.first));
+        assert_eq!(&exact.1[..4], &[0, 0, 0, 1]);
+        assert_eq!(select(clip.first + 1, Selection::Exact), None);
+        let held = select(clip.first + 1, Selection::AtOrBefore).unwrap();
+        assert_eq!(held.0, Timestamp(clip.first));
+    }
 }
