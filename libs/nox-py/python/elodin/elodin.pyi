@@ -313,6 +313,19 @@ class StepContext:
     def read_msg_latest(self, msg_name: str) -> Optional[Tuple[int, Any]]:
         """Return the latest message timestamp and NumPy ``uint8`` payload."""
         ...
+    def read_video_at(
+        self,
+        name: str,
+        timestamp: int,
+        format: Literal["rgba", "annexb"] = "rgba",
+    ) -> Optional[Tuple[int, Any]]:
+        """The imported MP4 frame at or before ``timestamp``, and that frame's timestamp.
+
+        ``format="rgba"`` is decoded pixels (``height * width * 4``). ``format="annexb"``
+        is one H.264 access unit. Returns ``None`` before the first frame and at the
+        ``-1`` sample that ends the clip. Sensor-camera logs stay on ``read_msg_at``.
+        """
+        ...
     def stop_recipes(self) -> None:
         """Gracefully terminate all s10-managed recipes (external processes).
 
@@ -486,6 +499,11 @@ class WorldBuilder:
         ...
     def prepare_message_history(self, name: str) -> HistoryHandle:
         """The committed history of the message log `name`, for `WorldStepContext.read_at`."""
+        ...
+    def prepare_video_history(
+        self, name: str, format: Literal["rgba", "annexb"] = "rgba"
+    ) -> HistoryHandle:
+        """The imported MP4 indexed by component `name`, for `WorldStepContext.read_at`."""
         ...
     def prepare_timestamped_writer(self, fields: dict[str, str]) -> TimestampedWriter:
         """Components that `WorldStepContext.defer_write` appends to: `fields` maps each value's

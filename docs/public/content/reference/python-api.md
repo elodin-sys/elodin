@@ -173,6 +173,10 @@ The Elodin simulation world.
 
     The same for the message log `name` (e.g. `"drone.scene_cam"`), which may not exist yet when it is prepared.
 
+- `prepare_video_history(name, format="rgba")` -> `elodin.HistoryHandle`
+
+    The imported MP4 indexed by component `name`, for `WorldStepContext.read_at`. `format` is `"rgba"` or `"annexb"`, with the same meaning as `StepContext.read_video_at`. `exact` matches that frame's timestamp; `at_or_before` holds the previous frame.
+
 - `prepare_timestamped_writer(fields)` -> `elodin.TimestampedWriter`
 
     Resolve once the components that `WorldStepContext.defer_write` appends to: `fields` maps each value's key to an `entity.component` pair, which must be marked `external_control` so the simulation never writes it.
@@ -382,6 +386,16 @@ Context object passed to `pre_step` and `post_step` callbacks, providing direct 
     {% alert(kind="notice") %}
     Use `timestamp=ctx.timestamp - latency_us` to read a sensor camera frame as it would have appeared `latency_us` µs ago. This is how you model camera latency in flight-software-in-the-loop simulations.
     {% end %}
+
+- `read_video_at(name, timestamp, format="rgba")` -> `tuple[int, numpy.ndarray] | None`
+
+    Read one frame of an MP4 imported with `elodin-db import-video`. The return is the same shape as `read_msg_at`: the selected frame's timestamp and a flat `uint8` array. The frame is the one at or before `timestamp`. A time before the first frame, or at the `-1` sample that ends the clip, returns `None`.
+
+    - `name` : `string`, the component name passed to `--name` (e.g., `"ball.cam"`).
+    - `timestamp` : `int`, microseconds since epoch.
+    - `format` : `"rgba"` (decoded pixels, `height * width * 4`) or `"annexb"` (one H.264 access unit; keyframes start with SPS and PPS).
+
+    A sensor camera's message log is unchanged: keep using `read_msg` and `read_msg_at` for those frames.
 
 - `truncate()` -> None
 
