@@ -408,8 +408,9 @@ impl WorldBuilder {
                 let new_id = name
                     .without_boundaries(&convert_case::Boundary::digits())
                     .to_case(convert_case::Case::Snake);
-                eprintln!("convert name {:?} to ID {:?}", name, new_id);
-                info!("convert name {:?} to ID {:?}", &name, &new_id);
+                if name != &new_id {
+                    info!("convert name {:?} to ID {:?}", &name, &new_id);
+                }
                 Some(new_id)
             }
             (_, Some(id)) => Some(id),
