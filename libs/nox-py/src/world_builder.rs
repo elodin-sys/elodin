@@ -528,6 +528,25 @@ impl WorldBuilder {
         HistoryHandle::message(name)
     }
 
+    /// The imported MP4 indexed by component `name`, for `WorldStepContext.read_at`.
+    ///
+    /// `format` is `"rgba"` (decoded pixels, the default) or `"annexb"`.
+    #[pyo3(signature = (name, format="rgba"))]
+    fn prepare_video_history(&mut self, name: &str, format: &str) -> PyResult<HistoryHandle> {
+        let format = match format {
+            "rgba" => elodin_db::video_frames::VideoFormat::Rgba,
+            "annexb" => elodin_db::video_frames::VideoFormat::AnnexB,
+            other => {
+                self.validation_failures += 1;
+                return Err(PyValueError::new_err(format!(
+                    "video format must be \"rgba\" or \"annexb\", got {other:?}"
+                )));
+            }
+        };
+        self.uses_history = true;
+        Ok(HistoryHandle::video(name, format))
+    }
+
     /// Components that `WorldStepContext.defer_write` appends to: `fields` maps each value's key
     /// to an `entity.component` pair marked `external_control`.
     fn prepare_timestamped_writer(
