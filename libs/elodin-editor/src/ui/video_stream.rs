@@ -386,14 +386,18 @@ impl VideoFrameCache {
     }
 
     /// Check whether raw data exists within `threshold_us` of `target`.
+    ///
+    /// `abs_diff` because an asset playhead with no frame is `i64::MIN`, and
+    /// subtracting that from a media timestamp overflows.
     pub fn has_raw_data_near(&self, target: Timestamp, threshold_us: i64) -> bool {
+        let threshold_us = threshold_us as u64;
         if let Some((t, _)) = self.raw_frames.range(..=target).next_back()
-            && (target.0 - t.0).abs() <= threshold_us
+            && target.0.abs_diff(t.0) <= threshold_us
         {
             return true;
         }
         if let Some((t, _)) = self.raw_frames.range(target..).next()
-            && (t.0 - target.0).abs() <= threshold_us
+            && t.0.abs_diff(target.0) <= threshold_us
         {
             return true;
         }
@@ -605,8 +609,8 @@ impl VideoFrameCache {
             let last_ts = self.decoded_frames.keys().next_back().map(|t| t.0);
             match (first_ts, last_ts) {
                 (Some(first), Some(last)) => {
-                    let dist_first = (pivot - first).abs();
-                    let dist_last = (pivot - last).abs();
+                    let dist_first = pivot.abs_diff(first);
+                    let dist_last = pivot.abs_diff(last);
                     if dist_last >= dist_first {
                         self.decoded_frames.pop_last();
                     } else {
@@ -1341,13 +1345,13 @@ struct WasmSeekQuery {
 fn wasm_seek_decision(query: &WasmSeekQuery) -> WasmSeekDecision {
     let decoder_near = query
         .last_decoded_us
-        .is_some_and(|last| (query.current_us - last).abs() < DECODER_NEAR_THRESHOLD_US);
+        .is_some_and(|last| query.current_us.abs_diff(last) < DECODER_NEAR_THRESHOLD_US as u64);
     let is_sequential = query.last_decoded_us.is_some_and(|last| {
         query.current_us >= last && query.current_us - last < DECODER_NEAR_THRESHOLD_US
     });
     let at_playhead = query
         .last_presented_us
-        .is_some_and(|pts| (query.current_us - pts).abs() <= NO_DATA_THRESHOLD_US);
+        .is_some_and(|pts| query.current_us.abs_diff(pts) <= NO_DATA_THRESHOLD_US as u64);
     let seek_stale = query.seeking
         && query
             .seek_age_secs
@@ -1620,19 +1624,19 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                             }
 
                             if let Some((ts, img)) = cache.decoded_at_or_before(current_ts)
-                                && ((current_ts.0 - ts.0).abs() <= NO_DATA_THRESHOLD_US
+                                && (current_ts.0.abs_diff(ts.0) <= NO_DATA_THRESHOLD_US as u64
                                     || (current_ts.0 >= ts.0
                                         && current_ts.0 - ts.0 <= LIVE_HOLD_THRESHOLD_US))
                             {
                                 stream.current_frame = Some(img.clone());
                             } else if let Some((ts, img)) = cache.decoded_at_or_after(current_ts)
-                                && (ts.0 - current_ts.0).abs() <= NO_DATA_THRESHOLD_US
+                                && ts.0.abs_diff(current_ts.0) <= NO_DATA_THRESHOLD_US as u64
                             {
                                 stream.current_frame = Some(img.clone());
                             }
 
                             let decoder_near = if let Some(last) = cache.last_decoded_ts {
-                                (current_ts.0 - last.0).abs() < DECODER_NEAR_THRESHOLD_US
+                                current_ts.0.abs_diff(last.0) < DECODER_NEAR_THRESHOLD_US as u64
                             } else {
                                 false
                             };
@@ -2131,6 +2135,7 @@ mod tests {
         assert!(cache.has_video_at(Timestamp(2_500_000)));
         assert!(!cache.has_video_at(Timestamp(4_000_000)));
         assert!(!cache.has_video_at(Timestamp(0)));
+        assert!(!cache.has_video_at(Timestamp(i64::MIN)));
     }
 
     #[test]
@@ -2304,6 +2309,17 @@ mod tests {
             seek_wanted_us: None,
             can_seek: true,
         }
+    }
+
+    #[test]
+    fn seek_decision_accepts_the_no_frame_playhead() {
+        let decision = wasm_seek_decision(&WasmSeekQuery {
+            current_us: i64::MIN,
+            last_decoded_us: Some(0),
+            last_presented_us: Some(0),
+            ..seek_query()
+        });
+        assert_eq!(decision, WasmSeekDecision::Seek { stale: false });
     }
 
     #[test]
