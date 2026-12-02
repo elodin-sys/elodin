@@ -1419,7 +1419,7 @@ batch and partitions in the witness's labels.</p>
 <p>Default value: <code>info</code></p>
 </li>
 <li>
-<p><code>--start-timestamp &lt;TIMESTAMP&gt;</code> — Start timestamp in microseconds</p>
+<p><code>--start-timestamp &lt;TIMESTAMP&gt;</code> — Absolute timestamp since the Unix epoch, for example <code>1764547200s</code> or <code>1764547200000000us</code> (<code>µs</code> is the same as <code>us</code>, and <code>ms</code> and <code>ns</code> are accepted). A bare number is microseconds.</p>
 </li>
 <li>
 <p><code>--config &lt;PATH&gt;</code> — Path to a Lua configuration file to run on startup</p>
@@ -2077,7 +2077,7 @@ playback timestamps are normalized to the beginning of each exported file.</p>
 <ul>
 <li><code>--name &lt;NAME&gt;</code> — Component name for the video, and the name the panel uses. Defaults to the file name without its extension. Must be a single path segment.</li>
 <li><code>--offset &lt;DURATION&gt;</code> — Time from the database's playback start to the first frame, for example <code>5s</code>, <code>1500ms</code>, or <code>5000000us</code> (<code>µs</code> is the same as <code>us</code>, and <code>ns</code> is nanoseconds). A bare number is microseconds and prints a warning. The playback start is the recorded start time, or the first sample when none was recorded. Default: <code>0</code>.</li>
-<li><code>--start-timestamp &lt;START_TIMESTAMP&gt;</code> — Absolute timestamp in microseconds for the first frame, for example a value copied with the editor TIME field's <strong>µs</strong> button. Conflicts with <code>--offset</code>.</li>
+<li><code>--start-timestamp &lt;TIMESTAMP&gt;</code> — Absolute timestamp of the first frame since the Unix epoch, for example <code>1764547200s</code> or <code>1764547200000000us</code> (<code>µs</code> is the same as <code>us</code>, and <code>ms</code> and <code>ns</code> are accepted). A bare number is microseconds, for example a value copied with the editor TIME field's <strong>µs</strong> button. Conflicts with <code>--offset</code>.</li>
 </ul>
 <p>Later frames keep their spacing from the file, so frame <code>i</code> lands at the first frame's timestamp plus its presentation time. The stored value is the sample index, not the frame bytes.</p>
 <h6 id="requirements"><strong>Requirements</strong></h6>
@@ -2101,7 +2101,7 @@ playback timestamps are normalized to the beginning of each exported file.</p>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin-db</span><span style="color: light-dark(#2AA198, #2AA198);"> import-video</span><span style="color: light-dark(#2AA198, #2AA198);"> ./flight-db</span><span style="color: light-dark(#2AA198, #2AA198);"> flight.mp4</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-name</span><span style="color: light-dark(#2AA198, #2AA198);"> drone.fpv</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-offset</span><span style="color: light-dark(#2AA198, #2AA198);"> 5s</span></span>
 <span class="giallo-l"></span>
 <span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> First frame at an absolute timestamp copied from the editor</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin-db</span><span style="color: light-dark(#2AA198, #2AA198);"> import-video</span><span style="color: light-dark(#2AA198, #2AA198);"> ./flight-db</span><span style="color: light-dark(#2AA198, #2AA198);"> flight.mp4</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-name</span><span style="color: light-dark(#2AA198, #2AA198);"> drone.fpv</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-start-timestamp</span><span style="color: light-dark(#D33682, #D33682);"> 1764547200000000</span></span></code></pre>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin-db</span><span style="color: light-dark(#2AA198, #2AA198);"> import-video</span><span style="color: light-dark(#2AA198, #2AA198);"> ./flight-db</span><span style="color: light-dark(#2AA198, #2AA198);"> flight.mp4</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-name</span><span style="color: light-dark(#2AA198, #2AA198);"> drone.fpv</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-start-timestamp</span><span style="color: light-dark(#2AA198, #2AA198);"> 1764547200s</span></span></code></pre>
                   
 <div class="footer-line-padding"></div>
 <div class="footer-line"></div>
