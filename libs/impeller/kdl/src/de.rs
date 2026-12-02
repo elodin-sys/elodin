@@ -2006,6 +2006,16 @@ fn parse_thruster(node: &KdlNode, src: &str) -> Result<Thruster, KdlSchematicErr
         })
         .map(|child| parse_thruster_light(child, src))
         .transpose()?;
+    let thermal = node
+        .children()
+        .and_then(|children| {
+            children
+                .nodes()
+                .iter()
+                .find(|child| child.name().value() == "thermal")
+        })
+        .map(|child| parse_thruster_thermal(child, src))
+        .transpose()?;
 
     // Repeated `effect "path"` child nodes: stacked layers rendered from the
     // same emitter (e.g. a camera-facing halo over a streaked core).
@@ -2053,6 +2063,46 @@ fn parse_thruster(node: &KdlNode, src: &str) -> Result<Thruster, KdlSchematicErr
             .unwrap_or_else(Thruster::default_cutoff),
         scale,
         light,
+        thermal,
+    })
+}
+
+fn parse_thruster_thermal(node: &KdlNode, src: &str) -> Result<ThrusterThermal, KdlSchematicError> {
+    let numeric_prop = |name: &str| -> Result<Option<f32>, KdlSchematicError> {
+        let Some(entry) = node.entry(name) else {
+            return Ok(None);
+        };
+        entry
+            .value()
+            .as_float()
+            .or_else(|| entry.value().as_integer().map(|value| value as f64))
+            .map(|value| Some(value as f32))
+            .ok_or_else(|| KdlSchematicError::InvalidValue {
+                property: name.to_string(),
+                node: "thermal".to_string(),
+                expected: "a numeric value".to_string(),
+                src: src.to_string(),
+                span: entry.span(),
+            })
+    };
+    let temperature_c =
+        numeric_prop("temperature_c")?.ok_or_else(|| KdlSchematicError::MissingProperty {
+            property: "temperature_c".to_string(),
+            node: "thermal".to_string(),
+            src: src.to_string(),
+            span: node.span(),
+        })?;
+    ThrusterThermal::new(
+        temperature_c,
+        numeric_prop("end_temperature_c")?,
+        numeric_prop("emissivity")?.unwrap_or(1.0),
+    )
+    .map_err(|expected| KdlSchematicError::InvalidValue {
+        property: "thermal".to_string(),
+        node: "thermal".to_string(),
+        expected: expected.to_string(),
+        src: src.to_string(),
+        span: node.span(),
     })
 }
 
@@ -4006,6 +4056,40 @@ object_3d lander.world_pos {
         assert_eq!(thruster.intensity, "lander.rcs_thruster_viz[0]");
         assert_eq!(thruster.direction, Some((-1.0, 0.0, 0.0)));
         assert_eq!(thruster.effect, "cold_gas");
+    }
+
+    #[test]
+    fn test_parse_thruster_thermal_defaults_end_temperature_and_emissivity() {
+        let schematic = parse_schematic(
+            r#"object_3d rocket.world_pos {
+                sphere radius=0.1
+                thruster position="(-0.5, 0, 0)" direction="(-1, 0, 0)" intensity="rocket.thrust" {
+                    thermal temperature_c=1800.0
+                }
+            }"#,
+        )
+        .unwrap();
+        let SchematicElem::Object3d(obj) = &schematic.elems[0] else {
+            panic!("Expected object_3d");
+        };
+        let thermal = obj.thrusters[0].thermal.expect("thermal profile");
+        assert_eq!(thermal.temperature_c, 1800.0);
+        assert_eq!(thermal.end_temperature_c, 1800.0);
+        assert_eq!(thermal.emissivity, 1.0);
+    }
+
+    #[test]
+    fn test_parse_thruster_thermal_rejects_invalid_values() {
+        for thermal in [
+            "thermal temperature_c=3001.0",
+            "thermal temperature_c=100.0 end_temperature_c=-101.0",
+            "thermal temperature_c=100.0 emissivity=1.01",
+        ] {
+            let kdl = format!(
+                "object_3d rocket.world_pos {{ sphere radius=0.1; thruster position=\"(-0.5, 0, 0)\" direction=\"(-1, 0, 0)\" intensity=\"rocket.thrust\" {{ {thermal}; }} }}"
+            );
+            assert!(parse_schematic(&kdl).is_err(), "accepted {thermal}");
+        }
     }
 
     #[test]

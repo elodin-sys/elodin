@@ -15,6 +15,9 @@ Install the elodin-db from the [releases](https://github.com/elodin-sys/elodin/r
 # - Using the ./examples/db-config.lua config
 # - Setting log level to warn (optional)
 elodin-db run [::]:2240 $HOME/.local/share/elodin/db --config examples/db-config.lua --log-level warn
+
+# Open an archival database without accepting writes (no asset ingest, HTTP PUT, or client telemetry):
+elodin-db run [::]:2240 ./archive-db --read-only
 ```
 
 ### gRPC API for foreign clients

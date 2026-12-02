@@ -85,6 +85,8 @@ pub enum Error {
     Cancelled,
     #[error("write timeout (client not reading)")]
     WriteTimeout,
+    #[error("database is read-only")]
+    ReadOnly,
 }
 
 impl From<impeller_stellar::Error> for Error {

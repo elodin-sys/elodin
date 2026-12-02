@@ -130,6 +130,10 @@ Launch the Elodin editor (default)
 
   Default value: `[::]:2240`
 
+* `--read-only` — Open an existing database directory read-only and reject
+  client writes. Time-series files are mapped read-only. Asset ingest and HTTP
+  asset uploads are disabled. Requires a database directory.
+
 * `--schematic <PATH>` — Open this schematic after connecting. Accepts a
   `.kdl` file or a Python script that defines `build() -> elodin.ui.Schematic`.
   Relative paths are resolved from the current directory, then from a
@@ -144,6 +148,7 @@ Launch the Elodin editor (default)
 elodin editor dbs/apollo --replay
 elodin editor dbs/apollo --schematic schematics/review.kdl
 elodin editor dbs/apollo --schematic assets/schematics/main.py
+elodin editor --read-only dbs/apollo
 ```
 
 ###### **Environment**
@@ -172,6 +177,9 @@ Run an Elodin simulation in headless mode (not available on Windows)
 
 * `--addr <ADDR>` — Address to use when launching a Python simulation or
   serving a database directory. Default: `[::]:2240`.
+
+* `--read-only` — Serve an existing database directory read-only. Same rules as
+  `elodin editor --read-only`.
 
 For campaigns, use `elodin monte-carlo run` (below).
 
@@ -1220,6 +1228,13 @@ Video is stored in Elodin DB as **message logs**: each frame is a timestamped bi
 - **Schematic**: A `video_stream "name"` entry in the schematic ties a video tile in the Elodin Editor to that message name; the same name is used when exporting with `export-videos`.
 
 For H.264 streams, resolution and frame rate are read from the SPS in the first keyframe and no re-encoding is done. For `sensor_camera` streams, resolution and frame rate come from the camera metadata and raw RGBA frames are encoded during export. Output files use fast-start layout for web and player compatibility.
+
+The output directory also contains `video-timestamps.json`. Its
+`ElodinVideoTimestampManifestV1` records the exact database timestamp of every
+frame actually written to each MP4 (`frame_timestamps_us`), together with the
+source frame count and any skipped leading, malformed, or missing frames. This
+sidecar is the authoritative way to preserve absolute database time because MP4
+playback timestamps are normalized to the beginning of each exported file.
 
 ###### **Example**
 

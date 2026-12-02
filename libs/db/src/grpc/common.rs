@@ -214,6 +214,7 @@ pub(super) fn db_error(error: Error) -> Status {
         Error::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
             Status::permission_denied(error.to_string())
         }
+        Error::ReadOnly => Status::failed_precondition("database is read-only"),
         _ => internal(error),
     }
 }

@@ -319,6 +319,9 @@ impl MessageService for MessageServiceImpl {
             .as_ref()
             .is_some_and(|existing| existing.metadata == metadata)
         {
+            self.db
+                .ensure_writable()
+                .map_err(|_| Status::failed_precondition("database is read-only"))?;
             let metadata = MsgMetadata {
                 name: request.name,
                 schema,
@@ -337,6 +340,9 @@ impl MessageService for MessageServiceImpl {
         &self,
         request: Request<tonic::Streaming<PublishRequest>>,
     ) -> Result<Response<Self::PublishStream>, Status> {
+        self.db
+            .ensure_writable()
+            .map_err(|_| Status::failed_precondition("database is read-only"))?;
         let mut incoming = request.into_inner();
         let first = incoming
             .message()

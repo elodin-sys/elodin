@@ -1742,6 +1742,87 @@ pub struct Thruster {
     /// (that is a pure bevy_hanabi asset).
     #[serde(default)]
     pub light: Option<ThrusterLight>,
+    /// Optional apparent-temperature profile for sensor-camera rendering.
+    ///
+    /// Temperatures describe the particle effect's LWIR appearance, not a
+    /// radiometric measurement of the physical exhaust. One profile applies
+    /// to every visual effect layer on this thruster. Use separate thruster
+    /// nodes when layers need different thermal profiles.
+    #[serde(default)]
+    pub thermal: Option<ThrusterThermal>,
+}
+
+/// Apparent-temperature profile for thermally rendered thruster particles.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(try_from = "ThrusterThermalRepr")]
+pub struct ThrusterThermal {
+    /// Apparent temperature at particle birth, in degrees Celsius.
+    pub temperature_c: f32,
+    /// Apparent temperature at the end of the particle lifetime, in degrees
+    /// Celsius. The value interpolates linearly over normalized particle age.
+    pub end_temperature_c: f32,
+    /// Effective LWIR emissivity in the inclusive range 0..=1.
+    pub emissivity: f32,
+}
+
+impl ThrusterThermal {
+    pub const MIN_TEMPERATURE_C: f32 = -100.0;
+    pub const MAX_TEMPERATURE_C: f32 = 3000.0;
+
+    pub fn new(
+        temperature_c: f32,
+        end_temperature_c: Option<f32>,
+        emissivity: f32,
+    ) -> Result<Self, &'static str> {
+        let thermal = Self {
+            temperature_c,
+            end_temperature_c: end_temperature_c.unwrap_or(temperature_c),
+            emissivity,
+        };
+        thermal.validate()?;
+        Ok(thermal)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.temperature_c.is_finite()
+            || !(Self::MIN_TEMPERATURE_C..=Self::MAX_TEMPERATURE_C).contains(&self.temperature_c)
+        {
+            return Err("temperature_c must be finite and between -100 and 3000 degrees Celsius");
+        }
+        if !self.end_temperature_c.is_finite()
+            || !(Self::MIN_TEMPERATURE_C..=Self::MAX_TEMPERATURE_C)
+                .contains(&self.end_temperature_c)
+        {
+            return Err(
+                "end_temperature_c must be finite and between -100 and 3000 degrees Celsius",
+            );
+        }
+        if !self.emissivity.is_finite() || !(0.0..=1.0).contains(&self.emissivity) {
+            return Err("emissivity must be finite and between 0 and 1");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct ThrusterThermalRepr {
+    temperature_c: f32,
+    #[serde(default)]
+    end_temperature_c: Option<f32>,
+    #[serde(default = "default_thermal_emissivity")]
+    emissivity: f32,
+}
+
+impl TryFrom<ThrusterThermalRepr> for ThrusterThermal {
+    type Error = &'static str;
+
+    fn try_from(repr: ThrusterThermalRepr) -> Result<Self, Self::Error> {
+        Self::new(repr.temperature_c, repr.end_temperature_c, repr.emissivity)
+    }
+}
+
+fn default_thermal_emissivity() -> f32 {
+    1.0
 }
 
 /// Bevy light attached to a thruster: a point light, or — when `spot_angle`
@@ -2093,75 +2174,9 @@ fn default_sensor_effect_params() -> serde_json::Value {
     serde_json::json!({})
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SensorCameraModelPreset {
-    pub width: u32,
-    pub height: u32,
-    pub fps: f32,
-    pub lens_hfov_degrees: f32,
-}
-
-pub fn sensor_camera_model_preset(name: &str) -> Option<SensorCameraModelPreset> {
-    match name {
-        "boson640p" => Some(SensorCameraModelPreset {
-            width: 640,
-            height: 512,
-            fps: 60.0,
-            lens_hfov_degrees: 18.0,
-        }),
-        _ => None,
-    }
-}
-
-pub fn sensor_camera_model_effect_params(name: &str) -> Option<serde_json::Value> {
-    match name {
-        "boson640p" => Some(serde_json::json!({
-            "palette": "white_hot",
-            "agc": {
-                "mode": "auto",
-                "min_c": 20.0,
-                "max_c": 60.0,
-                "low": 0.01,
-                "high": 0.99,
-                "smoothing": 0.9,
-                "target_median": 0.35
-            },
-            "dde": 0.6,
-            "mtf_blur_px": 0.65,
-            "temporal_noise_sigma_dn": 2.526,
-            "column_fpn_sigma_dn": 0.25,
-            "vignette": 0.1,
-            "sky_offset_dn": 2.0,
-            "t_air_c": 30.0,
-            "t_sky_zenith_c": -50.0,
-            "t_base_c": 45.0,
-            "sun_gain": 10.0,
-            "transmission_km": 8.0,
-            "dead_pixel_ppm": 0.0
-        })),
-        _ => None,
-    }
-}
-
 pub fn vertical_fov_from_hfov(hfov_degrees: f32, width: u32, height: u32) -> f32 {
     let aspect_scale = height as f32 / width as f32;
     (2.0 * ((hfov_degrees.to_radians() * 0.5).tan() * aspect_scale).atan()).to_degrees()
-}
-
-pub fn merge_json(base: &mut serde_json::Value, overrides: serde_json::Value) {
-    match (base, overrides) {
-        (serde_json::Value::Object(base), serde_json::Value::Object(overrides)) => {
-            for (key, value) in overrides {
-                match base.get_mut(&key) {
-                    Some(existing) => merge_json(existing, value),
-                    None => {
-                        base.insert(key, value);
-                    }
-                }
-            }
-        }
-        (base, overrides) => *base = overrides,
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2187,10 +2202,9 @@ pub struct SensorCameraConfig {
     pub format: String,
     #[serde(default)]
     pub effect: String,
+    /// Complete look parameters, validated by [`crate::SensorEffect::parse`].
     #[serde(default = "default_sensor_effect_params")]
     pub effect_params: serde_json::Value,
-    #[serde(default)]
-    pub camera_model: Option<String>,
     #[serde(default)]
     pub lens_hfov_degrees: Option<f32>,
     #[serde(default)]
@@ -2218,7 +2232,8 @@ pub struct SensorCameraConfig {
     /// Same meaning as KDL `viewport cinematic=#true`.
     #[serde(default)]
     pub cinematic: bool,
-    /// Viewport `ev100`. Absent + `cinematic` uses [`CINEMATIC_DEFAULT_EV100`].
+    /// Scene exposure. Required by `lwir`; absent + `cinematic` uses
+    /// [`CINEMATIC_DEFAULT_EV100`].
     #[serde(default)]
     pub ev100: Option<f32>,
     /// Viewport `bloom { … }`. Absent + `cinematic` uses the cinematic preset.
@@ -2255,7 +2270,6 @@ impl Default for SensorCameraConfig {
             format: default_format(),
             effect: String::new(),
             effect_params: default_sensor_effect_params(),
-            camera_model: None,
             lens_hfov_degrees: None,
             create_frustum: false,
             show_ellipsoids: false,
@@ -2275,24 +2289,8 @@ impl Default for SensorCameraConfig {
 }
 
 impl SensorCameraConfig {
-    pub fn effect_param(&self, path: &[&str]) -> Option<&serde_json::Value> {
-        let mut value = &self.effect_params;
-        for key in path {
-            value = value.get(*key)?;
-        }
-        Some(value)
-    }
-
-    pub fn effect_param_f32(&self, path: &[&str], default: f32) -> f32 {
-        self.effect_param(path)
-            .and_then(serde_json::Value::as_f64)
-            .map_or(default, |value| value as f32)
-    }
-
-    pub fn effect_param_str<'a>(&'a self, path: &[&str], default: &'a str) -> &'a str {
-        self.effect_param(path)
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(default)
+    pub fn sensor_effect(&self) -> Result<crate::SensorEffect, crate::SensorEffectError> {
+        crate::SensorEffect::parse(&self.effect, &self.effect_params, self.ev100)
     }
 
     pub fn resolved_environment(&self) -> Option<EnvironmentConfig> {
@@ -2485,40 +2483,43 @@ mod tests {
     }
 
     #[test]
-    fn boson640p_preset_matches_hardware() {
-        let preset = sensor_camera_model_preset("boson640p").unwrap();
-        assert_eq!((preset.width, preset.height), (640, 512));
-        assert_eq!(preset.fps, 60.0);
-        assert_eq!(preset.lens_hfov_degrees, 18.0);
-        let vfov = vertical_fov_from_hfov(preset.lens_hfov_degrees, preset.width, preset.height);
+    fn vertical_fov_follows_aspect() {
+        let vfov = vertical_fov_from_hfov(18.0, 640, 512);
         assert!((vfov - 14.442_653).abs() < 1.0e-5);
     }
 
     #[test]
-    fn model_effect_params_merge_nested_overrides() {
-        let mut params = sensor_camera_model_effect_params("boson640p").unwrap();
-        merge_json(
-            &mut params,
-            serde_json::json!({"agc": {"high": 0.95}, "dde": 0.25}),
-        );
-        assert_eq!(params["agc"]["low"], 0.01);
-        assert_eq!(params["agc"]["high"], 0.95);
-        assert_eq!(params["dde"], 0.25);
+    fn appended_camera_fields_default_when_absent() {
+        let mut value = serde_json::to_value(SensorCameraConfig::default()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("lens_hfov_degrees");
+        object.remove("frustums_face_alpha");
+        let config: SensorCameraConfig = serde_json::from_value(value).unwrap();
+        assert!(config.lens_hfov_degrees.is_none());
+        assert!((config.frustums_face_alpha - default_frustums_face_alpha()).abs() < f32::EPSILON);
     }
 
     #[test]
-    fn legacy_flat_effect_params_still_deserialize() {
-        let mut value = serde_json::to_value(SensorCameraConfig::default()).unwrap();
-        let object = value.as_object_mut().unwrap();
-        object.remove("camera_model");
-        object.remove("lens_hfov_degrees");
-        object.remove("frustums_face_alpha");
-        object.insert("effect_params".into(), serde_json::json!({"contrast": 1.5}));
-        let config: SensorCameraConfig = serde_json::from_value(value).unwrap();
-        assert_eq!(config.effect_param_f32(&["contrast"], 0.0), 1.5);
-        assert!(config.camera_model.is_none());
-        assert!(config.lens_hfov_degrees.is_none());
-        assert!((config.frustums_face_alpha - default_frustums_face_alpha()).abs() < f32::EPSILON);
+    fn thruster_thermal_deserialize_defaults_end_temperature_and_emissivity() {
+        let profile: ThrusterThermal =
+            serde_json::from_value(serde_json::json!({"temperature_c": 1800.0})).unwrap();
+        assert_eq!(profile.temperature_c, 1800.0);
+        assert_eq!(profile.end_temperature_c, 1800.0);
+        assert_eq!(profile.emissivity, 1.0);
+    }
+
+    #[test]
+    fn thruster_thermal_deserialize_rejects_invalid_values() {
+        for value in [
+            serde_json::json!({"temperature_c": 3001.0}),
+            serde_json::json!({"temperature_c": 100.0, "end_temperature_c": -101.0}),
+            serde_json::json!({"temperature_c": 100.0, "emissivity": 1.01}),
+        ] {
+            assert!(serde_json::from_value::<ThrusterThermal>(value).is_err());
+        }
+        assert!(ThrusterThermal::new(f32::NAN, None, 1.0).is_err());
+        assert!(ThrusterThermal::new(100.0, Some(f32::INFINITY), 1.0).is_err());
+        assert!(ThrusterThermal::new(100.0, None, f32::NAN).is_err());
     }
 
     #[test]

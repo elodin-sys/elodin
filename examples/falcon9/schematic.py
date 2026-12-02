@@ -23,6 +23,9 @@ from constants import PAD_ALT_M, PAD_LAT_DEG, PAD_LON_DEG, TERRAIN_MODE
 from elodin import ui
 from terrain_coverage import regions as terrain_regions
 
+# Steam and dust stay warmer than the booster in LWIR, but well below the plume.
+PAD_SMOKE_THERMAL = ui.thruster_thermal(110.0, end_temperature_c=45.0, emissivity=0.7)
+
 
 def grid_fin_animations():
     # GLB azimuth order is 315, 225, 135, 45 degrees; aero order is reversed.
@@ -234,6 +237,11 @@ def build(*, include_upper_stage: bool = True) -> ui.Schematic:
                     extra_effects=[
                         "effects/falcon9/merlin_flame.effect",
                     ],
+                    thermal=ui.thruster_thermal(
+                        2000.0,
+                        end_temperature_c=1000.0,
+                        emissivity=0.9,
+                    ),
                 ),
                 ui.thruster(
                     name="exhaust_smoke",
@@ -244,6 +252,11 @@ def build(*, include_upper_stage: bool = True) -> ui.Schematic:
                     effect="effects/falcon9/exhaust_smoke.effect",
                     cutoff=0.01,
                     scale=1.0,
+                    thermal=ui.thruster_thermal(
+                        160.0,
+                        end_temperature_c=45.0,
+                        emissivity=0.7,
+                    ),
                 ),
                 ui.thruster(
                     name="rcs_0",
@@ -345,6 +358,7 @@ def build(*, include_upper_stage: bool = True) -> ui.Schematic:
                     effect="effects/falcon9/pad_smoke.effect",
                     cutoff=0.01,
                     scale=1.0,
+                    thermal=PAD_SMOKE_THERMAL,
                 ),
             ],
         ),
@@ -363,6 +377,7 @@ def build(*, include_upper_stage: bool = True) -> ui.Schematic:
                     effect="effects/falcon9/pad_smoke.effect",
                     cutoff=0.01,
                     scale=1.0,
+                    thermal=PAD_SMOKE_THERMAL,
                 ),
             ],
         ),
