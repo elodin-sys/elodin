@@ -100,7 +100,7 @@ _install-bin crate dest:
   {{ if crate == "elodin" { "just prepare-cesium" } else { "true" } }}
   cargo build --release -p {{crate}}
   mkdir -p "{{dest}}"
-  install -m 755 "target/release/{{crate}}" "{{dest}}/"
+  install -m 755 "${CARGO_TARGET_DIR:-target}/release/{{crate}}" "{{dest}}/"
 
 [private]
 _install-py extra_maturin_args="":
@@ -164,8 +164,8 @@ install target="all":
       just _install-py "-F tracy"
       just prepare-cesium
       cargo build --release -p elodin -p elodin-db --features tracy
-      install -m 755 target/release/elodin "$ELODIN_SHELL_BIN/"
-      install -m 755 target/release/elodin-db "$ELODIN_SHELL_BIN/"
+      install -m 755 "${CARGO_TARGET_DIR:-target}/release/elodin" "$ELODIN_SHELL_BIN/"
+      install -m 755 "${CARGO_TARGET_DIR:-target}/release/elodin-db" "$ELODIN_SHELL_BIN/"
       ;;
     web)
       env -u NO_COLOR TRUNK_COLOR=never trunk build --config apps/elodin-web/Trunk.toml

@@ -27,7 +27,7 @@ esac
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   cargo build -p elodin --release
 fi
-ELODIN_BIN="${ELODIN_BIN:-./target/release/elodin}"
+ELODIN_BIN="${ELODIN_BIN:-${CARGO_TARGET_DIR:-target}/release/elodin}"
 
 rm -rf -- "$OUT"
 mkdir -p -- "$OUT"

@@ -716,7 +716,11 @@ fn thruster_expr(thruster: &Thruster) -> PyExpr {
         .kw_opt("emission_rate", thruster.emission_rate.map(py_f32))
         .kw("cutoff", py_f32(thruster.cutoff))
         .kw("scale", py_f32(thruster.scale))
-        .kw_opt("light", thruster.light.as_ref().map(thruster_light_expr));
+        .kw_opt("light", thruster.light.as_ref().map(thruster_light_expr))
+        .kw_opt(
+            "thermal",
+            thruster.thermal.as_ref().map(thruster_thermal_expr),
+        );
     if !thruster.extra_effects.is_empty() {
         call = call.kw(
             "extra_effects",
@@ -730,6 +734,13 @@ fn thruster_expr(thruster: &Thruster) -> PyExpr {
         );
     }
     call
+}
+
+fn thruster_thermal_expr(thermal: &ThrusterThermal) -> PyExpr {
+    PyExpr::call("thruster_thermal")
+        .kw("temperature_c", py_f32(thermal.temperature_c))
+        .kw("end_temperature_c", py_f32(thermal.end_temperature_c))
+        .kw("emissivity", py_f32(thermal.emissivity))
 }
 
 fn thruster_light_expr(light: &ThrusterLight) -> PyExpr {
@@ -920,6 +931,24 @@ mod tests {
                 .unwrap()
                 .contains("frustums_up_marker")
         );
+    }
+
+    #[test]
+    fn generates_thruster_thermal_builder() {
+        let python = schematic_to_python(
+            r#"object_3d rocket.world_pos {
+                sphere radius=0.1
+                thruster position="(-0.5, 0, 0)" direction="(-1, 0, 0)" intensity="rocket.thrust" {
+                    thermal temperature_c=1800.0 end_temperature_c=1200.0 emissivity=0.95
+                }
+            }"#,
+            None,
+        )
+        .unwrap();
+        assert!(python.contains("thermal=ui.thruster_thermal("));
+        assert!(python.contains("temperature_c=1800.0"));
+        assert!(python.contains("end_temperature_c=1200.0"));
+        assert!(python.contains("emissivity=0.95"));
     }
 
     #[test]

@@ -74,7 +74,9 @@ def motor_thrust_response(
     rpm = prev_rpm + alpha * (rpm - prev_rpm)
 
     thrust = rpm**2 * thrust_constant
-    torque = rpm**2 * torque_constant * yaw_factor
+    # Mixer weights are normalized for allocation; physical reaction torque
+    # uses only rotor direction so the fitted N*m magnitude is preserved.
+    torque = rpm**2 * torque_constant * jnp.sign(yaw_factor)
     return thrust, torque, rpm
 
 

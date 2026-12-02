@@ -25,6 +25,7 @@ import numpy as np
 
 import bdx_model
 from bdx_schematic import build as build_schematic
+from boson640p import BOSON_640P
 from class_d_fallbacks import FALLBACKS
 from frames import enu_basis, level_attitude_ecef, quaternion_xyzw_from_matrix
 from scenario import Numerics, Scenario, load_scenario
@@ -118,15 +119,13 @@ def setup_world(
     world.sensor_camera(
         entity=jet,
         name="ir_cam",
-        camera_model="boson640p",
-        lens_hfov=18.0,
-        effect="lwir",
         format="gray8",
         near=0.1,
         far=100_000.0,
         pos_offset=[1.2, 0.0, 0.1],
         rot_offset=[0.0, 0.0, 0.0],
         create_frustum=False,
+        **BOSON_640P,
     )
 
     world.schematic(build_schematic(), "bdx.kdl")

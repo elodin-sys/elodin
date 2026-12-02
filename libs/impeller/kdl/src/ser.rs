@@ -1147,7 +1147,8 @@ fn serialize_thruster(thruster: &Thruster) -> KdlNode {
     if (thruster.cutoff - Thruster::default_cutoff()).abs() > f32::EPSILON {
         push_rounded_float_prop(&mut node, "cutoff", f64::from(thruster.cutoff));
     }
-    if !thruster.extra_effects.is_empty() || thruster.light.is_some() {
+    if !thruster.extra_effects.is_empty() || thruster.light.is_some() || thruster.thermal.is_some()
+    {
         let mut children = KdlDocument::new();
         for effect in &thruster.extra_effects {
             let mut effect_node = KdlNode::new("effect");
@@ -1156,10 +1157,31 @@ fn serialize_thruster(thruster: &Thruster) -> KdlNode {
                 .push(KdlEntry::new(effect.clone()));
             children.nodes_mut().push(effect_node);
         }
+        if let Some(thermal) = &thruster.thermal {
+            children
+                .nodes_mut()
+                .push(serialize_thruster_thermal(thermal));
+        }
         if let Some(light) = &thruster.light {
             children.nodes_mut().push(serialize_thruster_light(light));
         }
         node.set_children(children);
+    }
+    node
+}
+
+fn serialize_thruster_thermal(thermal: &ThrusterThermal) -> KdlNode {
+    let mut node = KdlNode::new("thermal");
+    push_rounded_float_prop(&mut node, "temperature_c", f64::from(thermal.temperature_c));
+    if (thermal.end_temperature_c - thermal.temperature_c).abs() > f32::EPSILON {
+        push_rounded_float_prop(
+            &mut node,
+            "end_temperature_c",
+            f64::from(thermal.end_temperature_c),
+        );
+    }
+    if (thermal.emissivity - 1.0).abs() > f32::EPSILON {
+        push_rounded_float_prop(&mut node, "emissivity", f64::from(thermal.emissivity));
     }
     node
 }
@@ -2505,6 +2527,34 @@ object_3d lander.world_pos {
         assert_eq!(light.offset, 0.8);
         assert_eq!(light.spot_angle, None);
         assert!(light.shadows);
+    }
+
+    #[test]
+    fn test_serialize_thruster_thermal_round_trip() {
+        let original = r#"
+object_3d rocket.world_pos {
+    sphere radius=0.1
+    thruster position="(-0.5, 0, 0)" direction="(-1, 0, 0)" intensity="rocket.thrust" {
+        thermal temperature_c=1800.0 end_temperature_c=1200.0 emissivity=0.95
+    }
+}
+"#;
+
+        let parsed = parse_schematic(original).unwrap();
+        let serialized = serialize_schematic(&parsed);
+        let reparsed = parse_schematic(&serialized).unwrap();
+        let SchematicElem::Object3d(obj) = &reparsed.elems[0] else {
+            panic!("Expected object_3d");
+        };
+        assert_eq!(
+            obj.thrusters[0].thermal,
+            Some(ThrusterThermal {
+                temperature_c: 1800.0,
+                end_temperature_c: 1200.0,
+                emissivity: 0.95,
+            })
+        );
+        assert!(serialized.contains("thermal temperature_c=1800.0"));
     }
 
     #[test]

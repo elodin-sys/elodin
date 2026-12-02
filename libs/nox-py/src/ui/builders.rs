@@ -145,6 +145,12 @@ pub struct PyThrusterLight {
     pub(crate) inner: ThrusterLight,
 }
 
+#[pyclass(name = "ThrusterThermal", module = "elodin.ui")]
+#[derive(Clone, Debug)]
+pub struct PyThrusterThermal {
+    pub(crate) inner: ThrusterThermal,
+}
+
 pub(crate) fn extract_coordinate(obj: &Bound<'_, PyAny>) -> PyResult<CoordinateConfig> {
     Ok(obj.extract::<PyRef<'_, PyCoordinate>>()?.inner)
 }
@@ -1294,6 +1300,19 @@ fn thruster_light(
 }
 
 #[pyfunction]
+#[pyo3(signature = (temperature_c, end_temperature_c=None, emissivity=1.0))]
+fn thruster_thermal(
+    temperature_c: f32,
+    end_temperature_c: Option<f32>,
+    emissivity: f32,
+) -> PyResult<PyThrusterThermal> {
+    Ok(PyThrusterThermal {
+        inner: ThrusterThermal::new(temperature_c, end_temperature_c, emissivity)
+            .map_err(PyValueError::new_err)?,
+    })
+}
+
+#[pyfunction]
 #[pyo3(signature = (
     intensity,
     position,
@@ -1306,6 +1325,7 @@ fn thruster_light(
     cutoff=0.02,
     scale=1.0,
     light=None,
+    thermal=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn thruster(
@@ -1320,6 +1340,7 @@ fn thruster(
     cutoff: f32,
     scale: f32,
     light: Option<Bound<'_, PyAny>>,
+    thermal: Option<Bound<'_, PyAny>>,
 ) -> PyResult<PyThruster> {
     Ok(PyThruster {
         inner: Thruster {
@@ -1336,6 +1357,11 @@ fn thruster(
             light: light
                 .map(|obj| -> PyResult<_> {
                     Ok(obj.extract::<PyRef<'_, PyThrusterLight>>()?.inner.clone())
+                })
+                .transpose()?,
+            thermal: thermal
+                .map(|obj| -> PyResult<_> {
+                    Ok(obj.extract::<PyRef<'_, PyThrusterThermal>>()?.inner)
                 })
                 .transpose()?,
         },
@@ -1676,6 +1702,7 @@ pub(super) fn register_builders(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(visibility_range, module)?)?;
     module.add_function(wrap_pyfunction!(icon, module)?)?;
     module.add_function(wrap_pyfunction!(thruster_light, module)?)?;
+    module.add_function(wrap_pyfunction!(thruster_thermal, module)?)?;
     module.add_function(wrap_pyfunction!(thruster, module)?)?;
     module.add_function(wrap_pyfunction!(object_3d, module)?)?;
     module.add_function(wrap_pyfunction!(line_3d, module)?)?;
