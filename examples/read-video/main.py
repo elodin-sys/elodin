@@ -87,7 +87,7 @@ def ensure_asset() -> None:
             "--name",
             "archive.cam",
             "--start-timestamp",
-            str(START_US),
+            f"{START_US}us",
         ],
         check=True,
     )

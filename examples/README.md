@@ -152,6 +152,7 @@ An external flight-software process driven over UDP, alongside the sim.
 | --- | --- |
 | [video-stream](./video-stream) | GStreamer H.264 into Elodin DB + editor overlay |
 | [video-sources](./video-sources) | One video panel fed by a sim camera, a live stream, or an imported MP4 |
+| [read-video](./read-video) | `read_video_at` on an imported MP4 and a sensor-camera message |
 | [logstream](./logstream) | C++ log client → editor log panel |
 | [db-client](./db-client) | Standalone `elodin.db`: embedded server, writers, live replay |
 
@@ -377,6 +378,7 @@ Alternatives to the default `World.run(...)` on the Cranelift backend.
 | [rc-jet](./rc-jet) | FPV camera (`create_frustum=False`) |
 | [many-agents](./many-agents) | Overhead camera whose frames a `pre_commit` hook reads back by capture time |
 | [video-sources](./video-sources) | Same `video_stream` panel for a sensor camera and a real camera's H.264 |
+| [read-video](./read-video) | `read_video_at` for an imported MP4 and a sensor-camera message |
 
 ### Gauges / monitors
 
@@ -391,6 +393,7 @@ Alternatives to the default `World.run(...)` on the Cranelift backend.
 | --- | --- |
 | [video-stream](./video-stream) | H.264 Annex-B into the DB, viewport overlay |
 | [video-sources](./video-sources) | `elodin-db import-video` places an MP4 on a recording's timeline |
+| [read-video](./read-video) | `read_video_at` returns imported frames as RGBA or Annex-B, and a camera message as stored |
 | [logstream](./logstream) | MSG log stream in the editor log panel |
 
 ### Truth-replay ghosts

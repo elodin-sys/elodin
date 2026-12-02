@@ -12,7 +12,6 @@ use impeller::types::{ComponentId, PrimType, Timestamp};
 use impeller_wkt::{ComponentMetadata, SensorCameraConfig, VIDEO_ASSET_METADATA_KEY};
 use re_mp4::{Mp4, StsdBoxContent, TrackKind};
 
-use crate::query::RowDescription;
 use crate::{AtomicTimestampExt, ComponentSchema, DB, Error, copy_file_native, utils};
 
 const REENCODE: &str =
@@ -26,20 +25,6 @@ fn invalid_input(message: impl Into<String>) -> Error {
 struct IndexedFrame {
     timestamp: i64,
     index: i64,
-}
-
-/// `--offset` as microseconds. A bare number is microseconds and prints a warning.
-pub fn offset_micros(offset: &RowDescription) -> i64 {
-    match offset {
-        RowDescription::Count(us) => {
-            eprintln!(
-                "Warning: --offset {us} has no unit; assuming microseconds. \
-                 Add a suffix: s, ms, us (or µs), or ns, e.g. 5s."
-            );
-            *us
-        }
-        other => other.to_microseconds().map_or(0, |us| us.round() as i64),
-    }
 }
 
 /// Import the first video track of `video` as component `name` (default: the
@@ -250,24 +235,4 @@ pub fn run(
         (end - first) as f64 / 1_000_000.0
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::offset_micros;
-
-    fn offset(text: &str) -> i64 {
-        offset_micros(&text.parse().unwrap())
-    }
-
-    #[test]
-    fn offset_micros_parses_suffixes() {
-        assert_eq!(offset("5s"), 5_000_000);
-        assert_eq!(offset("1500ms"), 1_500_000);
-        assert_eq!(offset("5000000us"), 5_000_000);
-        assert_eq!(offset("5000000µs"), 5_000_000);
-        assert_eq!(offset("2000ns"), 2);
-        assert_eq!(offset("-2s"), -2_000_000);
-        assert_eq!(offset("5000000"), 5_000_000);
-    }
 }

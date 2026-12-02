@@ -82,8 +82,10 @@ the clip's counter reads 0, and at 8 s it reads 3.
   start time, or its first sample when none was recorded. Suffixes are `s`,
   `ms`, `us` (or `µs`), and `ns`, for example `5s`. A bare number is
   microseconds and prints a warning.
-- `--start-timestamp` places the first frame at an absolute timestamp instead,
-  for example a µs value copied from the editor's TIME field.
+- `--start-timestamp` places the first frame at an absolute timestamp since the
+  Unix epoch, for example `1764547200s` or a µs value copied from the editor's
+  TIME field. It takes the same suffixes as `--offset`. A bare number is
+  microseconds.
 - `--name` defaults to the file name without its extension.
 - The video must be non-fragmented H.264 without B-frames. `import-video`
   copies that file unchanged and writes one `i64` sample index per frame.
