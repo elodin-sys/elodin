@@ -23,6 +23,21 @@ pub(crate) fn new_video_readers() -> VideoReaders {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
+/// True when `payload` begins with a 4-byte Annex-B start code and a NAL header.
+fn is_annexb_access_unit(payload: &[u8]) -> bool {
+    let Some(&header) = payload
+        .strip_prefix(&[0, 0, 0, 1])
+        .and_then(|rest| rest.first())
+    else {
+        return false;
+    };
+    if header & 0x80 != 0 {
+        return false;
+    }
+    let kind = header & 0x1f;
+    (1..=21).contains(&kind)
+}
+
 /// Helper function to convert a byte buffer to a numpy array based on primitive type.
 fn buf_to_numpy_array<'py>(py: Python<'py>, buf: &[u8], prim_type: PrimType) -> Bound<'py, PyAny> {
     match prim_type {
@@ -162,6 +177,47 @@ impl StepContext {
         self.counters
             .legacy_operations
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A message-log frame whose bytes already are the requested format.
+    fn read_embedded_video<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        timestamp: i64,
+        format: VideoFormat,
+    ) -> Result<Option<(i64, Bound<'py, PyAny>)>, Error> {
+        let msg_id = impeller::types::msg_id(name);
+        self.db.with_state(|state| {
+            let Some(msg_log) = state.get_msg_log(msg_id) else {
+                return Ok(None);
+            };
+            let requested = Timestamp(timestamp);
+            if msg_log
+                .timestamps()
+                .first()
+                .is_some_and(|first| requested < *first)
+            {
+                return Ok(None);
+            }
+            let Some((selected, payload)) = msg_log.get_nearest(requested) else {
+                return Ok(None);
+            };
+            let payload = payload.to_vec();
+            let annexb = is_annexb_access_unit(&payload);
+            match (format, annexb) {
+                (VideoFormat::Rgba, false) | (VideoFormat::AnnexB, true) => Ok(Some((
+                    selected.0,
+                    PyArray1::from_vec(py, payload).into_any(),
+                ))),
+                (VideoFormat::Rgba, true) => Err(Error::PyO3(PyValueError::new_err(
+                    "message is an H.264 access unit; read it with format=\"annexb\"",
+                ))),
+                (VideoFormat::AnnexB, false) => Err(Error::PyO3(PyValueError::new_err(
+                    "message is raw pixels; read it with format=\"rgba\"",
+                ))),
+            }
+        })
     }
 }
 
@@ -345,6 +401,62 @@ mod tests {
             let err = ctx
                 .read_video_at(py, clip.name, clip.first, "png")
                 .unwrap_err();
+            assert!(PyErr::from(err).is_instance_of::<pyo3::exceptions::PyValueError>(py));
+        });
+    }
+
+    #[test]
+    fn read_video_at_returns_a_message_when_the_format_matches() {
+        pyo3::prepare_freethreaded_python();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+        db.push_msg(Timestamp(32), msg_id("cam.raw"), &[9, 9, 9, 255])
+            .unwrap();
+        db.push_msg(Timestamp(32), msg_id("cam.h264"), &[0, 0, 0, 1, 0x65, 9])
+            .unwrap();
+        let ctx = StepContext::new(
+            db,
+            Arc::new(AtomicU64::new(0)),
+            Timestamp(32),
+            0,
+            Timestamp::EPOCH,
+            None,
+            Default::default(),
+            new_video_readers(),
+        );
+        Python::with_gil(|py| {
+            assert!(
+                ctx.read_video_at(py, "cam.raw", 31, "rgba")
+                    .unwrap()
+                    .is_none()
+            );
+            let (timestamp, raw) = ctx
+                .read_video_at(py, "cam.raw", 40, "rgba")
+                .unwrap()
+                .unwrap();
+            assert_eq!(timestamp, 32);
+            assert_eq!(
+                raw.call_method0("tolist")
+                    .unwrap()
+                    .extract::<Vec<u8>>()
+                    .unwrap(),
+                [9, 9, 9, 255]
+            );
+            let err = ctx.read_video_at(py, "cam.raw", 40, "annexb").unwrap_err();
+            assert!(PyErr::from(err).is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            let (_, packet) = ctx
+                .read_video_at(py, "cam.h264", 32, "annexb")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                packet
+                    .call_method0("tolist")
+                    .unwrap()
+                    .extract::<Vec<u8>>()
+                    .unwrap(),
+                [0, 0, 0, 1, 0x65, 9]
+            );
+            let err = ctx.read_video_at(py, "cam.h264", 32, "rgba").unwrap_err();
             assert!(PyErr::from(err).is_instance_of::<pyo3::exceptions::PyValueError>(py));
         });
     }
@@ -651,11 +763,13 @@ impl StepContext {
         })
     }
 
-    /// The imported video frame at or before `timestamp`, and that frame's timestamp.
+    /// The video frame at or before `timestamp`, and that frame's timestamp.
     ///
-    /// `format` is `"rgba"` (decoded pixels, the default) or `"annexb"` (one
-    /// H.264 access unit). This reads an MP4 stored by `elodin-db import-video`.
-    /// A sensor-camera message log is still read with `read_msg_at`.
+    /// An MP4 imported with `elodin-db import-video` is decoded from its frame
+    /// index. `format` is `"rgba"` (pixels, the default) or `"annexb"` (one
+    /// H.264 access unit). A message log of the same name is returned as stored
+    /// when `format` matches the payload: raw pixels are `"rgba"`, and an
+    /// Annex-B access unit is `"annexb"`.
     #[pyo3(signature = (name, timestamp, format="rgba"))]
     fn read_video_at<'py>(
         &self,
@@ -683,7 +797,10 @@ impl StepContext {
                 Some(frames) => {
                     readers.insert(name.to_string(), frames);
                 }
-                None => return Ok(None),
+                None => {
+                    drop(readers);
+                    return self.read_embedded_video(py, name, timestamp, format);
+                }
             }
         }
         let frames = readers.get_mut(name).expect("video reader was just opened");

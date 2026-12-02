@@ -75,7 +75,17 @@ pub fn run(
         )));
     }
 
-    let db = DB::open(db_path.clone())?;
+    let created = !db_path.exists();
+    let db = if created {
+        if start_timestamp.is_none() {
+            return Err(invalid_input(
+                "database does not exist; pass --start-timestamp to create it, or record a simulation first",
+            ));
+        }
+        DB::create(db_path.clone())?
+    } else {
+        DB::open(db_path.clone())?
+    };
     let start = match start_timestamp {
         Some(start) => start,
         None => {
@@ -88,6 +98,9 @@ pub fn run(
                 .ok_or_else(|| invalid_input(format!("{source}: timestamp overflow")))?
         }
     };
+    if created {
+        db.set_earliest_timestamp(Timestamp(start))?;
+    }
 
     let file_len = std::fs::metadata(&video)?.len();
     let mp4 = Mp4::read(

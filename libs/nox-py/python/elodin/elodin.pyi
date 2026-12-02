@@ -319,11 +319,14 @@ class StepContext:
         timestamp: int,
         format: Literal["rgba", "annexb"] = "rgba",
     ) -> Optional[Tuple[int, Any]]:
-        """The imported MP4 frame at or before ``timestamp``, and that frame's timestamp.
+        """The video frame at or before ``timestamp``, and that frame's timestamp.
 
-        ``format="rgba"`` is decoded pixels (``height * width * 4``). ``format="annexb"``
-        is one H.264 access unit. Returns ``None`` before the first frame and at the
-        ``-1`` sample that ends the clip. Sensor-camera logs stay on ``read_msg_at``.
+        An imported MP4 is decoded from its frame index. ``format="rgba"`` is
+        pixels (``height * width * 4``) and ``format="annexb"`` is one H.264
+        access unit. A message log of the same name is returned as stored when
+        ``format`` matches: raw pixels are ``"rgba"``, an Annex-B access unit is
+        ``"annexb"``. Returns ``None`` before the first sample and at the ``-1``
+        sample that ends an imported clip.
         """
         ...
     def stop_recipes(self) -> None:

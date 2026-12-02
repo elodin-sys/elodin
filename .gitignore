@@ -54,6 +54,8 @@ examples/rocket-barrowman/*.log
 dbs
 video-stream-db/
 video-sources-*-db/
+read-video-db/
+examples/read-video/clip.mp4
 logstream-db/
 testvids/
 *.log

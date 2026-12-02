@@ -389,13 +389,13 @@ Context object passed to `pre_step` and `post_step` callbacks, providing direct 
 
 - `read_video_at(name, timestamp, format="rgba")` -> `tuple[int, numpy.ndarray] | None`
 
-    Read one frame of an MP4 imported with `elodin-db import-video`. The return is the same shape as `read_msg_at`: the selected frame's timestamp and a flat `uint8` array. The frame is the one at or before `timestamp`. A time before the first frame, or at the `-1` sample that ends the clip, returns `None`.
+    Read one video frame at or before `timestamp`. The return is the same shape as `read_msg_at`: the selected frame's timestamp and a flat `uint8` array. A time before the first frame returns `None`.
 
-    - `name` : `string`, the component name passed to `--name` (e.g., `"ball.cam"`).
+    An MP4 imported with `elodin-db import-video` is decoded from its frame index. The `-1` sample that ends the clip also returns `None`. A message log of the same name is returned as stored when `format` matches the payload.
+
+    - `name` : `string`, the imported component name (e.g., `"archive.cam"`) or the message name (e.g., `"ball.cam"`).
     - `timestamp` : `int`, microseconds since epoch.
-    - `format` : `"rgba"` (decoded pixels, `height * width * 4`) or `"annexb"` (one H.264 access unit; keyframes start with SPS and PPS).
-
-    A sensor camera's message log is unchanged: keep using `read_msg` and `read_msg_at` for those frames.
+    - `format` : `"rgba"` (pixels, `height * width * 4` for an imported frame) or `"annexb"` (one H.264 access unit; imported keyframes start with SPS and PPS). A raw sensor-camera message is `"rgba"`. An H.264 message is `"annexb"`.
 
 - `truncate()` -> None
 
