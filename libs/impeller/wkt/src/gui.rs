@@ -1545,9 +1545,20 @@ fn default_glb_animations() -> Vec<JointAnimation> {
     Vec::new()
 }
 
+/// How an animation binding samples its telemetry inputs at the playhead.
+#[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JointInterpolation {
+    #[default]
+    Linear,
+    Step,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[cfg_attr(feature = "bevy", derive(bevy::prelude::Component))]
 pub struct JointAnimation {
+    #[serde(default)]
+    pub interpolation: JointInterpolation,
     pub joint_name: String,
     pub eql_expr: String,
 }

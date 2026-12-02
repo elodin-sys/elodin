@@ -756,21 +756,30 @@ vector_arrow
 
 **Continuous rotation during playback**
 
-For a spinning rotor, record an **unwrapped** angle in degrees: retain full
-revolutions instead of reducing each sample modulo 360. An F32 or F64 component
-can opt into interpolation for display with
-`metadata={"display_interpolation": "linear"}` in its Python `el.Component`
-declaration. The editor interpolates numeric values at the playback time before
-evaluating animation expressions, so multiple revolutions between samples are
-preserved. Pause and backward seeking use that same recorded phase.
+Each `animate` binding defaults to `interpolation="linear"`. The editor samples
+its F32/F64 inputs at the playhead **before** evaluating `rotation_vector` and
+constructing the quaternion. Record unwrapped degrees for spinning rotors so
+complete revolutions between samples are preserved. With samples 0° and 936°
+10 ms apart, the default joint is at 234° at 2.5 ms, including on backward seeks.
 
-This only affects displayed component values; raw telemetry and plotted
-histories are unchanged. Other components retain sample-and-hold behavior.
-Interpolation requires matching floating-point shapes and a covered cache
-interval. Without a neighboring sample or complete coverage, the editor holds
-the preceding value; it does not extrapolate. Wrapped angles and quaternions
-should not use ordinary linear interpolation. See the drone example's EDU-450
-configuration for RPM-driven propellers.
+Use `interpolation="step"` to hold recorded values instead:
+
+```kdl
+animate joint="Rotor" rotation_vector="(0, drone.phase[0], 0)" interpolation="step"
+```
+
+The Python equivalent is `ui.joint("Rotor", "(0, drone.phase[0], 0)",
+interpolation="step")`. KDL and Python use the same linear default. Existing
+schematics without the option now interpolate. **Wrapped-angle bindings must
+opt into step**: linear interpolation from +179° to −179° would pass through 0°.
+The Crazyflie and DB-client examples explicitly use step for their wrapped rotors.
+
+Interpolation is local to the binding: the same component can drive a smooth
+joint and a stepped joint while inspectors and raw plots retain recorded values.
+Matching floating-point shapes and a covered neighboring pair are required.
+Without a valid pair (including the live edge or a cache gap), the preceding
+recorded value is held; the editor does not extrapolate. Integer inputs hold their
+recorded values, even if the expression later casts them to floating point.
 
 For sparse telemetry, also include `"record_every_tick": "true"` in the metadata of
 the interpolated component when repeated values represent a stopped interval.

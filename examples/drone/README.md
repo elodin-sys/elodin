@@ -50,8 +50,8 @@ The display-only `motor_rotation` component accumulates degrees at the existing
 each step. It does not feed back into thrust or control.
 
 Use the editor's 0.01x playback speed to inspect blade motion. Complete turns
-are retained in the recorded phase, and `display_interpolation: linear`
-interpolates between covered telemetry samples without increasing the simulation
+are retained in the recorded phase, and each joint binding defaults to linear
+interpolation between covered telemetry samples without increasing the simulation
 or telemetry rate. Pause and seek use the selected simulation time, not a
 wall-clock animation. Normal-speed video can still alias fast-spinning blades.
 

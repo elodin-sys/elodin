@@ -603,6 +603,11 @@ fn object_expr(object: &Object3D) -> PyExpr {
                         PyExpr::call("joint")
                             .arg(py_str(&animation.joint_name))
                             .arg(py_str(&animation.eql_expr))
+                            .kw_opt(
+                                "interpolation",
+                                (animation.interpolation == JointInterpolation::Step)
+                                    .then(|| py_str("step")),
+                            )
                     })
                     .collect(),
             ),

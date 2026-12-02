@@ -46,7 +46,6 @@ MotorRotation = ty.Annotated[
         el.ComponentType(el.PrimitiveType.F64, (4,)),
         metadata={
             "element_names": "m1,m2,m3,m4",
-            "display_interpolation": "linear",
             "record_every_tick": "true",
         },
     ),

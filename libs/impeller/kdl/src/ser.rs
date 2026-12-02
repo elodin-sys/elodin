@@ -1330,6 +1330,11 @@ fn serialize_object_3d_mesh(mesh: &Object3DMesh) -> (KdlNode, Vec<KdlNode>) {
                     "rotation_vector",
                     anim.eql_expr.clone(),
                 ));
+                if anim.interpolation == JointInterpolation::Step {
+                    anim_node
+                        .entries_mut()
+                        .push(KdlEntry::new_prop("interpolation", "step"));
+                }
                 animate_nodes.push(anim_node);
             }
             (node, animate_nodes)
@@ -3281,6 +3286,37 @@ object_3d a.world_pos {
         assert_eq!(r#"graph "rocket.fin_deflect[0]" name=Fin"#, serialized);
         let reparsed = parse_schematic(&serialized).unwrap();
         assert_eq!(parsed.elems.len(), reparsed.elems.len());
+    }
+
+    #[test]
+    fn animation_interpolation_defaults_and_step_roundtrip() {
+        let source = r#"object_3d "drone.world_pos" {
+    glb path="drone.glb"
+    animate joint="Smooth" rotation_vector="(0, drone.phase, 0)"
+    animate joint="Held" rotation_vector="(0, drone.phase, 0)" interpolation="step"
+}"#;
+        let parsed = parse_schematic(source).unwrap();
+        let SchematicElem::Object3d(object) = &parsed.elems[0] else {
+            panic!()
+        };
+        let Object3DMesh::Glb { animations, .. } = &object.mesh else {
+            panic!()
+        };
+        assert_eq!(animations[0].interpolation, JointInterpolation::Linear);
+        assert_eq!(animations[1].interpolation, JointInterpolation::Step);
+        let serialized = serialize_schematic(&parsed);
+        assert!(
+            serialized.contains("interpolation=step")
+                || serialized.contains("interpolation=\"step\"")
+        );
+        assert_eq!(parse_schematic(&serialized).unwrap(), parsed);
+        for invalid in ["\"cubic\"", "42", "#true"] {
+            let source = source.replace(
+                "interpolation=\"step\"",
+                &format!("interpolation={invalid}"),
+            );
+            assert!(parse_schematic(&source).is_err());
+        }
     }
 
     #[test]

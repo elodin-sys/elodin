@@ -1,9 +1,9 @@
-//! Opt-in floating-point interpolation for display, never for stored telemetry.
+//! Floating-point cache sampling for animation bindings, never stored telemetry.
 use super::{ComponentValue, TelemetryCache};
 use impeller::types::{ComponentId, Timestamp};
 use nox::ArrayBuf;
 
-pub(crate) fn sample_linear(
+pub fn sample_linear(
     cache: &TelemetryCache,
     id: &ComponentId,
     time: Timestamp,
@@ -150,81 +150,5 @@ mod tests {
             cache.mark_covered(id, Timestamp(0), Timestamp(11));
             assert!(sample_linear(&cache, &id, Timestamp(5)).is_none());
         }
-    }
-    #[test]
-    fn display_opt_in_applies_at_playhead_without_mutating_recorded_values() {
-        use crate::{
-            ComponentAdapters, ComponentMetadataRegistry, ComponentPathRegistry, EntityMap,
-            apply_cached_data,
-        };
-        use bevy::prelude::{App, Update};
-        use impeller_wkt::{ComponentMetadata, CurrentTimestamp};
-
-        let (mut cache, id) = cache();
-        cache.coverage.clear();
-        let held = cache
-            .get_at_or_before(&id, Timestamp(5_000))
-            .unwrap()
-            .clone();
-        let mut app = App::new();
-        app.insert_resource(cache)
-            .insert_resource(CurrentTimestamp(Timestamp(5_000)))
-            .init_resource::<ComponentAdapters>()
-            .init_resource::<ComponentMetadataRegistry>()
-            .init_resource::<ComponentPathRegistry>()
-            .init_resource::<EntityMap>()
-            .add_systems(Update, apply_cached_data);
-        let entity = app.world_mut().spawn(held).id();
-        app.world_mut()
-            .resource_mut::<EntityMap>()
-            .insert(id, entity);
-        app.update();
-        let read = |app: &App| {
-            let ComponentValue::F64(v) = app.world().get::<ComponentValue>(entity).unwrap() else {
-                panic!()
-            };
-            v.buf.as_buf().to_vec()
-        };
-        assert_eq!(read(&app), vec![0.0, 0.0]);
-        app.world_mut()
-            .resource_mut::<ComponentMetadataRegistry>()
-            .insert(
-                id,
-                ComponentMetadata {
-                    component_id: id,
-                    name: "drone.motor_rotation".into(),
-                    metadata: [("display_interpolation".into(), "linear".into())].into(),
-                },
-            );
-        app.update();
-        assert_eq!(read(&app), vec![0.0, 0.0]); // No coverage yet.
-        app.world_mut()
-            .resource_mut::<TelemetryCache>()
-            .mark_covered(id, Timestamp(0), Timestamp(10_001));
-        app.update(); // Coverage alone must refresh a paused display.
-        assert_eq!(read(&app), vec![468.0, -468.0]);
-        let generation = app.world().resource::<TelemetryCache>().generation();
-        app.world_mut()
-            .resource_mut::<TelemetryCache>()
-            .mark_covered(id, Timestamp(0), Timestamp(10_001));
-        assert_eq!(
-            app.world().resource::<TelemetryCache>().generation(),
-            generation
-        );
-        app.update(); // Paused: no wall-clock drift.
-        assert_eq!(read(&app), vec![468.0, -468.0]);
-        app.world_mut().resource_mut::<CurrentTimestamp>().0 = Timestamp(2_500);
-        app.update();
-        assert_eq!(read(&app), vec![234.0, -234.0]);
-        app.world_mut()
-            .resource_mut::<ComponentMetadataRegistry>()
-            .clear();
-        app.update(); // Opting out at the same timestamp restores sample-and-hold.
-        assert_eq!(read(&app), vec![0.0, 0.0]);
-        let raw = app.world().resource::<TelemetryCache>();
-        let ComponentValue::F64(v) = raw.get_at_or_before(&id, Timestamp(5_000)).unwrap() else {
-            panic!()
-        };
-        assert_eq!(v.buf.as_buf(), &[0.0, 0.0]);
     }
 }

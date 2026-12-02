@@ -7,11 +7,10 @@ import sys
 import time
 from pathlib import Path
 
-import pytest
-
 import elodin as el
 import elodin.db as edb
-import elodin.ui as ui
+import pytest
+from elodin import ui
 
 REPO = Path(__file__).resolve().parents[4]
 EXAMPLES = REPO / "examples"
@@ -581,3 +580,30 @@ def test_push_to_embedded_server(tmp_path):
         pytest.fail(f"asset HTTP GET {url} failed: {last_err}")
     finally:
         server.stop()
+
+
+def test_joint_interpolation_default_step_and_python_roundtrip():
+    schematic = ui.schematic(
+        ui.object_3d(
+            "drone.world_pos",
+            mesh=ui.glb("drone.glb"),
+            animate=[
+                ui.joint("Smooth", "(0, drone.phase[0], 0)"),
+                ui.joint("Held", "(0, drone.phase[0], 0)", interpolation="step"),
+            ],
+        )
+    )
+    kdl = schematic.emit_kdl()
+    assert "interpolation=step" in kdl or 'interpolation="step"' in kdl
+    assert _canonical(ui.from_kdl(kdl)) == _canonical(schematic)
+    namespace = {}
+    exec(ui.to_python(kdl), namespace)
+    assert _canonical(namespace["build"]()) == _canonical(schematic)
+    with pytest.raises(ValueError, match="interpolation"):
+        ui.joint("Invalid", "(0, 0, 0)", interpolation="cubic")
+
+
+@pytest.mark.parametrize("example", ["crazyflie-edu", "db-client"])
+def test_wrapped_rotor_bindings_explicitly_hold_samples(example):
+    schematic = _load_example(EXAMPLES / example / "schematic.py", "wrapped_rotors").build()
+    assert schematic.emit_kdl().count("interpolation=step") == 4
