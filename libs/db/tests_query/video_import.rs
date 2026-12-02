@@ -3,11 +3,14 @@
 use std::path::Path;
 
 use elodin_db::DB;
-use impeller::types::{ComponentId, Timestamp};
+use elodin_db::video_frames::{VideoFormat, VideoFrames};
+use impeller::types::{ComponentId, Timestamp, msg_id};
 use impeller_wkt::{SensorCameraConfig, VIDEO_ASSET_METADATA_KEY};
 use muxide::api::{MuxerBuilder, VideoCodec};
 use openh264::OpenH264API;
+use openh264::decoder::Decoder;
 use openh264::encoder::{Encoder, EncoderConfig, FrameRate, IntraFramePeriod, SpsPpsStrategy};
+use openh264::formats::YUVSource;
 use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use rtsp_ingest::annexb::{annexb_contains_idr, nal_type, nal_unit_type, split_annexb_nals};
 
@@ -17,6 +20,12 @@ const FRAMES: usize = 30;
 // 25 fps lands exactly on the MP4's 90 kHz timescale.
 const FRAME_US: i64 = 40_000;
 const NAME: &str = "cam";
+
+fn rgba_frame(step: usize) -> Vec<u8> {
+    (0..WIDTH * HEIGHT)
+        .flat_map(|pixel| [(pixel + step * 7) as u8, (step * 40) as u8, 128, 255])
+        .collect()
+}
 
 fn encode_frames() -> Vec<Vec<u8>> {
     let config = EncoderConfig::new()
@@ -28,9 +37,7 @@ fn encode_frames() -> Vec<Vec<u8>> {
         Encoder::with_api_config(OpenH264API::from_source(), config).expect("openh264 init");
     (0..FRAMES)
         .map(|step| {
-            let frame: Vec<u8> = (0..WIDTH * HEIGHT)
-                .flat_map(|pixel| [(pixel + step * 7) as u8, (step * 9) as u8, 128, 255])
-                .collect();
+            let frame = rgba_frame(step);
             let rgba = RgbaSliceU8::new(&frame, (WIDTH, HEIGHT));
             encoder
                 .encode(&YUVBuffer::from_rgb_source(rgba))
@@ -302,4 +309,208 @@ fn sample_past_the_end_of_the_file_is_rejected() {
         .expect_err("a sample past the end fails the import");
     assert!(err.to_string().contains("truncated"), "{err}");
     assert_untouched(&db_path, NAME);
+}
+
+fn message_at(db: &DB, timestamp: i64) -> Option<(i64, Vec<u8>)> {
+    db.with_state(|state| {
+        let log = state.get_msg_log(msg_id("cam.raw"))?;
+        let requested = Timestamp(timestamp);
+        if log
+            .timestamps()
+            .first()
+            .is_some_and(|first| requested < *first)
+        {
+            return None;
+        }
+        let (selected, payload) = log.get_nearest(requested)?;
+        Some((selected.0, payload.to_vec()))
+    })
+}
+
+fn walk_timestamps(mut read: impl FnMut(i64) -> Option<i64>, start: i64) -> Vec<i64> {
+    let mut found = Vec::new();
+    let mut cursor = start;
+    while let Some(timestamp) = read(cursor) {
+        found.push(timestamp);
+        cursor = timestamp - 1;
+    }
+    found.reverse();
+    found
+}
+
+fn slice_nals(packet: &[u8]) -> Vec<Vec<u8>> {
+    split_annexb_nals(packet)
+        .into_iter()
+        .filter(|nal| {
+            matches!(
+                nal_unit_type(nal),
+                Some(nal_type::NON_IDR_SLICE | nal_type::IDR_SLICE)
+            )
+        })
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+fn decode_annexb(frames: &mut VideoFrames, range: std::ops::RangeInclusive<usize>) -> Vec<u8> {
+    let mut decoder = Decoder::new().expect("decoder");
+    let mut image = None;
+    for index in range {
+        let packet = frames.annexb(index).expect("annexb");
+        if let Some(yuv) = decoder.decode(&packet).expect("decode") {
+            let (width, height) = yuv.dimensions();
+            let mut rgba = vec![0; width * height * 4];
+            yuv.write_rgba8(&mut rgba);
+            image = Some(rgba);
+        }
+    }
+    image.expect("decoded frame")
+}
+
+fn green_mean(rgba: &[u8]) -> f64 {
+    let mut sum = 0.0;
+    let mut count = 0.0;
+    for pixel in rgba.as_chunks::<4>().0 {
+        sum += f64::from(pixel[1]);
+        count += 1.0;
+    }
+    sum / count
+}
+
+#[test]
+fn imported_video_reads_like_a_raw_camera_message_log() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let clip = tempdir.path().join(format!("{NAME}.mp4"));
+    let db_path = tempdir.path().join("db");
+    let source = encode_frames();
+    let raw: Vec<Vec<u8>> = (0..FRAMES).map(rgba_frame).collect();
+    let mut muxer = MuxerBuilder::new(std::fs::File::create(&clip).expect("create mp4"))
+        .video(VideoCodec::H264, WIDTH as u32, HEIGHT as u32, 25.0)
+        .build()
+        .expect("muxer");
+    for (index, frame) in source.iter().enumerate() {
+        muxer
+            .write_video(index as f64 / 25.0, frame, annexb_contains_idr(frame))
+            .expect("write_video");
+    }
+    muxer.finish().expect("finish");
+
+    let start = 50_000_000;
+    let offset = 5_000_000;
+    let first = start + offset;
+    new_db(&db_path, start);
+    {
+        let db = DB::open(db_path.clone()).expect("DB::open");
+        for (index, frame) in raw.iter().enumerate() {
+            db.push_msg(
+                Timestamp(first + index as i64 * FRAME_US),
+                msg_id("cam.raw"),
+                frame,
+            )
+            .expect("push frame");
+        }
+    }
+    elodin_db::import_video::run(db_path.clone(), clip, None, Some(offset), None).expect("import");
+
+    let db = DB::open(db_path).expect("DB::open");
+    let (index_times, index_values) = index_rows(&db, NAME);
+    assert_eq!(index_values[FRAMES], -1);
+    let mut video = VideoFrames::open(&db, NAME).expect("open").expect("asset");
+
+    assert!(message_at(&db, first - 1).is_none());
+    assert!(
+        video
+            .bytes_at(&db, Timestamp(first - 1), VideoFormat::Rgba)
+            .unwrap()
+            .is_none()
+    );
+
+    for index in 0..FRAMES {
+        let at = first + index as i64 * FRAME_US;
+        let (message_at_ts, message) = message_at(&db, at).expect("message frame");
+        let (video_at_ts, decoded) = video
+            .bytes_at(&db, Timestamp(at), VideoFormat::Rgba)
+            .unwrap()
+            .expect("video frame");
+        assert_eq!(message_at_ts, at);
+        assert_eq!(video_at_ts.0, at);
+        assert_eq!(message, raw[index]);
+        let green_error = (green_mean(&decoded) - f64::from((index * 40) as u8)).abs();
+        assert!(
+            green_error < 20.0,
+            "frame {index} green error {green_error}"
+        );
+        let mean_abs = message
+            .iter()
+            .zip(&decoded)
+            .map(|(raw, decoded)| i32::from(*raw).abs_diff(i32::from(*decoded)))
+            .sum::<u32>() as f64
+            / message.len() as f64;
+        assert!(mean_abs < 40.0, "frame {index} mean abs {mean_abs}");
+
+        if index + 1 < FRAMES {
+            let between = at + FRAME_US / 2;
+            let (held_message, _) = message_at(&db, between).expect("held message");
+            let (held_video, _) = video
+                .bytes_at(&db, Timestamp(between), VideoFormat::Rgba)
+                .unwrap()
+                .expect("held video");
+            assert_eq!(held_message, at);
+            assert_eq!(held_video.0, at);
+        }
+        if index > 0 {
+            let delayed = at - 33_000;
+            let (delayed_message, _) = message_at(&db, delayed).expect("delayed message");
+            let (delayed_video, _) = video
+                .bytes_at(&db, Timestamp(delayed), VideoFormat::Rgba)
+                .unwrap()
+                .expect("delayed video");
+            assert_eq!(delayed_message, at - FRAME_US);
+            assert_eq!(delayed_video.0, at - FRAME_US);
+        }
+    }
+
+    let terminator = index_times[FRAMES];
+    let (last_message, _) = message_at(&db, terminator).expect("message holds the last frame");
+    assert_eq!(last_message, first + (FRAMES as i64 - 1) * FRAME_US);
+    assert!(
+        video
+            .bytes_at(&db, Timestamp(terminator), VideoFormat::Rgba)
+            .unwrap()
+            .is_none(),
+        "the -1 sample ends the clip"
+    );
+
+    let last_frame = first + (FRAMES as i64 - 1) * FRAME_US;
+    let message_times = walk_timestamps(
+        |cursor| message_at(&db, cursor).map(|(ts, _)| ts),
+        last_frame,
+    );
+    let video_times = walk_timestamps(
+        |cursor| video.frame_at(&db, Timestamp(cursor)).map(|(ts, _)| ts.0),
+        last_frame,
+    );
+    assert_eq!(message_times.len(), FRAMES);
+    assert_eq!(video_times, message_times);
+
+    for (index, encoded) in source.iter().enumerate() {
+        let packet = video.annexb(index).expect("annexb");
+        assert_eq!(slice_nals(&packet), slice_nals(encoded));
+        if video.is_sync(index) {
+            let nals = split_annexb_nals(&packet);
+            assert_eq!(nal_unit_type(nals[0]), Some(nal_type::SPS));
+            assert_eq!(nal_unit_type(nals[1]), Some(nal_type::PPS));
+        }
+        let keyframe = (0..=index)
+            .rev()
+            .find(|n| video.is_sync(*n))
+            .expect("keyframe");
+        let fresh = decode_annexb(&mut video, keyframe..=index);
+        assert_eq!(video.rgba(index).expect("rgba"), fresh);
+    }
+
+    let _ = video.rgba(FRAMES - 1).expect("last frame");
+    let jumped = video.rgba(3).expect("frame 3 after a later frame");
+    let continued = video.rgba(4).expect("frame 4 continues");
+    assert_eq!(jumped, decode_annexb(&mut video, 0..=3));
+    assert_eq!(continued, decode_annexb(&mut video, 0..=4));
 }
