@@ -171,6 +171,7 @@ openh264 = { version = "0.8", optional = true }
 scuffle-h264 = { version = "0.2", optional = true }
 
 re_mp4 = "0.6"
+rtsp-ingest.path = "../rtsp-ingest"
 
 # foxglove-compatible mcap export
 mcap = { version = "0.25", optional = true }

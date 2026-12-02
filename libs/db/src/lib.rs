@@ -93,6 +93,8 @@ pub(crate) mod time_series;
 pub mod trim;
 pub mod truncate;
 pub mod utils;
+#[cfg(feature = "video-export")]
+pub mod video_frames;
 mod vtable_stream;
 mod watch;
 
