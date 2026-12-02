@@ -26,7 +26,7 @@ elodin-db lua
 ## Running the Database
 
 ```bash
-elodin-db run <bind_addr> <data_dir> [--config <lua_file>] [--assets <dir>] [--log-level <level>]
+elodin-db run <bind_addr> <data_dir> [--config <lua_file>] [--assets <dir>] [--log-level <level>] [--read-only]
 ```
 
 | Parameter | Example | Purpose |
@@ -36,6 +36,7 @@ elodin-db run <bind_addr> <data_dir> [--config <lua_file>] [--assets <dir>] [--l
 | `--config` | `libs/db/examples/db-config.lua` | Lua configuration script |
 | `--assets` | `/var/lib/elodin/assets` | Source `assets/` tree to ingest on **fresh** DB create (overrides `ELODIN_ASSETS`) |
 | `--log-level` | `warn` | Log verbosity: error, warn, info, debug, trace |
+| `--read-only` | | Open an existing database read-only. Time-series files are mapped read-only and client writes (Impeller and gRPC) are rejected. Cannot be combined with `--follows`, `--reset`, or `--start-timestamp`. Asset ingest and HTTP asset uploads are disabled. |
 
 Impeller TCP listens on port `N` (e.g. `2240`). The **DB Asset Server** always binds `N+1` (e.g. `2241`) and serves `{data_dir}/assets/` over HTTP. Do not put a follower Impeller listener on `N+1`.
 

@@ -63,7 +63,7 @@ pub async fn run_recipe_at_with_execution(
     cancel_token: CancelToken,
     addr: SocketAddr,
     execution: RecipeExecution,
-    hold_for_editor: bool,
+    interactive: bool,
     terrain_offline: bool,
 ) -> miette::Result<()> {
     let mut path = if path.is_dir() {
@@ -121,10 +121,10 @@ pub async fn run_recipe_at_with_execution(
     if let Ok(exe) = std::env::current_exe() {
         pin_render_server_recipe(&mut recipe, &exe);
     }
-    if hold_for_editor {
+    if interactive {
         hold_sim_for_editor(&mut recipe);
     }
-    set_terrain_access(&mut recipe, terrain_offline);
+    set_launch_environment(&mut recipe, interactive, terrain_offline);
 
     // Run the whole sim stack (sim + Betaflight/controller/render-server) inside
     // one prioritized cgroup so it is scheduled promptly under contention
@@ -202,15 +202,19 @@ fn pin_render_server_recipe_inner(recipe: &mut s10::Recipe, exe: &str) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn set_terrain_access(recipe: &mut s10::Recipe, offline: bool) {
+fn set_launch_environment(recipe: &mut s10::Recipe, interactive: bool, offline: bool) {
     let value = if offline { "1" } else { "0" };
     match recipe {
         s10::Recipe::Group(group) => {
             for child in group.recipes.values_mut() {
-                set_terrain_access(child, offline);
+                set_launch_environment(child, interactive, offline);
             }
         }
         s10::Recipe::Sim(sim) => {
+            sim.env.insert(
+                "ELODIN_INTERACTIVE".into(),
+                u8::from(interactive).to_string(),
+            );
             sim.env
                 .insert("ELODIN_TERRAIN_OFFLINE".into(), value.into());
         }
@@ -250,7 +254,20 @@ mod tests {
 
     use s10::{GroupRecipe, ProcessArgs, ProcessRecipe, Recipe, RestartPolicy};
 
-    use super::{pin_render_server_recipe, set_terrain_access};
+    use super::{pin_render_server_recipe, set_launch_environment};
+
+    #[test]
+    fn simulation_receives_the_launch_mode_independently_of_terrain() {
+        let sim = toml::from_str("path = 'main.py'").unwrap();
+        let mut recipe = Recipe::Sim(sim);
+        for (interactive, expected) in [(true, "1"), (false, "0")] {
+            set_launch_environment(&mut recipe, interactive, false);
+            let Recipe::Sim(sim) = &recipe else {
+                unreachable!()
+            };
+            assert_eq!(sim.env["ELODIN_INTERACTIVE"], expected);
+        }
+    }
 
     #[test]
     fn terrain_offline_reaches_nested_render_processes_and_can_be_disabled() {
@@ -266,7 +283,7 @@ mod tests {
             )]),
         });
         for (offline, expected) in [(true, "1"), (false, "0")] {
-            set_terrain_access(&mut recipe, offline);
+            set_launch_environment(&mut recipe, true, offline);
             let Recipe::Group(group) = &recipe else {
                 panic!("expected group")
             };

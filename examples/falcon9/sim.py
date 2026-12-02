@@ -1522,6 +1522,46 @@ def build_passive(
 N2_INITIAL_KG = 800.0  # EST cold-gas budget (flip + coast + descent attitude)
 
 
+IR_CAM_EFFECT_PARAMS = {
+    "palette": "white_hot",
+    # scene
+    "t_air_c": 30.0,
+    "t_sky_zenith_c": -50.0,
+    "t_base_c": 45.0,
+    "sun_gain": 10.0,
+    "transmission_km": 8.0,
+    "clutter_sigma_c": 0.0,
+    "clutter_scale_m": 1.0,
+    "clutter_gain": 0.5,
+    "clutter_octaves": 1,
+    # detector
+    "dde": 0.6,
+    "mtf_blur_px": 0.65,
+    "vignette": 0.1,
+    "sky_offset_dn": 2.0,
+    "temporal_noise_sigma_dn": 2.526,
+    "column_fpn_sigma_dn": 0.25,
+    "dead_pixel_ppm": 0.0,
+    "agc": {
+        "mode": "auto",
+        "min_c": 20.0,
+        "max_c": 60.0,
+        "gamma": 1.0,
+        "low": 0.01,
+        "high": 0.99,
+        "target_median": 0.35,
+        "hot_tail_median": 0.5,
+        "smoothing": 0.9,
+        "min_span_c": 2.0,
+        "max_span_c": 120.0,
+        "gamma_range": [0.25, 4.0],
+        "min_ground_fraction": 0.02,
+        "stats_range_c": [-60.0, 140.0],
+        "update_hz": 10.0,
+    },
+}
+
+
 def booster_propulsion_components(lox_kg: float = LOX_LOAD_KG, rp1_kg: float = RP1_LOAD_KG) -> list:
     """The propulsion/effector component set for the booster entity."""
     return [
@@ -1666,7 +1706,6 @@ def build_powered(
     )
     # Look aft from above the grid fins, with the two near-side fins framing
     # the booster. Roll the image so their steering motion reads left/right.
-    # The local preview shares the scene's particles and terrain.
     world.sensor_camera(
         entity=booster,
         name="ir_cam",
@@ -1680,13 +1719,9 @@ def build_powered(
         fps=20.0,
         cinematic=True,
         render_local=True,
-        effect="thermal",
-        effect_params={
-            "palette": "white_hot",
-            # Preserve the shaded fin's lattice instead of clipping it to black.
-            "contrast": 0.85,
-            "noise_sigma": 0.003,
-        },
+        effect="lwir",
+        ev100=13.5,
+        effect_params=IR_CAM_EFFECT_PARAMS,
     )
     effectors = gravity_and_frame_forces | apply_body_wrenches
     plant = (

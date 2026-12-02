@@ -70,7 +70,10 @@ the editor.
 
 `bdx.ir_cam` emulates the customer's Boson+ 640 `22640A018-6IARX`: 640×512
 at 60 Hz with an 18° horizontal f/1.0 lens, white-hot AGC, DDE, optical
-softening, and detector noise. It uses a final render-server sensor-output
+softening, detector noise, and world-anchored terrain clutter for ground
+detail finer than the terrain texture. Every value lives in `boson640p.py`
+(`BOSON_640P`), shared by `main.py`, `visual_check.py` and the maneuver sim;
+Elodin hard-codes none of it. It uses a final render-server sensor-output
 pass over the normal terrain camera. The target drone is tagged at 18 °C,
 so its mask renders as the cold dark silhouette seen in the reference
 flight recording. `bdx.fpv_cam` remains the independent cinematic RGB
@@ -143,6 +146,32 @@ The second command expects one raw 640×512 RGBA frame exported from
 `bdx.ir_cam`. The same acceptance ranges run in pytest when
 `ELODIN_LWIR_FRAME` points to that file.
 
+### Tuning the LWIR profile
+
+Edit `boson640p.py`, then record and replay. The maneuver sim flies a fixed
+level, sky, loop and straight-down sequence over the atlas terrain (generate
+it first, as above) and writes
+native frames, `report.json` metrics and `montage.png`. Its 300 m
+straight-down `loop_down` frame is the view to compare with
+`tests/data/boson_reference_metrics.json`:
+
+```bash
+D=/tmp/lwir-tune
+ELODIN_LWIR_MANEUVER_OUT=$D ELODIN_DB_PATH=$D/db \
+  elodin run scripts/boson_ref/lwir_maneuver_sim.py
+```
+
+Judge the look by replaying either recording in the editor, holding the
+playhead for a screenshot. Delete the PNG first; the capture waits for it to
+appear. The maneuver layout has an `LWIR` tab; for `main.py` record with
+`ELODIN_NON_INTERACTIVE=1 ELODIN_MAX_TICKS=7500 ELODIN_DB_PATH=...` and use
+the Main View's LWIR pane.
+
+```bash
+ELODIN_SCREENSHOT=$D/loop_down.png ELODIN_SCREENSHOT_TIME=16 \
+ELODIN_SCREENSHOT_DELAY=12 ELODIN_SCREENSHOT_EXIT=1 elodin editor $D/db
+```
+
 ### Control mapping (Mode 2)
 
 | Gamepad | Keyboard | Control |
@@ -197,6 +226,7 @@ mass updates as it burns, and an empty tank is a flameout. Thrust acts
 ```
 examples/rc-jet/
 ├── main.py              # scenario select, ECEF world, builds the Python schematic
+├── boson640p.py         # Boson+ 640 LWIR sensor-camera profile
 ├── bdx_schematic.py     # editor layout (terrain + GLB + sensor views)
 ├── terrain_schematic.py # static default / generated-atlas terrain selector
 ├── visual_check_schematic.py # layout for the RGBA/gray8 LWIR parity check
