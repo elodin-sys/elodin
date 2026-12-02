@@ -9,7 +9,7 @@ use crate::prepared::{
     BatchHandle, CallbackCounters, ComponentHandle, HistoryHandle, PreCommit, PythonPreCommit,
     TimestampedWriter,
 };
-use crate::step_context::StepContext;
+use crate::step_context::{StepContext, new_video_readers};
 use crate::system::{CompiledSystemExt, PySystem};
 use crate::tick_metrics::Timing;
 use crate::witness::{Channels, DeterminismTrace, Witness};
@@ -1098,6 +1098,9 @@ impl WorldBuilder {
                     .store(self.validation_failures, atomic::Ordering::Relaxed);
                 let hooks = hook_list(py, pre_commit)?;
                 let (pre_step_counters, post_step_counters) = (counters.clone(), counters.clone());
+                let video_readers = new_video_readers();
+                let (pre_video_readers, post_video_readers) =
+                    (video_readers.clone(), video_readers);
                 let step_callbacks = pre_step.is_some() || post_step.is_some();
                 let synchronous_commits = synchronous_commits || self.uses_history;
                 let db_server = elodin_db::Server::new(&db_path, addr)
@@ -1212,6 +1215,7 @@ impl WorldBuilder {
                                                         start_timestamp,
                                                         pre_step_cancel_token.clone(),
                                                         pre_step_counters.clone(),
+                                                        pre_video_readers.clone(),
                                                     );
                                                     match Py::new(py, ctx) {
                                                         Ok(ctx_py) => {
@@ -1252,6 +1256,7 @@ impl WorldBuilder {
                                                         start_timestamp,
                                                         post_step_cancel_token.clone(),
                                                         post_step_counters.clone(),
+                                                        post_video_readers.clone(),
                                                     );
                                                     match Py::new(py, ctx) {
                                                         Ok(ctx_py) => {

@@ -2,18 +2,26 @@
 //! component data directly to the database without needing a separate TCP connection.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use elodin_db::DB;
+use elodin_db::video_frames::{VideoFormat, VideoFrames};
 use impeller::types::{ComponentId, PrimType, Timestamp};
 use numpy::{PyArray1, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use stellarator::util::CancelToken;
 
 use crate::Error;
 use crate::prepared::CallbackCounters;
+
+pub(crate) type VideoReaders = Arc<Mutex<HashMap<String, VideoFrames>>>;
+
+pub(crate) fn new_video_readers() -> VideoReaders {
+    Arc::new(Mutex::new(HashMap::new()))
+}
 
 /// Helper function to convert a byte buffer to a numpy array based on primitive type.
 fn buf_to_numpy_array<'py>(py: Python<'py>, buf: &[u8], prim_type: PrimType) -> Bound<'py, PyAny> {
@@ -123,9 +131,11 @@ pub struct StepContext {
     /// Optional cancel token to gracefully terminate s10-managed recipes
     recipe_cancel_token: Option<CancelToken>,
     counters: Arc<CallbackCounters>,
+    video_readers: VideoReaders,
 }
 
 impl StepContext {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<DB>,
         tick_counter: Arc<AtomicU64>,
@@ -134,6 +144,7 @@ impl StepContext {
         start_timestamp: Timestamp,
         recipe_cancel_token: Option<CancelToken>,
         counters: Arc<CallbackCounters>,
+        video_readers: VideoReaders,
     ) -> Self {
         Self {
             db,
@@ -143,6 +154,7 @@ impl StepContext {
             start_timestamp,
             recipe_cancel_token,
             counters,
+            video_readers,
         }
     }
 
@@ -174,6 +186,7 @@ mod tests {
             Timestamp(10),
             None,
             Default::default(),
+            new_video_readers(),
         );
         let pending = db
             .path
@@ -222,6 +235,7 @@ mod tests {
             Timestamp::EPOCH,
             None,
             Default::default(),
+            new_video_readers(),
         );
 
         Python::with_gil(|py| {
@@ -255,6 +269,7 @@ mod tests {
             Timestamp::EPOCH,
             None,
             Default::default(),
+            new_video_readers(),
         );
 
         Python::with_gil(|py| {
@@ -507,6 +522,49 @@ impl StepContext {
             let data = numpy::PyArray1::from_vec(py, payload.to_vec()).into_any();
             Ok(Some((selected.0, data)))
         })
+    }
+
+    /// The imported video frame at or before `timestamp`, and that frame's timestamp.
+    ///
+    /// `format` is `"rgba"` (decoded pixels, the default) or `"annexb"` (one
+    /// H.264 access unit). This reads an MP4 stored by `elodin-db import-video`.
+    /// A sensor-camera message log is still read with `read_msg_at`.
+    #[pyo3(signature = (name, timestamp, format="rgba"))]
+    fn read_video_at<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        timestamp: i64,
+        format: &str,
+    ) -> Result<Option<(i64, Bound<'py, PyAny>)>, Error> {
+        self.count_operation();
+        let format = match format {
+            "rgba" => VideoFormat::Rgba,
+            "annexb" => VideoFormat::AnnexB,
+            other => {
+                return Err(Error::PyO3(PyValueError::new_err(format!(
+                    "video format must be \"rgba\" or \"annexb\", got {other:?}"
+                ))));
+            }
+        };
+        let mut readers = self
+            .video_readers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if !readers.contains_key(name) {
+            match VideoFrames::open(&self.db, name)? {
+                Some(frames) => {
+                    readers.insert(name.to_string(), frames);
+                }
+                None => return Ok(None),
+            }
+        }
+        let frames = readers.get_mut(name).expect("video reader was just opened");
+        let Some((selected, bytes)) = frames.bytes_at(&self.db, Timestamp(timestamp), format)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((selected.0, PyArray1::from_vec(py, bytes).into_any())))
     }
 
     /// Return the newest message's timestamp and payload.
