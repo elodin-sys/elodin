@@ -62,7 +62,7 @@ VIDEO_SOURCE=stream elodin editor examples/video-sources/main.py
 3. Import it so its first frame lands 5 seconds into the recording:
 
    ```bash
-   elodin-db import-video ./video-sources-none-db clip.mp4 --name ball.cam --offset 5000000
+   elodin-db import-video ./video-sources-none-db clip.mp4 --name ball.cam --offset 5s
    ```
 
 4. Replay the recording:
@@ -78,8 +78,10 @@ the clip's counter reads 0, and at 8 s it reads 3.
 
 ## Aligning a Real Video
 
-- `--offset` is in microseconds from the database's playback start: its recorded
-  start time, or its first sample when none was recorded.
+- `--offset` is a duration from the database's playback start: its recorded
+  start time, or its first sample when none was recorded. Suffixes are `s`,
+  `ms`, `us` (or `µs`), and `ns`, for example `5s`. A bare number is
+  microseconds and prints a warning.
 - `--start-timestamp` places the first frame at an absolute timestamp instead,
   for example a µs value copied from the editor's TIME field.
 - `--name` defaults to the file name without its extension.

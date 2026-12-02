@@ -1269,7 +1269,7 @@ Import while the database is stopped.
 ###### **Options**
 
 * `--name <NAME>` — Component name for the video, and the name the panel uses. Defaults to the file name without its extension. Must be a single path segment.
-* `--offset <OFFSET>` — Microseconds from the database's playback start to the first frame. The playback start is the recorded start time, or the first sample when none was recorded. Default: `0`.
+* `--offset <DURATION>` — Time from the database's playback start to the first frame, for example `5s`, `1500ms`, or `5000000us` (`µs` is the same as `us`, and `ns` is nanoseconds). A bare number is microseconds and prints a warning. The playback start is the recorded start time, or the first sample when none was recorded. Default: `0`.
 * `--start-timestamp <START_TIMESTAMP>` — Absolute timestamp in microseconds for the first frame, for example a value copied with the editor TIME field's **µs** button. Conflicts with `--offset`.
 
 Later frames keep their spacing from the file, so frame `i` lands at the first frame's timestamp plus its presentation time. The stored value is the sample index, not the frame bytes.
@@ -1296,7 +1296,7 @@ Later frames keep their spacing from the file, so frame `i` lands at the first f
 
 ```bash
 # First frame 5 s after the recording starts
-elodin-db import-video ./flight-db flight.mp4 --name drone.fpv --offset 5000000
+elodin-db import-video ./flight-db flight.mp4 --name drone.fpv --offset 5s
 
 # First frame at an absolute timestamp copied from the editor
 elodin-db import-video ./flight-db flight.mp4 --name drone.fpv --start-timestamp 1764547200000000

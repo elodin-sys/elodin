@@ -393,9 +393,13 @@ struct ImportVideoArgs {
     name: Option<String>,
     #[clap(
         long,
-        help = "Microseconds from the database's playback start to the first frame (default 0)"
+        value_name = "DURATION",
+        value_parser = clap::value_parser!(elodin_db::query::RowDescription),
+        allow_negative_numbers = true,
+        allow_hyphen_values = true,
+        help = "Time from the database's playback start to the first frame, e.g. 5s, 1500ms, 5000000us (a bare number is microseconds)"
     )]
-    offset: Option<i64>,
+    offset: Option<elodin_db::query::RowDescription>,
     #[clap(
         long,
         conflicts_with = "offset",
@@ -886,7 +890,9 @@ async fn main() -> miette::Result<()> {
             args.path,
             args.video,
             args.name,
-            args.offset,
+            args.offset
+                .as_ref()
+                .map(elodin_db::import_video::offset_micros),
             args.start_timestamp,
         )
         .into_diagnostic(),
