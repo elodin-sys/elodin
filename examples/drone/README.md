@@ -40,10 +40,10 @@ uvx --from jupyter-core --with jupyter jupyter lab --notebook-dir=analysis/
 From the repository root, in the development shell:
 
 ```sh
-ELODIN_DRONE_MODEL=edu-450 elodin editor examples/drone/main.py
+elodin editor examples/drone/main.py
 ```
 
-The default remains the Talon. The EDU-450 asset has four named rotor nodes;
+The example uses the EDU-450 quadrotor. Its asset has four named rotor nodes;
 each follows its own simulated motor RPM and the frame's spin direction.
 The display-only `motor_rotation` component accumulates degrees at the existing
 900 Hz motor update rate (`RPM * 6` degrees/second), using the updated RPM for
@@ -54,6 +54,14 @@ are retained in the recorded phase, and `display_interpolation: linear`
 interpolates between covered telemetry samples without increasing the simulation
 or telemetry rate. Pause and seek use the selected simulation time, not a
 wall-clock animation. Normal-speed video can still alias fast-spinning blades.
+
+Wrapping phase alone does not smooth sample-and-hold playback. At 15,600 RPM,
+100 Hz telemetry advances 936 degrees per sample. For example, interpolating
+modulo-360 samples at 2.5 ms produces 54 degrees instead of 234 degrees.
+Modulo 36,000 postpones the discontinuity: across the 380–390 ms wrap, ordinary
+interpolation at 381.25 ms is also 180 degrees off. Period-aware unwrapping at
+36,000 degrees recovers this test trajectory, but still requires an interpolation
+rule; storing unwrapped phase avoids that additional wrap policy.
 
 The opt-in display metadata supports F32/F64 values of matching shape. Other
 components retain sample-and-hold behavior. Missing cache coverage, absent

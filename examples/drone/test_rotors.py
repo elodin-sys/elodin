@@ -20,13 +20,12 @@ def test_stopped_motor_holds_phase_and_each_motor_uses_its_own_rpm():
     np.testing.assert_allclose(result, [900, 330, 0, -1980], atol=1e-12)
 
 
-def test_only_edu_asset_binds_rotor_joints():
-    edu = build(drone_glb="edu-450-v2-drone.glb").emit_kdl()
-    talon = build().emit_kdl()
+def test_default_schematic_binds_all_four_edu_rotors():
+    schematic = build().emit_kdl()
+    assert "edu-450-v2-drone.glb" in schematic
     for i in range(4):
-        assert f"Rotor_{i + 1}" in edu
-        assert f"drone.motor_rotation[{i}]" in edu
-        assert f"Rotor_{i + 1}" not in talon
+        assert f"Rotor_{i + 1}" in schematic
+        assert f"drone.motor_rotation[{i}]" in schematic
 
 
 def test_stopped_phase_is_recorded_every_tick(monkeypatch, tmp_path):

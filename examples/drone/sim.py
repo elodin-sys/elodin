@@ -130,7 +130,7 @@ def world() -> tuple[el.World, el.EntityId]:
     )
 
     world.schematic(
-        build_schematic(drone_glb=Config.GLOBAL.drone_glb),
+        build_schematic(),
         "drone.kdl",
     )
     return world, drone
