@@ -192,6 +192,13 @@ write_files:
       [Install]
       WantedBy=timers.target
 
+  - path: /etc/tmpfiles.d/tmp.conf
+    permissions: "0644"
+    owner: root:root
+    content: |
+      # nix develop never deletes its /tmp/nix-shell.* scratch; age it out sooner than Ubuntu's 30d.
+      D /tmp 1777 root root 21d
+
 runcmd:
   # Run the bootstrap script directly (no reboot needed)
   - [ bash, /usr/local/sbin/bootstrap-ci.sh ]
