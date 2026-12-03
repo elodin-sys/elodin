@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 use crate::object_3d::create_object_3d_entity;
 use crate::plugins::thruster_particles::{ThrusterParticleDiagnostics, ThrusterParticlesPlugin};
 use crate::sensor_camera::{
-    HeadlessMode, SensorCamera, SensorCameraConfigs, SensorCameraPlugin, SensorCameraRenderMetrics,
-    SensorCamerasSpawned, SensorReadbackStatus, TEMP_MAP_SUFFIX, set_cameras_active,
-    set_readback_armed, update_auto_agc,
+    HeadlessMode, SIM_TICK_ID, SensorCamera, SensorCameraConfigs, SensorCameraPlugin,
+    SensorCameraRenderMetrics, SensorCamerasSpawned, SensorReadbackStatus, TEMP_MAP_SUFFIX,
+    set_cameras_active, set_readback_armed, update_auto_agc,
 };
 use crate::sensor_h264::SensorH264Encoder;
 use crate::{EqlContext, PositionSync, sync_pos};
@@ -1243,26 +1243,13 @@ fn prime_sensor_cameras(app: &mut App, names: &[String]) {
     set_cameras_active(app.world_mut(), names, false);
 }
 
-fn camera_pose_ids(world: &World) -> Vec<ComponentId> {
-    world
-        .get_resource::<SensorCameraConfigs>()
-        .map(|configs| {
-            configs
-                .0
-                .iter()
-                .map(|config| ComponentId::new(&format!("{}.world_pos", config.entity_name)))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Newest cached pose of a sensor-camera entity. `None` until a pose reply lands.
-fn camera_playhead(world: &World, pose_ids: &[ComponentId]) -> Option<Timestamp> {
+/// Newest cached sim tick. `None` until the first tick arrives.
+fn sim_playhead(world: &World) -> Option<Timestamp> {
     let cache = world.get_resource::<impeller_bevy::TelemetryCache>()?;
-    pose_ids
-        .iter()
-        .filter_map(|id| cache.series(id)?.last_key_value().map(|(ts, _)| *ts))
-        .max_by_key(|ts| ts.0)
+    cache
+        .series(&SIM_TICK_ID)?
+        .last_key_value()
+        .map(|(ts, _)| *ts)
 }
 
 /// Autonomous render-server runner. Replaces the previous request-response
@@ -1318,8 +1305,7 @@ fn render_server_runner(mut app: App) -> AppExit {
     // frame forward as LastUpdated continues to advance.
     let mut pending_render: Option<ScheduledRender> = None;
     let mut gate_stall = None;
-    let mut pose_wait_started: Option<Instant> = None;
-    let pose_ids = camera_pose_ids(app.world());
+    let mut tick_wait_started: Option<Instant> = None;
 
     loop {
         if let Some(exit) = app.should_exit() {
@@ -1363,12 +1349,12 @@ fn render_server_runner(mut app: App) -> AppExit {
         }
         // A pre-written series, such as an imported video index, can put
         // `LastUpdated` ahead of the live simulation. Pace cameras from the
-        // newest entity pose when that pose is more than a second behind.
-        let sim_ts = match camera_playhead(app.world(), &pose_ids) {
+        // sim tick when it is more than a second behind.
+        let sim_ts = match sim_playhead(app.world()) {
             Some(playhead) if data_end.0.saturating_sub(playhead.0) > 1_000_000 => playhead,
             Some(_) => data_end,
             None => {
-                let started = pose_wait_started.get_or_insert_with(Instant::now);
+                let started = tick_wait_started.get_or_insert_with(Instant::now);
                 if started.elapsed() < Duration::from_secs(2) {
                     run_headless_main_update(&mut app);
                     std::thread::sleep(Duration::from_millis(20));

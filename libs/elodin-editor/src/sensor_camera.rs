@@ -240,6 +240,9 @@ pub struct ReadbackArmed(pub bool);
 #[derive(Resource, Default)]
 pub struct HeadlessMode;
 
+/// `Globals.tick`, written on every sim commit. The render server paces from it.
+pub const SIM_TICK_ID: ComponentId = ComponentId::new("Globals.tick");
+
 #[derive(Clone, Copy, Debug, Default, Resource)]
 pub struct SensorCameraRenderMetrics {
     pub image_copy_driver_ms: f64,

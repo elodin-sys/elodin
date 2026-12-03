@@ -1306,7 +1306,10 @@ pub fn update_series_fetch_priority(
         Local<EqlComponentIds>,
         Query<&crate::ui::video_asset::VideoAsset>,
     ),
-    sensor_cameras: Res<SensorCameraConfigs>,
+    (sensor_cameras, headless): (
+        Res<SensorCameraConfigs>,
+        Option<Res<crate::sensor_camera::HeadlessMode>>,
+    ),
     inspected: InspectedComponents,
     mut priority: ResMut<SeriesFetchPriority>,
     mut cache: ResMut<TelemetryCache>,
@@ -1318,6 +1321,9 @@ pub fn update_series_fetch_priority(
     let adapter_leaves: HashSet<ComponentId> = adapters.keys().copied().collect();
     let mut extras = viewport_adapter_component_ids(&path_reg, &adapter_leaves);
     extras.extend(sensor_camera_world_pos_ids(&sensor_cameras));
+    if headless.is_some() {
+        extras.insert(crate::sensor_camera::SIM_TICK_ID);
+    }
     extras.extend(inspected.component_ids());
     extras.extend(video_assets.iter().map(|asset| asset.component_id));
     let next = build_series_store_allowlist(
