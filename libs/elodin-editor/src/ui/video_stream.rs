@@ -1001,7 +1001,7 @@ pub struct WidgetQuery {
     stream: &'static mut VideoStream,
     decoder: &'static mut VideoDecoderHandle,
     cache: &'static mut VideoFrameCache,
-    asset: Option<&'static crate::ui::video_asset::VideoAsset>,
+    asset: Option<&'static mut crate::ui::video_asset::VideoAsset>,
     ui_node: &'static mut Node,
     image_node: &'static mut ImageNode,
     #[cfg(target_family = "wasm")]
@@ -1014,6 +1014,8 @@ pub struct VideoStreamWidget<'w, 's> {
     current_time: Res<'w, CurrentTimestamp>,
     #[cfg(target_family = "wasm")]
     paused: Res<'w, super::Paused>,
+    #[cfg(target_family = "wasm")]
+    speed: Res<'w, super::timeline::PlaybackSpeed>,
     images: ResMut<'w, Assets<Image>>,
     telemetry: Res<'w, impeller_bevy::TelemetryCache>,
     window_settings: Query<'w, 's, &'static bevy_egui::EguiContextSettings>,
@@ -1334,6 +1336,8 @@ struct WasmSeekQuery {
     seek_wanted_us: Option<i64>,
     /// Raw frames cover the playhead and this tick has not already fed one.
     can_seek: bool,
+    /// The playhead is one media sample. A nearby picture is not that sample.
+    exact_sample: bool,
 }
 
 /// Seek when the playhead maps to a sample the last seek was not for.
@@ -1349,9 +1353,15 @@ fn wasm_seek_decision(query: &WasmSeekQuery) -> WasmSeekDecision {
     let is_sequential = query.last_decoded_us.is_some_and(|last| {
         query.current_us >= last && query.current_us - last < DECODER_NEAR_THRESHOLD_US
     });
-    let at_playhead = query
-        .last_presented_us
-        .is_some_and(|pts| query.current_us.abs_diff(pts) <= NO_DATA_THRESHOLD_US as u64);
+    let at_playhead = if query.exact_sample {
+        query
+            .wanted_us
+            .is_some_and(|wanted| query.last_presented_us == Some(wanted))
+    } else {
+        query
+            .last_presented_us
+            .is_some_and(|pts| query.current_us.abs_diff(pts) <= NO_DATA_THRESHOLD_US as u64)
+    };
     let seek_stale = query.seeking
         && query
             .seek_age_secs
@@ -1379,13 +1389,31 @@ fn wasm_seek_decision(query: &WasmSeekQuery) -> WasmSeekDecision {
     WasmSeekDecision::Seek { stale: seek_stale }
 }
 
+/// Samples to submit, and the sample that should appear.
+///
+/// A following sample is included when one exists, so the decoder releases
+/// the target. The target stays the selected sample when the clip ends there.
+#[cfg(any(target_family = "wasm", test))]
+fn seek_submission(
+    mut frames: Vec<(Timestamp, Vec<u8>)>,
+    following: Option<(Timestamp, Vec<u8>)>,
+) -> Option<(Vec<(Timestamp, Vec<u8>)>, Timestamp)> {
+    let target = frames.last().map(|(timestamp, _)| *timestamp)?;
+    if let Some(following) = following {
+        frames.push(following);
+    }
+    Some((frames, target))
+}
+
 /// Feed the wasm decoder from the raw Annex-B cache and keep the playhead in sync.
 #[cfg(target_family = "wasm")]
 fn drive_webcodecs(
     current_ts: Timestamp,
     playing: bool,
+    exact_sample: bool,
     cache: &mut VideoFrameCache,
     wc: &mut webcodecs_video::bevy::VideoStream,
+    duration_us: impl Fn(i64) -> Option<i64>,
 ) {
     wc.set_time(current_ts.0);
     wc.set_playing(playing);
@@ -1438,7 +1466,8 @@ fn drive_webcodecs(
                 break;
             }
             let data = data.to_vec();
-            if !wc.push(ts.0, &data) {
+            let duration = duration_us(ts.0).map(|duration| duration as f64);
+            if !wc.push_with_duration(ts.0, &data, duration) {
                 break;
             }
             cache.last_decoded_ts = Some(ts);
@@ -1467,6 +1496,7 @@ fn drive_webcodecs(
         wanted_us: wanted.map(|ts| ts.0),
         seek_wanted_us: cache.seek_wanted_ts.map(|ts| ts.0),
         can_seek: has_raw && !fed,
+        exact_sample,
     });
     let WasmSeekDecision::Seek { stale } = decision else {
         return;
@@ -1486,22 +1516,24 @@ fn drive_webcodecs(
     };
     // The decoder discards everything before the target and completes only on
     // an exact match, so the target has to be a real sample, not the playhead.
-    let mut frames = cache.get_raw_sequence(kf, current_ts.max(kf));
-    let Some(mut target) = frames.last().map(|(ts, _)| *ts) else {
-        return;
-    };
+    let frames = cache.get_raw_sequence(kf, current_ts.max(kf));
+    let selected = frames.last().map(|(ts, _)| *ts);
+    let following = selected.and_then(|selected| {
+        cache
+            .next_raw_frame_after(selected)
+            .map(|(ts, data)| (ts, data.to_vec()))
+    });
     // Decoders hold the last submitted picture until the next one arrives
     // (Safari always, Chrome for some streams), so submit one sample past the
-    // target. At the live edge there is none yet: show the previous frame and
-    // let the newest be the trailing sample.
-    if let Some((ts, data)) = cache.next_raw_frame_after(target) {
-        frames.push((ts, data.to_vec()));
-    } else if frames.len() >= 2 {
-        target = frames[frames.len() - 2].0;
-    }
+    // target when it exists. The selected sample stays the target either way;
+    // with nothing after it, the decoder is flushed.
+    let Some((frames, target)) = seek_submission(frames, following) else {
+        return;
+    };
     let last_submitted = frames[frames.len() - 1].0;
+    let tail_duration = duration_us(last_submitted.0).map(|duration| duration as f64);
     let samples = frames.into_iter().map(|(ts, data)| (ts.0, data)).collect();
-    wc.seek_through(samples, target.0);
+    wc.seek_through(samples, target.0, tail_duration);
     // `reset` can fail. Leave the recorded sample alone so the next tick retries.
     if !wc.is_seeking() {
         return;
@@ -1534,6 +1566,9 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
             mut stream,
             decoder,
             mut cache,
+            #[cfg(target_family = "wasm")]
+            mut asset,
+            #[cfg(not(target_family = "wasm"))]
             asset,
             mut image_node,
             mut ui_node,
@@ -1545,11 +1580,28 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
         };
 
         let db_time = state.current_time.0;
-        let current_ts = match asset.as_ref() {
-            Some(asset) if asset.is_ready() => asset
-                .media_timestamp(&state.telemetry, db_time)
-                .unwrap_or(Timestamp(i64::MIN)),
-            _ => db_time,
+        let current_ts = {
+            #[cfg(target_family = "wasm")]
+            {
+                match asset.as_deref_mut() {
+                    Some(asset) if asset.is_ready() => asset.playback_media(
+                        &state.telemetry,
+                        db_time,
+                        state.paused.0,
+                        state.speed.0,
+                    ),
+                    _ => db_time,
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                match asset.as_ref() {
+                    Some(asset) if asset.is_ready() => asset
+                        .media_timestamp(&state.telemetry, db_time)
+                        .unwrap_or(Timestamp(i64::MIN)),
+                    _ => db_time,
+                }
+            }
         };
         if stream.render_local
             && let Some(handle) = state
@@ -1687,7 +1739,21 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                         #[cfg(target_family = "wasm")]
                         {
                             if let Some(wc) = wc.as_deref_mut() {
-                                drive_webcodecs(current_ts, !state.paused.0, &mut cache, wc);
+                                let exact_sample =
+                                    asset.as_deref().is_some_and(|asset| asset.is_ready());
+                                let duration_of = |pts: i64| {
+                                    asset
+                                        .as_deref()
+                                        .and_then(|asset| asset.sample_duration_us(pts))
+                                };
+                                drive_webcodecs(
+                                    current_ts,
+                                    !state.paused.0,
+                                    exact_sample,
+                                    &mut cache,
+                                    wc,
+                                    duration_of,
+                                );
                             }
                         }
                     }
@@ -1845,6 +1911,15 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
 // Eager connection system — runs for ALL video streams, even hidden ones
 // ---------------------------------------------------------------------------
 
+#[derive(SystemParam)]
+pub struct StreamClock<'w> {
+    telemetry: Res<'w, impeller_bevy::TelemetryCache>,
+    time: Res<'w, CurrentTimestamp>,
+    earliest: Res<'w, impeller_wkt::EarliestTimestamp>,
+    paused: Res<'w, super::Paused>,
+    speed: Res<'w, super::timeline::PlaybackSpeed>,
+}
+
 /// Bevy system that transitions every `VideoStream` from `WaitingToConnect`
 /// to `Active` after the startup delay, regardless of whether the panel is
 /// currently visible.  This ensures the raw-frame cache starts filling
@@ -1860,11 +1935,7 @@ pub fn connect_streams(
     mut commands: Commands,
     last_updated: Res<impeller_wkt::LastUpdated>,
     limits: Res<impeller_bevy::PlaybackCacheLimits>,
-    (telemetry, current_ts, earliest): (
-        Res<impeller_bevy::TelemetryCache>,
-        Res<CurrentTimestamp>,
-        Res<impeller_wkt::EarliestTimestamp>,
-    ),
+    clock: StreamClock,
     sensor_configs: Option<Res<SensorCameraConfigs>>,
 ) {
     let count = query.iter().count().max(1);
@@ -1880,19 +1951,25 @@ pub fn connect_streams(
             stream.render_local = true;
             continue;
         }
-        let cache_playhead = asset
-            .as_ref()
-            .and_then(|asset| asset.media_timestamp(&telemetry, current_ts.0))
-            .unwrap_or(current_ts.0);
         if cfg!(target_family = "wasm") {
             cache.max_raw_bytes = limits.video_bytes / count;
             cache.max_decoded_bytes = limits.decoded_bytes / count;
-            cache.eviction_pivot = Some(cache_playhead);
-            cache.evict_raw_if_needed(cache_playhead);
-            cache.evict_if_needed();
         }
         if let Some(asset) = asset.as_mut() {
-            asset.drive(&mut cache, current_ts.0, &telemetry);
+            asset.drive(
+                &mut cache,
+                clock.time.0,
+                clock.paused.0,
+                clock.speed.0,
+                &clock.telemetry,
+            );
+            #[cfg(target_family = "wasm")]
+            {
+                let pivot = asset.eviction_pivot(clock.time.0).unwrap_or(clock.time.0);
+                cache.eviction_pivot = Some(pivot);
+                cache.evict_raw_if_needed(pivot);
+                cache.evict_if_needed();
+            }
             if let Some(message) = asset.failure() {
                 stream.state = StreamState::Error(message.to_string());
                 continue;
@@ -1906,6 +1983,12 @@ pub fn connect_streams(
                 }
             }
             continue;
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            cache.eviction_pivot = Some(clock.time.0);
+            cache.evict_raw_if_needed(clock.time.0);
+            cache.evict_if_needed();
         }
         match &mut stream.state {
             StreamState::WaitingToConnect { frames_waited } => {
@@ -1951,7 +2034,7 @@ pub fn connect_streams(
                         entity,
                         &stream,
                         &mut cache,
-                        (current_ts.0, earliest.0, last_updated.0),
+                        (clock.time.0, clock.earliest.0, last_updated.0),
                         sensor_configs.as_deref(),
                     );
                 }
@@ -2308,6 +2391,7 @@ mod tests {
             wanted_us: None,
             seek_wanted_us: None,
             can_seek: true,
+            exact_sample: false,
         }
     }
 
@@ -2455,6 +2539,104 @@ mod tests {
             ..seek_query()
         });
         assert_eq!(decision, WasmSeekDecision::Seek { stale: false });
+    }
+
+    #[test]
+    fn exact_sample_seeks_when_a_nearby_picture_is_not_the_sample() {
+        // A flushed decoder will not take the next delta. The picture 33 ms
+        // back used to count as the playhead and suppress the seek.
+        let sample = 5_000_000;
+        let decision = wasm_seek_decision(&WasmSeekQuery {
+            current_us: sample,
+            last_decoded_us: Some(sample - 33_333),
+            last_presented_us: Some(sample - 33_333),
+            wanted_us: Some(sample),
+            needs_keyframe: true,
+            exact_sample: true,
+            ..seek_query()
+        });
+        assert_eq!(decision, WasmSeekDecision::Seek { stale: false });
+    }
+
+    #[test]
+    fn exact_sample_steps_back_one_frame() {
+        // One frame back is inside the 500 ms hold. Asset playback still has
+        // to show that sample.
+        let shown = 5_000_000;
+        let previous = shown - 33_333;
+        let decision = wasm_seek_decision(&WasmSeekQuery {
+            current_us: previous,
+            last_decoded_us: Some(shown),
+            last_presented_us: Some(shown),
+            wanted_us: Some(previous),
+            seek_wanted_us: Some(shown),
+            needs_keyframe: true,
+            exact_sample: true,
+            ..seek_query()
+        });
+        assert_eq!(decision, WasmSeekDecision::Seek { stale: false });
+    }
+
+    #[test]
+    fn exact_sample_stays_warm_one_frame_behind() {
+        // Continuous play and resume keep feeding deltas. A picture one frame
+        // behind the selected sample is not a seek.
+        let sample = 5_000_000;
+        let decision = wasm_seek_decision(&WasmSeekQuery {
+            current_us: sample,
+            last_decoded_us: Some(sample - 33_333),
+            last_presented_us: Some(sample - 33_333),
+            wanted_us: Some(sample),
+            needs_keyframe: false,
+            exact_sample: true,
+            ..seek_query()
+        });
+        assert_eq!(decision, WasmSeekDecision::Idle);
+    }
+
+    #[test]
+    fn exact_sample_retries_a_timed_out_seek() {
+        let sample = 5_000_000;
+        let decision = wasm_seek_decision(&WasmSeekQuery {
+            current_us: sample,
+            last_decoded_us: Some(sample - 33_333),
+            last_presented_us: Some(sample - 33_333),
+            wanted_us: Some(sample),
+            seeking: true,
+            seek_age_secs: Some(SEEK_TIMEOUT_SECS),
+            needs_keyframe: true,
+            exact_sample: true,
+            ..seek_query()
+        });
+        assert_eq!(decision, WasmSeekDecision::Seek { stale: true });
+    }
+
+    #[test]
+    fn exact_sample_holds_when_that_sample_is_showing() {
+        let sample = 5_000_000;
+        let decision = wasm_seek_decision(&WasmSeekQuery {
+            current_us: sample + 10_000,
+            last_decoded_us: Some(sample),
+            last_presented_us: Some(sample),
+            wanted_us: Some(sample),
+            seek_wanted_us: Some(sample),
+            exact_sample: true,
+            ..seek_query()
+        });
+        assert_eq!(decision, WasmSeekDecision::Idle);
+    }
+
+    #[test]
+    fn seek_submission_keeps_the_final_sample_as_the_target() {
+        let frames = vec![(Timestamp(0), vec![1]), (Timestamp(33_333), vec![2])];
+        let (submitted, target) = seek_submission(frames.clone(), None).unwrap();
+        assert_eq!(target, Timestamp(33_333));
+        assert_eq!(submitted.len(), 2);
+
+        let (submitted, target) =
+            seek_submission(frames, Some((Timestamp(66_666), vec![3]))).unwrap();
+        assert_eq!(target, Timestamp(33_333));
+        assert_eq!(submitted.last().unwrap().0, Timestamp(66_666));
     }
 
     #[test]
