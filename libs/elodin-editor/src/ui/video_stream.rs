@@ -386,14 +386,18 @@ impl VideoFrameCache {
     }
 
     /// Check whether raw data exists within `threshold_us` of `target`.
+    ///
+    /// `abs_diff` because an asset playhead with no frame is `i64::MIN`, and
+    /// subtracting that from a media timestamp overflows.
     pub fn has_raw_data_near(&self, target: Timestamp, threshold_us: i64) -> bool {
+        let threshold_us = threshold_us as u64;
         if let Some((t, _)) = self.raw_frames.range(..=target).next_back()
-            && (target.0 - t.0).abs() <= threshold_us
+            && target.0.abs_diff(t.0) <= threshold_us
         {
             return true;
         }
         if let Some((t, _)) = self.raw_frames.range(target..).next()
-            && (t.0 - target.0).abs() <= threshold_us
+            && t.0.abs_diff(target.0) <= threshold_us
         {
             return true;
         }
@@ -462,7 +466,7 @@ impl VideoFrameCache {
         }
     }
 
-    fn note_covered(&mut self, range: Range<Timestamp>) {
+    pub(crate) fn note_covered(&mut self, range: Range<Timestamp>) {
         if range.start.0 >= range.end.0 {
             return;
         }
@@ -485,7 +489,7 @@ impl VideoFrameCache {
     }
 
     /// First sub-range of `want` that has not been fetched.
-    fn first_uncovered(&self, want: &Range<Timestamp>) -> Option<Range<Timestamp>> {
+    pub(crate) fn first_uncovered(&self, want: &Range<Timestamp>) -> Option<Range<Timestamp>> {
         if want.start.0 >= want.end.0 {
             return None;
         }
@@ -605,8 +609,8 @@ impl VideoFrameCache {
             let last_ts = self.decoded_frames.keys().next_back().map(|t| t.0);
             match (first_ts, last_ts) {
                 (Some(first), Some(last)) => {
-                    let dist_first = (pivot - first).abs();
-                    let dist_last = (pivot - last).abs();
+                    let dist_first = pivot.abs_diff(first);
+                    let dist_last = pivot.abs_diff(last);
                     if dist_last >= dist_first {
                         self.decoded_frames.pop_last();
                     } else {
@@ -997,6 +1001,7 @@ pub struct WidgetQuery {
     stream: &'static mut VideoStream,
     decoder: &'static mut VideoDecoderHandle,
     cache: &'static mut VideoFrameCache,
+    asset: Option<&'static crate::ui::video_asset::VideoAsset>,
     ui_node: &'static mut Node,
     image_node: &'static mut ImageNode,
     #[cfg(target_family = "wasm")]
@@ -1010,6 +1015,7 @@ pub struct VideoStreamWidget<'w, 's> {
     #[cfg(target_family = "wasm")]
     paused: Res<'w, super::Paused>,
     images: ResMut<'w, Assets<Image>>,
+    telemetry: Res<'w, impeller_bevy::TelemetryCache>,
     window_settings: Query<'w, 's, &'static bevy_egui::EguiContextSettings>,
     sensor_camera_configs: Option<Res<'w, SensorCameraConfigs>>,
     local_sensor_images: Option<Res<'w, crate::sensor_camera::LocalSensorImages>>,
@@ -1095,6 +1101,11 @@ fn fetch_window_us(frame_bytes: usize, fps: f32, budget: Option<usize>) -> i64 {
     }
     let max_us = (budget as f64 * 1_000_000.0 / denom) as i64;
     FETCH_WINDOW_US.min(max_us.max(1))
+}
+
+pub(crate) fn playback_window(playhead: Timestamp) -> Range<Timestamp> {
+    Timestamp(playhead.0.saturating_sub(FETCH_WINDOW_US))
+        ..Timestamp(playhead.0.saturating_add(FETCH_WINDOW_US))
 }
 
 fn clamped_fetch_window(
@@ -1334,13 +1345,13 @@ struct WasmSeekQuery {
 fn wasm_seek_decision(query: &WasmSeekQuery) -> WasmSeekDecision {
     let decoder_near = query
         .last_decoded_us
-        .is_some_and(|last| (query.current_us - last).abs() < DECODER_NEAR_THRESHOLD_US);
+        .is_some_and(|last| query.current_us.abs_diff(last) < DECODER_NEAR_THRESHOLD_US as u64);
     let is_sequential = query.last_decoded_us.is_some_and(|last| {
         query.current_us >= last && query.current_us - last < DECODER_NEAR_THRESHOLD_US
     });
     let at_playhead = query
         .last_presented_us
-        .is_some_and(|pts| (query.current_us - pts).abs() <= NO_DATA_THRESHOLD_US);
+        .is_some_and(|pts| query.current_us.abs_diff(pts) <= NO_DATA_THRESHOLD_US as u64);
     let seek_stale = query.seeking
         && query
             .seek_age_secs
@@ -1523,6 +1534,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
             mut stream,
             decoder,
             mut cache,
+            asset,
             mut image_node,
             mut ui_node,
             #[cfg(target_family = "wasm")]
@@ -1532,7 +1544,13 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
             return;
         };
 
-        let current_ts = state.current_time.0;
+        let db_time = state.current_time.0;
+        let current_ts = match asset.as_ref() {
+            Some(asset) if asset.is_ready() => asset
+                .media_timestamp(&state.telemetry, db_time)
+                .unwrap_or(Timestamp(i64::MIN)),
+            _ => db_time,
+        };
         if stream.render_local
             && let Some(handle) = state
                 .local_sensor_images
@@ -1606,19 +1624,19 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                             }
 
                             if let Some((ts, img)) = cache.decoded_at_or_before(current_ts)
-                                && ((current_ts.0 - ts.0).abs() <= NO_DATA_THRESHOLD_US
+                                && (current_ts.0.abs_diff(ts.0) <= NO_DATA_THRESHOLD_US as u64
                                     || (current_ts.0 >= ts.0
                                         && current_ts.0 - ts.0 <= LIVE_HOLD_THRESHOLD_US))
                             {
                                 stream.current_frame = Some(img.clone());
                             } else if let Some((ts, img)) = cache.decoded_at_or_after(current_ts)
-                                && (ts.0 - current_ts.0).abs() <= NO_DATA_THRESHOLD_US
+                                && ts.0.abs_diff(current_ts.0) <= NO_DATA_THRESHOLD_US as u64
                             {
                                 stream.current_frame = Some(img.clone());
                             }
 
                             let decoder_near = if let Some(last) = cache.last_decoded_ts {
-                                (current_ts.0 - last.0).abs() < DECODER_NEAR_THRESHOLD_US
+                                current_ts.0.abs_diff(last.0) < DECODER_NEAR_THRESHOLD_US as u64
                             } else {
                                 false
                             };
@@ -1837,16 +1855,20 @@ pub fn connect_streams(
         &mut VideoStream,
         &VideoDecoderHandle,
         &mut VideoFrameCache,
+        Option<&mut crate::ui::video_asset::VideoAsset>,
     )>,
     mut commands: Commands,
     last_updated: Res<impeller_wkt::LastUpdated>,
     limits: Res<impeller_bevy::PlaybackCacheLimits>,
-    current_ts: Res<CurrentTimestamp>,
-    earliest: Res<impeller_wkt::EarliestTimestamp>,
+    (telemetry, current_ts, earliest): (
+        Res<impeller_bevy::TelemetryCache>,
+        Res<CurrentTimestamp>,
+        Res<impeller_wkt::EarliestTimestamp>,
+    ),
     sensor_configs: Option<Res<SensorCameraConfigs>>,
 ) {
     let count = query.iter().count().max(1);
-    for (entity, mut stream, decoder, mut cache) in &mut query {
+    for (entity, mut stream, decoder, mut cache, mut asset) in &mut query {
         if stream.render_local
             || sensor_configs.as_ref().is_some_and(|configs| {
                 configs
@@ -1858,12 +1880,32 @@ pub fn connect_streams(
             stream.render_local = true;
             continue;
         }
+        let cache_playhead = asset
+            .as_ref()
+            .and_then(|asset| asset.media_timestamp(&telemetry, current_ts.0))
+            .unwrap_or(current_ts.0);
         if cfg!(target_family = "wasm") {
             cache.max_raw_bytes = limits.video_bytes / count;
             cache.max_decoded_bytes = limits.decoded_bytes / count;
-            cache.eviction_pivot = Some(current_ts.0);
-            cache.evict_raw_if_needed(current_ts.0);
+            cache.eviction_pivot = Some(cache_playhead);
+            cache.evict_raw_if_needed(cache_playhead);
             cache.evict_if_needed();
+        }
+        if let Some(asset) = asset.as_mut() {
+            asset.drive(&mut cache, current_ts.0, &telemetry);
+            if let Some(message) = asset.failure() {
+                stream.state = StreamState::Error(message.to_string());
+                continue;
+            }
+            if asset.is_ready() {
+                if matches!(stream.state, StreamState::WaitingToConnect { .. }) {
+                    stream.state = StreamState::Active;
+                }
+                if decoder.drain_into_cache(&mut cache) {
+                    cache.seeking = false;
+                }
+            }
+            continue;
         }
         match &mut stream.state {
             StreamState::WaitingToConnect { frames_waited } => {
@@ -2093,6 +2135,7 @@ mod tests {
         assert!(cache.has_video_at(Timestamp(2_500_000)));
         assert!(!cache.has_video_at(Timestamp(4_000_000)));
         assert!(!cache.has_video_at(Timestamp(0)));
+        assert!(!cache.has_video_at(Timestamp(i64::MIN)));
     }
 
     #[test]
@@ -2266,6 +2309,17 @@ mod tests {
             seek_wanted_us: None,
             can_seek: true,
         }
+    }
+
+    #[test]
+    fn seek_decision_accepts_the_no_frame_playhead() {
+        let decision = wasm_seek_decision(&WasmSeekQuery {
+            current_us: i64::MIN,
+            last_decoded_us: Some(0),
+            last_presented_us: Some(0),
+            ..seek_query()
+        });
+        assert_eq!(decision, WasmSeekDecision::Seek { stale: false });
     }
 
     #[test]

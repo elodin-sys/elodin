@@ -120,6 +120,8 @@ crossbeam-channel = "0.5"
 # parsing
 jiff = "0.2"
 peg = "0.8.5"
+re_mp4 = "0.6"
+rtsp-ingest = { path = "../rtsp-ingest" }
 
 # eql
 eql.path = "../db/eql"

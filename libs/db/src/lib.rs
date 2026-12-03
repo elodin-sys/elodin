@@ -82,6 +82,7 @@ mod follow_identity;
 mod follow_stream;
 #[cfg(feature = "grpc")]
 pub mod grpc;
+pub mod import_video;
 pub mod list_components;
 pub mod merge;
 pub mod msg_log;
@@ -92,6 +93,8 @@ pub(crate) mod time_series;
 pub mod trim;
 pub mod truncate;
 pub mod utils;
+#[cfg(feature = "video-export")]
+pub mod video_frames;
 mod vtable_stream;
 mod watch;
 

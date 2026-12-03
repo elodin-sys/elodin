@@ -26,6 +26,11 @@ Each `nix develop` is self-contained so parallel worktrees and agent shells do n
 
 - **`VIRTUAL_ENV`** is set to `<worktree>/target/shells/$ELODIN_SHELL_ID/venv` and prepended to `PATH` on entry. A bare venv is created on first entry if missing; do not `source .venv/bin/activate`. `just install py` installs into that venv.
 - **`ELODIN_SHELL_ID`** can be set to a path-safe persistent name before entering the shell. Otherwise it defaults to the terminal session id on Linux (`ps -o sid= -p $$`) and `$$` elsewhere. Reuse a named ID across `nix develop` calls when a workflow must preserve its venv and bin directory.
+- When the user asks for a shell, give one command that sets the id only for that invocation. Do not tell them to `export` it.
+
+  ```bash
+  ELODIN_SHELL_ID=XXX nix develop
+  ```
 - **`ELODIN_SHELL_BIN`** is `<worktree>/target/shells/$ELODIN_SHELL_ID/bin`. Automatically named numeric shells contain a `garbage-collectable` marker and are pruned after their process dies. Explicitly named shells are retained.
 - **`just install`** builds `elodin` / `elodin-db` into `$ELODIN_SHELL_BIN` (this shell only).
 - **`ELODIN_SHELL`** defaults to `auto`, which walks parent processes for `zsh` or `bash` (`nix develop` overwrites `$SHELL` with bash). If none is found, bash is used. `ELODIN_SHELL=zsh` / `ELODIN_SHELL=bash` override. zsh sets `SHELL` to nix zsh and writes a wrapper `ZDOTDIR` `.zshrc` that sources `~/.zshrc` then re-prepends the nix PATH; bash stays in the hook environment (no exec). Both define `zar='gtar --zstd --sparse'`.

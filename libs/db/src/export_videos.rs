@@ -9,7 +9,7 @@ use std::io::{self, Cursor};
 use std::path::PathBuf;
 
 use glob::Pattern;
-use impeller::types::{PacketId, msg_id};
+use impeller::types::{PacketId, Timestamp, msg_id};
 use impeller_wkt::SensorCameraConfig;
 use muxide::api::{MuxerBuilder, VideoCodec};
 use muxide::codec::h264::is_h264_keyframe;
@@ -22,7 +22,7 @@ use scuffle_h264::Sps;
 use serde::Serialize;
 
 use crate::msg_log::MsgLog;
-use crate::{DB, Error};
+use crate::{Component, DB, Error, copy_file_native};
 
 /// Annex B start code (4-byte).
 const START_CODE_4: &[u8] = &[0x00, 0x00, 0x00, 0x01];
@@ -549,6 +549,7 @@ pub fn run(
         .map(|content| video_name_map_from_schematic(&content))
         .unwrap_or_default();
 
+    let db_path = db.path.clone();
     let exported = db.with_state(|state| {
         let sensor_cameras: Vec<SensorCameraConfig> =
             match state.db_config.metadata.get("sensor_cameras") {
@@ -585,7 +586,17 @@ pub fn run(
             }
             video_logs.push((*packet_id, name, msg_log));
         }
-        println!("Found {} video stream(s)", video_logs.len());
+        let asset_count = state
+            .component_metadata
+            .values()
+            .filter(|metadata| {
+                metadata.video_asset().is_some()
+                    && glob_pattern
+                        .as_ref()
+                        .is_none_or(|pattern| pattern.matches(&metadata.name))
+            })
+            .count();
+        println!("Found {} video stream(s)", video_logs.len() + asset_count);
         video_logs.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
         let mut streams = Vec::new();
         for (packet_id, name, msg_log) in video_logs {
@@ -596,6 +607,35 @@ pub fn run(
                 Err(e) => {
                     eprintln!("  {}: error: {}", name, e);
                 }
+            }
+        }
+        for metadata in state.component_metadata.values() {
+            let Some(key) = metadata.video_asset() else {
+                continue;
+            };
+            if let Some(ref pat) = glob_pattern
+                && !pat.matches(&metadata.name)
+            {
+                continue;
+            }
+            let timestamps = state
+                .get_component(metadata.component_id)
+                .map(frame_index_timestamps)
+                .unwrap_or_default();
+            let file_name = format!("{}.mp4", safe_output_name(&metadata.name));
+            let destination = output_path.join(&file_name);
+            let source = db_path.join("assets").join(key);
+            match copy_file_native(&source, &destination) {
+                Ok(()) => streams.push(VideoTimestampStream {
+                    message_name: metadata.name.clone(),
+                    output_file: file_name,
+                    source_frame_count: timestamps.len(),
+                    frame_timestamps_us: timestamps,
+                    skipped_leading_frames: 0,
+                    skipped_malformed_frames: 0,
+                    skipped_missing_frames: 0,
+                }),
+                Err(err) => eprintln!("  {}: error: {}", metadata.name, err),
             }
         }
         streams
@@ -609,6 +649,24 @@ pub fn run(
         output_path.join(TIMESTAMP_MANIFEST_FILE).display()
     );
     Ok(())
+}
+
+fn frame_index_timestamps(component: &Component) -> Vec<i64> {
+    let Some((timestamps, data)) = component
+        .time_series
+        .get_range(&(Timestamp(i64::MIN)..Timestamp(i64::MAX)))
+    else {
+        return Vec::new();
+    };
+    let (samples, _) = data.as_chunks::<8>();
+    timestamps
+        .iter()
+        .zip(samples)
+        .filter_map(|(timestamp, bytes)| {
+            let index = i64::from_le_bytes(*bytes);
+            (index >= 0).then_some(timestamp.0)
+        })
+        .collect()
 }
 
 #[cfg(test)]

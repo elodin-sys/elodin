@@ -57,7 +57,9 @@ flowchart LR
 - **Impeller TCP** on port `N` (default `2240`)
 - **DB Asset Server** on port `N + 1` (default `2241`) — `ASSETS_HTTP_PORT_OFFSET = 1`
 
-Asset files are `GET` and `PUT` at `/assets/{key}` (`ASSETS_HTTP_PREFIX`). `/impeller` and `/impeller/msg` on that same port are the browser Impeller WebSocket proxy, so an asset directory named `impeller` is fetched at `/assets/impeller/…`.
+Asset files are `GET` and `PUT` at `/assets/{key}` (`ASSETS_HTTP_PREFIX`). A `GET` may send one `Range: bytes=start-end` header (`start-end`, `start-`, or `-n`). A satisfiable range is `206 Partial Content` with `Content-Range` and `Accept-Ranges: bytes`, and the server reads only that span. An unsatisfiable range is `416` with `Content-Range: bytes */length`. A request without `Range` is still a full `200` with an `ETag`. `/impeller` and `/impeller/msg` on that same port are the browser Impeller WebSocket proxy, so an asset directory named `impeller` is fetched at `/assets/impeller/…`.
+
+Browser responses allow the `range` request header and expose `content-range`, `accept-ranges`, and `content-length`.
 
 Do not run a follower Impeller server on `N+1`; that port is reserved for the DB Asset Server on the source.
 
@@ -211,6 +213,10 @@ Skyboxes are **indirect**: the KDL node names a manifest entry, not a single fil
 
 The skybox plugin today reads from a **local cache directory**; the editor mirrors DB assets there before activation. GLB meshes and `.png` icons use HTTP directly through Bevy.
 
+### Imported video (`videos/<name>.mp4`)
+
+`elodin-db import-video` copies an H.264 MP4 to `assets/videos/<name>.mp4` byte for byte. The editor plays it from a `video_stream "<name>"` panel by range-reading that file. The frame times live in a time-series component of the same name, not in the asset. `export-videos` copies the file back out.
+
 ### Carried in the DB without extra asset files
 
 - Active schematic KDL at `schematics/*.kdl` (see `schematic.active`)
@@ -224,7 +230,6 @@ The skybox plugin today reads from a **local cache directory**; the editor mirro
 |------|-----|
 | Custom `color_schemes/*.json` on disk | Only the scheme **name** is in KDL; JSON must exist locally |
 | `window path="other.kdl"` | Window sub-schematics are stored as separate assets under `schematics/` |
-| `video_stream` panels | H.264 lives in message logs, not `assets/` |
 | Arbitrary external URLs in KDL | Not copied into the DB by design |
 
 ## Environment variables

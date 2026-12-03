@@ -313,6 +313,22 @@ class StepContext:
     def read_msg_latest(self, msg_name: str) -> Optional[Tuple[int, Any]]:
         """Return the latest message timestamp and NumPy ``uint8`` payload."""
         ...
+    def read_video_at(
+        self,
+        name: str,
+        timestamp: int,
+        format: Literal["rgba", "annexb"] = "rgba",
+    ) -> Optional[Tuple[int, Any]]:
+        """The video frame at or before ``timestamp``, and that frame's timestamp.
+
+        An imported MP4 is decoded from its frame index. ``format="rgba"`` is
+        pixels (``height * width * 4``) and ``format="annexb"`` is one H.264
+        access unit. A message log of the same name is returned as stored when
+        ``format`` matches: raw pixels are ``"rgba"``, an Annex-B access unit is
+        ``"annexb"``. Returns ``None`` before the first sample and at the ``-1``
+        sample that ends an imported clip.
+        """
+        ...
     def stop_recipes(self) -> None:
         """Gracefully terminate all s10-managed recipes (external processes).
 
@@ -383,7 +399,7 @@ class WorldBuilder:
         ``StepContext.read_msg("entity.camera_name", timestamp=...)``.
 
         ``render_local=True`` instead renders the current replayed scene in a
-        ``ui.sensor_view``, including in WebGL browsers. It includes scene
+        ``ui.video_stream``, including in WebGL browsers. It includes scene
         particles on desktop and WebGPU, shares the schematic environment, and
         does not record video in the DB.
         ``fps`` caps this preview's wall-clock refresh rate.
@@ -486,6 +502,11 @@ class WorldBuilder:
         ...
     def prepare_message_history(self, name: str) -> HistoryHandle:
         """The committed history of the message log `name`, for `WorldStepContext.read_at`."""
+        ...
+    def prepare_video_history(
+        self, name: str, format: Literal["rgba", "annexb"] = "rgba"
+    ) -> HistoryHandle:
+        """The imported MP4 indexed by component `name`, for `WorldStepContext.read_at`."""
         ...
     def prepare_timestamped_writer(self, fields: dict[str, str]) -> TimestampedWriter:
         """Components that `WorldStepContext.defer_write` appends to: `fields` maps each value's

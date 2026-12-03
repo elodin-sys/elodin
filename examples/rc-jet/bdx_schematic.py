@@ -92,11 +92,11 @@ def build() -> ui.Schematic:
                         up="bdx.world_pos.direction(0,0,1,true)",
                         smoothing=0.0,
                     ),
-                    ui.sensor_view(
+                    ui.video_stream(
                         "bdx.fpv_cam",
                         name="FPV (sensor_camera)",
                     ),
-                    ui.sensor_view(
+                    ui.video_stream(
                         "bdx.ir_cam",
                         name="LWIR (Boson+ 640)",
                     ),
