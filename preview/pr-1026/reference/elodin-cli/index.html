@@ -2093,7 +2093,7 @@ playback timestamps are normalized to the beginning of each exported file.</p>
 <p>The name must not belong to a sensor camera that records raw frames, and the component must not already exist. One clip per name.</p>
 </li>
 <li>
-<p>The file is checked before the asset is copied. A rejected file leaves neither the asset nor the component. The asset is copied before the index is written.</p>
+<p>The file is checked before a missing database is created or the asset is copied. If a later step fails, the import removes what it wrote (a database it created, the asset, the component), so the same command can be retried.</p>
 </li>
 </ul>
 <h6 id="example-11"><strong>Example</strong></h6>
