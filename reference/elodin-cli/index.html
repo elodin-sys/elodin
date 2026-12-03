@@ -958,6 +958,31 @@
                             
                         </li>
                         
+                        <li>
+                            <a href="/reference/elodin-cli/#elodin-db-import-video">elodin-db import-video</a>
+                            
+                            <ul>
+                                
+                                <li>
+                                    <a href="/reference/elodin-cli/#arguments-15">Arguments</a>
+                                </li>
+                                
+                                <li>
+                                    <a href="/reference/elodin-cli/#options-15">Options</a>
+                                </li>
+                                
+                                <li>
+                                    <a href="/reference/elodin-cli/#requirements">Requirements</a>
+                                </li>
+                                
+                                <li>
+                                    <a href="/reference/elodin-cli/#example-11">Example</a>
+                                </li>
+                                
+                            </ul>
+                            
+                        </li>
+                        
                     </ul>
                     
                 </li>
@@ -995,6 +1020,7 @@
 <li><a href="/reference/elodin-cli/#elodin-db-query"><code>elodin-db query</code>↴</a></li>
 <li><a href="/reference/elodin-cli/#elodin-db-export"><code>elodin-db export</code>↴</a></li>
 <li><a href="/reference/elodin-cli/#elodin-db-export-videos"><code>elodin-db export-videos</code>↴</a></li>
+<li><a href="/reference/elodin-cli/#elodin-db-import-video"><code>elodin-db import-video</code>↴</a></li>
 </ul>
 <hr />
 <h2 id="elodin"><code>elodin</code></h2>
@@ -1370,7 +1396,8 @@ batch and partitions in the witness's labels.</p>
 <li><code>info</code> — Display information about a database</li>
 <li><code>query</code> — Run an EQL or SQL query and print results (table, CSV, parquet, or arrow-ipc)</li>
 <li><code>export</code> — Export database contents to parquet, arrow-ipc, or csv files</li>
-<li><code>export-videos</code> — Export video message logs to MP4 files</li>
+<li><code>export-videos</code> — Export video message logs and imported video assets to MP4 files</li>
+<li><code>import-video</code> — Import an H.264 MP4 as an asset and a frame-index time series</li>
 </ul>
 <h2 id="elodin-db-run"><code>elodin-db run</code></h2>
 <p>Run the Elodin database server</p>
@@ -1392,7 +1419,7 @@ batch and partitions in the witness's labels.</p>
 <p>Default value: <code>info</code></p>
 </li>
 <li>
-<p><code>--start-timestamp &lt;TIMESTAMP&gt;</code> — Start timestamp in microseconds</p>
+<p><code>--start-timestamp &lt;TIMESTAMP&gt;</code> — Absolute timestamp since the Unix epoch, for example <code>1764547200s</code> or <code>1764547200000000us</code> (<code>µs</code> is the same as <code>us</code>, and <code>ms</code> and <code>ns</code> are accepted). A bare number is microseconds.</p>
 </li>
 <li>
 <p><code>--config &lt;PATH&gt;</code> — Path to a Lua configuration file to run on startup</p>
@@ -2019,7 +2046,8 @@ run many databases on adjacent ports or must not expose the API.</p>
 <ul>
 <li><strong>GStreamer + elodinsink</strong>: A GStreamer pipeline (e.g. <code>videotestsrc</code> → <code>x264enc</code> → <code>h264parse</code> → <code>elodinsink</code>) sends H.264 frames over TCP to the database. The <code>elodinsink</code> plugin uses a configurable message name (e.g. <code>test-video</code>) that becomes the log name. See the Video Streaming Example in the repository (<code>examples/video-stream/</code>) for a full setup.</li>
 <li><strong>Sensor cameras</strong>: <code>world.sensor_camera(...)</code> registers camera metadata and the headless render server writes raw RGBA frames into the database. <code>export-videos</code> detects these streams from <code>sensor_cameras</code> metadata and encodes them during export.</li>
-<li><strong>Schematic</strong>: A <code>video_stream "name"</code> entry in the schematic ties a video tile in the Elodin Editor to that message name; the same name is used when exporting with <code>export-videos</code>.</li>
+<li><strong>Recorded files</strong>: <a href="/reference/elodin-cli/#elodin-db-import-video"><code>elodin-db import-video</code></a> copies an H.264 MP4 into <code>assets/videos/</code> and writes a frame-index time series at a chosen time.</li>
+<li><strong>Schematic</strong>: A <code>video_stream "name"</code> entry in the schematic ties a video tile in the Elodin Editor to that name, whichever of these wrote it; the same name is used when exporting with <code>export-videos</code>.</li>
 </ul>
 <p>For H.264 streams, resolution and frame rate are read from the SPS in the first keyframe and no re-encoding is done. For <code>sensor_camera</code> streams, resolution and frame rate come from the camera metadata and raw RGBA frames are encoded during export. Output files use fast-start layout for web and player compatibility.</p>
 <p>The output directory also contains <code>video-timestamps.json</code>. Its
@@ -2036,7 +2064,44 @@ playback timestamps are normalized to the beginning of each exported file.</p>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin-db</span><span style="color: light-dark(#2AA198, #2AA198);"> export-videos</span><span style="color: light-dark(#2AA198, #2AA198);"> ./my-database</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">o</span><span style="color: light-dark(#2AA198, #2AA198);"> ./videos</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-pattern</span><span style="color: light-dark(#2AA198, #2AA198);"> &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">test-*</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span></span>
 <span class="giallo-l"></span>
 <span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> Use a specific default FPS when SPS has no timing info</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin-db</span><span style="color: light-dark(#2AA198, #2AA198);"> export-videos</span><span style="color: light-dark(#2AA198, #2AA198);"> ./my-database</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">o</span><span style="color: light-dark(#2AA198, #2AA198);"> ./videos</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-fps</span><span style="color: light-dark(#D33682, #D33682);"> 60</span></span></code></pre>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin-db</span><span style="color: light-dark(#2AA198, #2AA198);"> export-videos</span><span style="color: light-dark(#2AA198, #2AA198);"> ./my-database</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">o</span><span style="color: light-dark(#2AA198, #2AA198);"> ./videos</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-fps</span><span style="color: light-dark(#D33682, #D33682);"> 60</span></span></code></pre><h2 id="elodin-db-import-video"><code>elodin-db import-video</code></h2>
+<p>Copy an MP4 into the database unchanged and write a frame-index time series, so a <code>video_stream</code> panel with the same name plays it in sync with the recording. The file lands at <code>assets/videos/&lt;name&gt;.mp4</code>. Component <code>&lt;name&gt;</code> stores one <code>i64</code> sample index per frame, at that frame's display time, and a final <code>-1</code> at the end of the last frame. Its <code>video.asset</code> metadata is the asset key. The editor reads the file's <code>moov</code> box and the samples near the playhead over HTTP <code>Range</code>.</p>
+<p>Import while the database is stopped.</p>
+<p><strong>Usage:</strong> <code>elodin-db import-video [OPTIONS] &lt;PATH&gt; &lt;VIDEO&gt;</code></p>
+<h6 id="arguments-15"><strong>Arguments</strong></h6>
+<ul>
+<li><code>&lt;PATH&gt;</code> — Path to the database directory</li>
+<li><code>&lt;VIDEO&gt;</code> — MP4 or MOV file with an H.264 video track</li>
+</ul>
+<h6 id="options-15"><strong>Options</strong></h6>
+<ul>
+<li><code>--name &lt;NAME&gt;</code> — Component name for the video, and the name the panel uses. Defaults to the file name without its extension. Must be a single path segment.</li>
+<li><code>--offset &lt;DURATION&gt;</code> — Time from the database's playback start to the first frame, for example <code>5s</code>, <code>1500ms</code>, or <code>5000000us</code> (<code>µs</code> is the same as <code>us</code>, and <code>ns</code> is nanoseconds). A bare number is microseconds and prints a warning. The playback start is the recorded start time, or the first sample when none was recorded. Default: <code>0</code>.</li>
+<li><code>--start-timestamp &lt;TIMESTAMP&gt;</code> — Absolute timestamp of the first frame since the Unix epoch, for example <code>1764547200s</code> or <code>1764547200000000us</code> (<code>µs</code> is the same as <code>us</code>, and <code>ms</code> and <code>ns</code> are accepted). A bare number is microseconds, for example a value copied with the editor TIME field's <strong>µs</strong> button. Conflicts with <code>--offset</code>.</li>
+</ul>
+<p>Later frames keep their spacing from the file, so frame <code>i</code> lands at the first frame's timestamp plus its presentation time. The stored value is the sample index, not the frame bytes.</p>
+<h6 id="requirements"><strong>Requirements</strong></h6>
+<ul>
+<li>
+<p>The video must be H.264, non-fragmented, and stored in display order (no B-frames). A fragmented file is rejected with:</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">ffmpeg</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">i</span><span style="color: light-dark(#2AA198, #2AA198);"> in.mp4</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">c</span><span style="color: light-dark(#2AA198, #2AA198);"> copy</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">movflags</span><span style="color: light-dark(#2AA198, #2AA198);"> +faststart</span><span style="color: light-dark(#2AA198, #2AA198);"> out.mp4</span></span></code></pre>
+<p>Any other rejected file includes:</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">ffmpeg</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">i</span><span style="color: light-dark(#2AA198, #2AA198);"> in.mp4</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">c:v</span><span style="color: light-dark(#2AA198, #2AA198);"> libx264</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">bf</span><span style="color: light-dark(#D33682, #D33682);"> 0</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">g</span><span style="color: light-dark(#D33682, #D33682);"> 30</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">pix_fmt</span><span style="color: light-dark(#2AA198, #2AA198);"> yuv420p</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">an</span><span style="color: light-dark(#2AA198, #2AA198);"> out.mp4</span></span></code></pre>
+<p>Keyframes a second or two apart (<code>-g</code> frames) keep scrubbing in the editor responsive. The file's own keyframe table is what the editor seeks with.</p>
+</li>
+<li>
+<p>The name must not belong to a sensor camera that records raw frames, and the component must not already exist. One clip per name.</p>
+</li>
+<li>
+<p>The file is checked before a missing database is created or the asset is copied. If a later step fails, the import removes what it wrote (a database it created, the asset, the component), so the same command can be retried.</p>
+</li>
+</ul>
+<h6 id="example-11"><strong>Example</strong></h6>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> First frame 5 s after the recording starts</span></span>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin-db</span><span style="color: light-dark(#2AA198, #2AA198);"> import-video</span><span style="color: light-dark(#2AA198, #2AA198);"> ./flight-db</span><span style="color: light-dark(#2AA198, #2AA198);"> flight.mp4</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-name</span><span style="color: light-dark(#2AA198, #2AA198);"> drone.fpv</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-offset</span><span style="color: light-dark(#2AA198, #2AA198);"> 5s</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> First frame at an absolute timestamp copied from the editor</span></span>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin-db</span><span style="color: light-dark(#2AA198, #2AA198);"> import-video</span><span style="color: light-dark(#2AA198, #2AA198);"> ./flight-db</span><span style="color: light-dark(#2AA198, #2AA198);"> flight.mp4</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-name</span><span style="color: light-dark(#2AA198, #2AA198);"> drone.fpv</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-start-timestamp</span><span style="color: light-dark(#2AA198, #2AA198);"> 1764547200s</span></span></code></pre>
                   
 <div class="footer-line-padding"></div>
 <div class="footer-line"></div>

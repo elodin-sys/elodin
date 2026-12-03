@@ -1114,6 +1114,10 @@ and running the simulation. The <code>World</code> object also provides helper m
 <p>The same for the message log <code>name</code> (e.g. <code>"drone.scene_cam"</code>), which may not exist yet when it is prepared.</p>
 </li>
 <li>
+<p><code>prepare_video_history(name, format="rgba")</code> -&gt; <code>elodin.HistoryHandle</code></p>
+<p>The imported MP4 indexed by component <code>name</code>, for <code>WorldStepContext.read_at</code>. <code>format</code> is <code>"rgba"</code> or <code>"annexb"</code>, with the same meaning as <code>StepContext.read_video_at</code>. <code>exact</code> matches that frame's timestamp; <code>at_or_before</code> holds the previous frame.</p>
+</li>
+<li>
 <p><code>prepare_timestamped_writer(fields)</code> -&gt; <code>elodin.TimestampedWriter</code></p>
 <p>Resolve once the components that <code>WorldStepContext.defer_write</code> appends to: <code>fields</code> maps each value's key to an <code>entity.component</code> pair, which must be marked <code>external_control</code> so the simulation never writes it.</p>
 </li>
@@ -1326,6 +1330,16 @@ are returned so the same simulation still runs normally.</p>
 </div>
     </div>
 </div>
+</li>
+<li>
+<p><code>read_video_at(name, timestamp, format="rgba")</code> -&gt; <code>tuple[int, numpy.ndarray] | None</code></p>
+<p>Read one video frame at or before <code>timestamp</code>. The return is the same shape as <code>read_msg_at</code>: the selected frame's timestamp and a flat <code>uint8</code> array. A time before the first frame returns <code>None</code>.</p>
+<p>An MP4 imported with <code>elodin-db import-video</code> is decoded from its frame index. The <code>-1</code> sample that ends the clip also returns <code>None</code>. A message log of the same name is returned as stored when <code>format</code> matches the payload.</p>
+<ul>
+<li><code>name</code> : <code>string</code>, the imported component name (e.g., <code>"archive.cam"</code>) or the message name (e.g., <code>"ball.cam"</code>).</li>
+<li><code>timestamp</code> : <code>int</code>, microseconds since epoch.</li>
+<li><code>format</code> : <code>"rgba"</code> (pixels, <code>height * width * 4</code> for an imported frame) or <code>"annexb"</code> (one H.264 access unit; imported keyframes start with SPS and PPS). A raw sensor-camera message is <code>"rgba"</code>. An H.264 message is <code>"annexb"</code>.</li>
+</ul>
 </li>
 <li>
 <p><code>truncate()</code> -&gt; None</p>

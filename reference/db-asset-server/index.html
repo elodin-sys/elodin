@@ -549,6 +549,11 @@
                         </li>
                         
                         <li>
+                            <a href="/reference/db-asset-server/#imported-video-videos-name-mp4">Imported video (videos&#x2F;&lt;name&gt;.mp4)</a>
+                            
+                        </li>
+                        
+                        <li>
                             <a href="/reference/db-asset-server/#carried-in-the-db-without-extra-asset-files">Carried in the DB without extra asset files</a>
                             
                         </li>
@@ -645,7 +650,8 @@
 <li><strong>Impeller TCP</strong> on port <code>N</code> (default <code>2240</code>)</li>
 <li><strong>DB Asset Server</strong> on port <code>N + 1</code> (default <code>2241</code>) — <code>ASSETS_HTTP_PORT_OFFSET = 1</code></li>
 </ul>
-<p>Asset files are <code>GET</code> and <code>PUT</code> at <code>/assets/{key}</code> (<code>ASSETS_HTTP_PREFIX</code>). <code>/impeller</code> and <code>/impeller/msg</code> on that same port are the browser Impeller WebSocket proxy, so an asset directory named <code>impeller</code> is fetched at <code>/assets/impeller/…</code>.</p>
+<p>Asset files are <code>GET</code> and <code>PUT</code> at <code>/assets/{key}</code> (<code>ASSETS_HTTP_PREFIX</code>). A <code>GET</code> may send one <code>Range: bytes=start-end</code> header (<code>start-end</code>, <code>start-</code>, or <code>-n</code>). A satisfiable range is <code>206 Partial Content</code> with <code>Content-Range</code> and <code>Accept-Ranges: bytes</code>, and the server reads only that span. An unsatisfiable range is <code>416</code> with <code>Content-Range: bytes */length</code>. A request without <code>Range</code> is still a full <code>200</code> with an <code>ETag</code>. <code>/impeller</code> and <code>/impeller/msg</code> on that same port are the browser Impeller WebSocket proxy, so an asset directory named <code>impeller</code> is fetched at <code>/assets/impeller/…</code>.</p>
+<p>Browser responses allow the <code>range</code> request header and expose <code>content-range</code>, <code>accept-ranges</code>, and <code>content-length</code>.</p>
 <p>Do not run a follower Impeller server on <code>N+1</code>; that port is reserved for the DB Asset Server on the source.</p>
 <h3 id="browser-origins">Browser origins</h3>
 <p>The asset server is what a browser talks to, including the <code>/impeller</code> WebSocket proxy. It always answers allowed browser origins with <code>Access-Control-Allow-Origin</code>. A client that sends no <code>Origin</code> (the native editor, follower sync, <code>curl</code>) is allowed.</p>
@@ -754,6 +760,8 @@ editor loads schematic and meshes from the DB itself.</p>
 <tr><td><strong>Clear</strong></td><td>Empty <code>skybox.active</code> metadata or schematic without a <code>skybox</code> node → skybox cleared in the editor</td></tr>
 </tbody></table>
 <p>The skybox plugin today reads from a <strong>local cache directory</strong>; the editor mirrors DB assets there before activation. GLB meshes and <code>.png</code> icons use HTTP directly through Bevy.</p>
+<h3 id="imported-video-videos-name-mp4">Imported video (<code>videos/&lt;name&gt;.mp4</code>)</h3>
+<p><code>elodin-db import-video</code> copies an H.264 MP4 to <code>assets/videos/&lt;name&gt;.mp4</code> byte for byte. The editor plays it from a <code>video_stream "&lt;name&gt;"</code> panel by range-reading that file. The frame times live in a time-series component of the same name, not in the asset. <code>export-videos</code> copies the file back out.</p>
 <h3 id="carried-in-the-db-without-extra-asset-files">Carried in the DB without extra asset files</h3>
 <ul>
 <li>Active schematic KDL at <code>schematics/*.kdl</code> (see <code>schematic.active</code>)</li>
@@ -765,7 +773,6 @@ editor loads schematic and meshes from the DB itself.</p>
 <table><thead><tr><th>Item</th><th>Why</th></tr></thead><tbody>
 <tr><td>Custom <code>color_schemes/*.json</code> on disk</td><td>Only the scheme <strong>name</strong> is in KDL; JSON must exist locally</td></tr>
 <tr><td><code>window path="other.kdl"</code></td><td>Window sub-schematics are stored as separate assets under <code>schematics/</code></td></tr>
-<tr><td><code>video_stream</code> panels</td><td>H.264 lives in message logs, not <code>assets/</code></td></tr>
 <tr><td>Arbitrary external URLs in KDL</td><td>Not copied into the DB by design</td></tr>
 </tbody></table>
 <h2 id="environment-variables">Environment variables</h2>
