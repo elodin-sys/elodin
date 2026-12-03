@@ -283,10 +283,16 @@ impl VideoAsset {
         Timestamp(picture)
     }
 
-    /// Media time being shown, when WASM playback has selected a frame.
-    #[cfg(target_family = "wasm")]
-    pub fn shown(&self) -> Option<Timestamp> {
-        (self.clock.picture != i64::MIN).then_some(Timestamp(self.clock.picture))
+    /// Media time raw-frame eviction keeps closest: the frame shown, or the
+    /// projected media time before the clip starts or inside a gap.
+    #[cfg(any(target_family = "wasm", test))]
+    pub fn eviction_pivot(&self, db_time: Timestamp) -> Option<Timestamp> {
+        if self.clock.picture != i64::MIN {
+            return Some(Timestamp(self.clock.picture));
+        }
+        self.clock
+            .origin
+            .map(|origin| Timestamp(db_time.0.saturating_sub(origin)))
     }
 
     pub fn drive(
@@ -484,6 +490,9 @@ fn select_picture(
         }
     }
     clock.origin = clock.origin.or_else(|| future_origin(table, future));
+    if transport == Transport::Hold {
+        return clock.picture;
+    }
     if transport == Transport::Project
         && let Some(origin) = clock.origin
     {
@@ -1162,5 +1171,32 @@ mod tests {
         let snapped = asset.playback_media(&telemetry, Timestamp(40_000), false, 1.0);
         assert_eq!(snapped.0, 0);
         assert_eq!(asset.clock.origin, Some(40_000));
+    }
+
+    #[test]
+    fn a_second_call_at_the_same_time_keeps_a_frame_projected_from_a_later_row() {
+        // The widget and `drive` both ask once per editor frame.
+        let mut asset = ready_asset(paced_samples(90));
+        let mut telemetry = TelemetryCache::default();
+        telemetry.insert(asset.component_id, Timestamp(6_000_000), index_value(30));
+        asset.playback_media(&telemetry, Timestamp(5_500_000), false, 1.0);
+        let projected = asset.playback_media(&telemetry, Timestamp(5_540_000), false, 1.0);
+        assert_ne!(projected.0, i64::MIN);
+        let again = asset.playback_media(&telemetry, Timestamp(5_540_000), false, 1.0);
+        assert_eq!(again, projected);
+    }
+
+    #[test]
+    fn eviction_before_the_clip_pivots_on_projected_media_time() {
+        let mut asset = ready_asset(paced_samples(90));
+        let mut telemetry = TelemetryCache::default();
+        telemetry.insert(asset.component_id, Timestamp(5_000_000), index_value(0));
+        asset.playback_media(&telemetry, Timestamp(4_700_000), false, 1.0);
+        assert_eq!(
+            asset.eviction_pivot(Timestamp(4_700_000)),
+            Some(Timestamp(-300_000))
+        );
+        let shown = asset.playback_media(&telemetry, Timestamp(5_100_000), false, 1.0);
+        assert_eq!(asset.eviction_pivot(Timestamp(5_100_000)), Some(shown));
     }
 }

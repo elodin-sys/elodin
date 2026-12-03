@@ -1965,7 +1965,7 @@ pub fn connect_streams(
             );
             #[cfg(target_family = "wasm")]
             {
-                let pivot = asset.shown().unwrap_or(clock.time.0);
+                let pivot = asset.eviction_pivot(clock.time.0).unwrap_or(clock.time.0);
                 cache.eviction_pivot = Some(pivot);
                 cache.evict_raw_if_needed(pivot);
                 cache.evict_if_needed();
