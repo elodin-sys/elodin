@@ -900,6 +900,13 @@ iteration, one motor response out:
 
 Asynchronous SITL (lockstep disabled) is unchanged.
 
+The build also applies [patches/sitl-uart-setup-race.patch](patches/sitl-uart-setup-race.patch).
+Stock SITL opens its TCP UARTs on the main thread while the TCP thread runs
+`dyad_update()`, which frees every stream that is not yet listening. A UART
+set up during that window was lost or crashed the firmware at boot, more often
+on a loaded host. The patch sets each UART up under a lock that the TCP thread
+takes around `dyad_update()`.
+
 #### 2. External Control Component for Motor Commands
 
 Update [sim.py](examples/betaflight-sitl/sim.py) to mark `MotorCommand` as `external_control`:
