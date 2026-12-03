@@ -98,11 +98,9 @@ is_active() {
 last_used_epoch() {
     local checkout="$1" targets="$2"
     local newest=0 candidate timestamp
-    for candidate in "$checkout/.git/index"; do
-        [[ -e "$candidate" ]] || continue
-        timestamp="$(stat -c %Y "$candidate")"
-        (( timestamp > newest )) && newest="$timestamp"
-    done
+    if [[ -e "$checkout/.git/index" ]]; then
+        newest="$(stat -c %Y "$checkout/.git/index")"
+    fi
     while IFS= read -r target; do
         [[ -n "$target" ]] || continue
         for candidate in "$target/.ci-last-used" "$target"; do

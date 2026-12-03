@@ -26,12 +26,18 @@ if os.getenv("CI_RUNNER_CACHE_MAINTENANCE") == "1":
         steps=[
             step(
                 label=":broom: x86 runner cache",
-                command=".buildkite/maintain-runner-cache.sh --apply",
+                command=[
+                    ".buildkite/maintain-runner-cache.sh --apply",
+                    ".buildkite/kill-stray-processes.sh",
+                ],
                 agents={"queue": "nixos-x86-aws"},
             ),
             step(
                 label=":broom: ARM runner cache",
-                command=".buildkite/maintain-runner-cache.sh --apply",
+                command=[
+                    ".buildkite/maintain-runner-cache.sh --apply",
+                    ".buildkite/kill-stray-processes.sh",
+                ],
                 agents={"queue": "nixos-arm-aws"},
             ),
         ]
