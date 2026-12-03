@@ -94,6 +94,8 @@ pub mod trim;
 pub mod truncate;
 pub mod utils;
 #[cfg(feature = "video-export")]
+pub mod video_assets;
+#[cfg(feature = "video-export")]
 pub mod video_frames;
 mod vtable_stream;
 mod watch;
@@ -739,11 +741,14 @@ impl DB {
 
             let schema_path = path.join("schema");
             if !schema_path.exists() {
-                warn!(
-                    component.id = ?component_id.0,
-                    component.dir = %path.display(),
-                    "Skipping component without schema while opening database"
-                );
+                // Entities are metadata-only directories, so only orphaned samples are worth a warning.
+                if path.join("index").exists() || path.join("data").exists() {
+                    warn!(
+                        component.id = ?component_id.0,
+                        component.dir = %path.display(),
+                        "Skipping component without schema while opening database"
+                    );
+                }
                 continue;
             }
 
@@ -4918,5 +4923,37 @@ mod tests {
                 .join("schematics/evil.kdl")
                 .exists()
         );
+    }
+
+    #[test]
+    fn opening_warns_only_about_samples_without_a_schema() {
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let entity = ComponentId::new("drone");
+        let db = DB::create(path.clone()).unwrap();
+        db.set_component_metadata(ComponentMetadata {
+            component_id: entity,
+            name: "drone".into(),
+            metadata: Default::default(),
+        })
+        .unwrap();
+        db.save_db_state().unwrap();
+        drop(db);
+        let warnings = dir.path().join("warnings");
+        let open = || {
+            let _log = tracing_subscriber::fmt()
+                .with_writer(std::sync::Arc::new(
+                    std::fs::File::create(&warnings).unwrap(),
+                ))
+                .with_max_level(tracing::Level::WARN)
+                .set_default();
+            DB::open_read_only(path.clone()).unwrap();
+            std::fs::read_to_string(&warnings).unwrap()
+        };
+        assert_eq!(open(), "");
+        std::fs::write(path.join(entity.to_string()).join("index"), []).unwrap();
+        assert!(open().contains("Skipping component without schema"));
     }
 }

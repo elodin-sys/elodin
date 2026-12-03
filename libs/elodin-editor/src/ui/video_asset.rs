@@ -248,11 +248,12 @@ pub fn attach_video_assets(
         return;
     };
     for (entity, stream, asset) in &streams {
+        // Raw and locally rendered cameras draw their own frames; an H.264 one can be an asset.
         let sensor_camera = configs.as_ref().is_some_and(|configs| {
-            configs
-                .0
-                .iter()
-                .any(|config| config.camera_name == stream.msg_name)
+            configs.0.iter().any(|config| {
+                config.camera_name == stream.msg_name
+                    && (config.render_local || config.format != "h264")
+            })
         });
         if sensor_camera {
             if asset.is_some() {

@@ -319,6 +319,7 @@ impl Msg for StoreAsset {
 pub struct DbConfig {
     pub recording: bool,
     pub default_stream_time_step: Duration,
+    #[serde(serialize_with = "crate::metadata::sorted")]
     pub metadata: HashMap<String, String>,
 }
 

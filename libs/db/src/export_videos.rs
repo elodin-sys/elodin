@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Write};
 use std::path::PathBuf;
 
 use glob::Pattern;
@@ -22,7 +22,7 @@ use scuffle_h264::Sps;
 use serde::Serialize;
 
 use crate::msg_log::MsgLog;
-use crate::{Component, DB, Error, copy_file_native};
+use crate::{Component, DB, Error, State, copy_file_native};
 
 /// Annex B start code (4-byte).
 const START_CODE_4: &[u8] = &[0x00, 0x00, 0x00, 0x01];
@@ -40,15 +40,15 @@ struct VideoTimestampManifest {
 }
 
 #[derive(Debug, Serialize)]
-struct VideoTimestampStream {
+pub(crate) struct VideoTimestampStream {
     message_name: String,
     output_file: String,
     /// Database timestamp of each frame written to the MP4, in file order.
-    frame_timestamps_us: Vec<i64>,
+    pub(crate) frame_timestamps_us: Vec<i64>,
     source_frame_count: usize,
     skipped_leading_frames: usize,
-    skipped_malformed_frames: usize,
-    skipped_missing_frames: usize,
+    pub(crate) skipped_malformed_frames: usize,
+    pub(crate) skipped_missing_frames: usize,
 }
 
 fn write_timestamp_manifest(
@@ -76,6 +76,10 @@ fn invalid_data(message: impl Into<String>) -> Error {
 
 fn safe_output_name(name: &str) -> String {
     name.replace([std::path::MAIN_SEPARATOR, '/'], "_")
+}
+
+pub(crate) fn starts_with_start_code(payload: &[u8]) -> bool {
+    payload.starts_with(START_CODE_4) || payload.starts_with(START_CODE_3)
 }
 
 /// Find the first SPS NAL unit in Annex B payload.
@@ -230,6 +234,7 @@ fn export_one_h264(
     name: &str,
     output_path: &std::path::Path,
     default_fps: u32,
+    log: &mut dyn Write,
 ) -> Result<Option<VideoTimestampStream>, Error> {
     let timestamps = msg_log.timestamps();
     if timestamps.is_empty() {
@@ -331,20 +336,25 @@ fn export_one_h264(
     let last_ts = timestamps[timestamps.len() - 1];
     let duration_secs = (last_ts.0 - first_ts.0) as f64 / 1_000_000.0;
     let skipped = timestamps.len().saturating_sub(written);
-    println!("  {}: {} frames, {:.1}s", name, written, duration_secs);
+    writeln!(log, "  {}: {} frames, {:.1}s", name, written, duration_secs)?;
     if skipped > 0 {
-        println!("    Skipped {skipped} leading non-IDR frame(s) (e.g. after trim)");
+        writeln!(
+            log,
+            "    Skipped {skipped} leading non-IDR frame(s) (e.g. after trim)"
+        )?;
     }
-    println!(
+    writeln!(
+        log,
         "    Detected resolution: {}x{} from SPS (frame rate: {} fps)",
         width, height, fps
-    );
-    println!(
+    )?;
+    writeln!(
+        log,
         "    Exported {} ({} frames, {} fps, fast-start)",
         mp4_path.display(),
         written,
         fps
-    );
+    )?;
     Ok(Some(VideoTimestampStream {
         message_name: name.to_string(),
         output_file,
@@ -363,6 +373,7 @@ fn export_one_sensor(
     output_path: &std::path::Path,
     cfg: &SensorCameraConfig,
     default_fps: u32,
+    log: &mut dyn Write,
 ) -> Result<Option<VideoTimestampStream>, Error> {
     let timestamps = msg_log.timestamps();
     if timestamps.is_empty() {
@@ -436,19 +447,21 @@ fn export_one_sensor(
     } else {
         0.0
     };
-    println!(
+    writeln!(
+        log,
         "  {}: {} frames, {:.1}s, {}x{} (sensor_camera, encoded)",
         name, encoded_count, duration_secs, width, height
-    );
+    )?;
     if skipped_count > 0 {
-        println!("    Skipped {} malformed frame(s)", skipped_count);
+        writeln!(log, "    Skipped {} malformed frame(s)", skipped_count)?;
     }
-    println!(
+    writeln!(
+        log,
         "    Exported {} ({} frames, {} fps, fast-start)",
         mp4_path.display(),
         encoded_count,
         f64::from(fps)
-    );
+    )?;
     Ok(Some(VideoTimestampStream {
         message_name: name.to_string(),
         output_file,
@@ -460,26 +473,73 @@ fn export_one_sensor(
     }))
 }
 
-fn export_one(
+/// Write `<name>.mp4` under `output_path`. Progress goes to `log`, skip reasons to stderr.
+pub(crate) fn export_one(
     msg_log: &MsgLog,
     name: &str,
     output_path: &std::path::Path,
     default_fps: u32,
     sensor_cfg: Option<&SensorCameraConfig>,
+    log: &mut dyn Write,
 ) -> Result<Option<VideoTimestampStream>, Error> {
     match sensor_cfg {
         Some(cfg) if cfg.format == "h264" => {
             let fps = sensor_camera_export_fps(cfg, default_fps).round().max(1.0) as u32;
-            export_one_h264(msg_log, name, output_path, fps)
+            export_one_h264(msg_log, name, output_path, fps, log)
         }
-        Some(cfg) => export_one_sensor(msg_log, name, output_path, cfg, default_fps),
-        None => export_one_h264(msg_log, name, output_path, default_fps),
+        Some(cfg) => export_one_sensor(msg_log, name, output_path, cfg, default_fps, log),
+        None => export_one_h264(msg_log, name, output_path, default_fps, log),
     }
+}
+
+/// Sensor cameras keyed by the message log their frames are recorded to.
+pub(crate) fn sensor_cameras(state: &State) -> HashMap<PacketId, SensorCameraConfig> {
+    let Some(json) = state.db_config.metadata.get("sensor_cameras") else {
+        return HashMap::new();
+    };
+    match serde_json::from_str::<Vec<SensorCameraConfig>>(json) {
+        Ok(cameras) => cameras
+            .into_iter()
+            .map(|camera| (msg_id(&camera.camera_name), camera))
+            .collect(),
+        Err(e) => {
+            eprintln!("Warning: failed to parse sensor_cameras metadata: {}", e);
+            HashMap::new()
+        }
+    }
+}
+
+/// Every message log with its name, sorted by name: the log's metadata name,
+/// else its sensor camera, else a schematic `video_stream` for it, else `msg-<id>`.
+pub(crate) fn named_logs<'a>(
+    state: &'a State,
+    cameras: &HashMap<PacketId, SensorCameraConfig>,
+    schematic_names: &HashMap<PacketId, String>,
+) -> Vec<(PacketId, String, &'a MsgLog)> {
+    let mut logs: Vec<_> = state
+        .msg_logs
+        .iter()
+        .map(|(packet_id, msg_log)| {
+            let name = msg_log
+                .metadata()
+                .map(|m| m.name.clone())
+                .or_else(|| {
+                    cameras
+                        .get(packet_id)
+                        .map(|camera| camera.camera_name.clone())
+                })
+                .or_else(|| schematic_names.get(packet_id).cloned())
+                .unwrap_or_else(|| format!("msg-{}", u16::from_le_bytes(*packet_id)));
+            (*packet_id, name, msg_log)
+        })
+        .collect();
+    logs.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+    logs
 }
 
 /// Build a mapping from msg PacketId to friendly name by scanning the
 /// schematic KDL for `video_stream "name"` entries and computing `msg_id(name)`.
-fn video_name_map_from_schematic(schematic: &str) -> HashMap<PacketId, String> {
+pub(crate) fn video_name_map_from_schematic(schematic: &str) -> HashMap<PacketId, String> {
     let mut map = HashMap::new();
     // Parse KDL entries like:  video_stream "test-video" name="Test Pattern"
     // The first string argument after the node name is the msg_name.
@@ -551,40 +611,10 @@ pub fn run(
 
     let db_path = db.path.clone();
     let exported = db.with_state(|state| {
-        let sensor_cameras: Vec<SensorCameraConfig> =
-            match state.db_config.metadata.get("sensor_cameras") {
-                Some(json) => match serde_json::from_str(json) {
-                    Ok(cameras) => cameras,
-                    Err(e) => {
-                        eprintln!("Warning: failed to parse sensor_cameras metadata: {}", e);
-                        Vec::new()
-                    }
-                },
-                None => Vec::new(),
-            };
-        let sensor_by_msg_id: HashMap<PacketId, SensorCameraConfig> = sensor_cameras
-            .into_iter()
-            .map(|camera| (msg_id(&camera.camera_name), camera))
-            .collect();
-
-        let mut video_logs: Vec<(PacketId, String, &MsgLog)> = Vec::new();
-        for (packet_id, msg_log) in state.msg_logs.iter() {
-            let name: String = msg_log
-                .metadata()
-                .map(|m| m.name.clone())
-                .or_else(|| {
-                    sensor_by_msg_id
-                        .get(packet_id)
-                        .map(|camera| camera.camera_name.clone())
-                })
-                .or_else(|| schematic_names.get(packet_id).cloned())
-                .unwrap_or_else(|| format!("msg-{}", u16::from_le_bytes(*packet_id)));
-            if let Some(ref pat) = glob_pattern
-                && !pat.matches(&name)
-            {
-                continue;
-            }
-            video_logs.push((*packet_id, name, msg_log));
+        let sensor_by_msg_id = sensor_cameras(state);
+        let mut video_logs = named_logs(state, &sensor_by_msg_id, &schematic_names);
+        if let Some(ref pat) = glob_pattern {
+            video_logs.retain(|(_, name, _)| pat.matches(name));
         }
         let asset_count = state
             .component_metadata
@@ -597,11 +627,17 @@ pub fn run(
             })
             .count();
         println!("Found {} video stream(s)", video_logs.len() + asset_count);
-        video_logs.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
         let mut streams = Vec::new();
         for (packet_id, name, msg_log) in video_logs {
             let sensor_cfg = sensor_by_msg_id.get(&packet_id);
-            match export_one(msg_log, &name, &output_path, fps, sensor_cfg) {
+            match export_one(
+                msg_log,
+                &name,
+                &output_path,
+                fps,
+                sensor_cfg,
+                &mut io::stdout(),
+            ) {
                 Ok(Some(stream)) => streams.push(stream),
                 Ok(None) => {}
                 Err(e) => {

@@ -215,29 +215,12 @@ pub fn run(
     let width = avc1.width;
     let height = avc1.height;
     let frame_count = frame_pts.len();
-    db.with_state_mut(|state| -> Result<(), Error> {
-        state.set_component_metadata(
-            ComponentMetadata {
-                component_id: id,
-                name: name.clone(),
-                metadata: HashMap::from([(VIDEO_ASSET_METADATA_KEY.to_string(), asset_key)]),
-            },
-            &db.path,
-        )?;
-        state.insert_component(id, ComponentSchema::new(PrimType::I64, &[]), &db.path)?;
-        let component = state
-            .get_component(id)
-            .expect("frame index component was just inserted");
-        for (index, pts_us) in frame_pts.iter().enumerate() {
-            component
-                .time_series
-                .push_buf(Timestamp(start + pts_us), &(index as i64).to_le_bytes())?;
-        }
-        component
-            .time_series
-            .push_buf(Timestamp(end), &(-1i64).to_le_bytes())?;
-        Ok(())
-    })?;
+    let samples = frame_pts
+        .iter()
+        .enumerate()
+        .map(|(index, pts_us)| (Timestamp(start + pts_us), index as i64))
+        .chain([(Timestamp(end), -1)]);
+    write_frame_index(&db, &name, asset_key, samples)?;
     db.last_updated.update_max(Timestamp(end));
     if start != 0 {
         db.earliest_timestamp.update_min(Timestamp(start));
@@ -251,4 +234,35 @@ pub fn run(
         (end - start) as f64 / 1_000_000.0
     );
     Ok(())
+}
+
+/// Create the frame-index component `name` for asset `asset_key`. Each sample
+/// is a timestamp and the MP4 sample index shown from then on, or `-1` for none.
+pub(crate) fn write_frame_index(
+    db: &DB,
+    name: &str,
+    asset_key: String,
+    samples: impl IntoIterator<Item = (Timestamp, i64)>,
+) -> Result<(), Error> {
+    let id = ComponentId::new(name);
+    db.with_state_mut(|state| -> Result<(), Error> {
+        state.set_component_metadata(
+            ComponentMetadata {
+                component_id: id,
+                name: name.to_string(),
+                metadata: HashMap::from([(VIDEO_ASSET_METADATA_KEY.to_string(), asset_key)]),
+            },
+            &db.path,
+        )?;
+        state.insert_component(id, ComponentSchema::new(PrimType::I64, &[]), &db.path)?;
+        let component = state
+            .get_component(id)
+            .expect("frame index component was just inserted");
+        for (timestamp, index) in samples {
+            component
+                .time_series
+                .push_buf(timestamp, &index.to_le_bytes())?;
+        }
+        Ok(())
+    })
 }
