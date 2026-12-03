@@ -264,6 +264,11 @@ python3 examples/many-agents/benchmark.py --sizes 2 --modes runtime,local,lockst
                 command="python3 examples/frames/main.py",
             ),
             nix_step(
+                label=":python: render server exits with elodin",
+                flake=".#run",
+                command="scripts/ci/test_render_server_exit.sh",
+            ),
+            nix_step(
                 label=":python: elodin-db gRPC full API",
                 flake=".#run",
                 pre_command=".buildkite/nix-develop-profile.sh -- bash -c 'cargo build --release -p rc-jet-controller'",

@@ -403,15 +403,15 @@ impl Cli {
         let cache_dir = dirs.cache_dir().to_owned();
         let thread = std::thread::spawn(move || {
             rt.block_on(async move {
-                let ctrl_c = async {
-                    match tokio::signal::ctrl_c().await {
-                        Ok(()) => {
-                            info!("Received Ctrl-C, shutting down");
-                            true
+                let stop = async {
+                    match stop_signal().await {
+                        Ok((name, code)) => {
+                            info!("Received {name}, shutting down");
+                            Some(code)
                         }
                         Err(err) => {
-                            warn!(?err, "failed to listen for Ctrl-C");
-                            false
+                            warn!(?err, "failed to listen for stop signals");
+                            None
                         }
                     }
                 };
@@ -429,21 +429,21 @@ impl Cli {
                                 interactive,
                                 terrain_offline,
                             ));
-                        let mut interrupted = false;
+                        let mut interrupted = None;
                         tokio::select! {
                             r = &mut recipe_fut => res = Some(r),
-                            signalled = ctrl_c => {
-                                interrupted = signalled;
-                                if signalled {
+                            code = stop => {
+                                interrupted = code;
+                                if code.is_some() {
                                     cancel_token.cancel();
                                 }
                             }
                         }
                         // The recipe future is what sends SIGTERM. Exit only after it runs.
-                        if interrupted {
+                        if let Some(code) = interrupted {
                             let _ = recipe_fut.await;
                             cancel_token.cancel();
-                            std::process::exit(130);
+                            std::process::exit(code);
                         }
                         if res.is_none() {
                             res = Some(recipe_fut.await);
@@ -453,9 +453,9 @@ impl Cli {
                     }
                     _ => {
                         tokio::select! {
-                            signalled = ctrl_c => {
-                                if signalled {
-                                    std::process::exit(130);
+                            code = stop => {
+                                if let Some(code) = code {
+                                    std::process::exit(code);
                                 }
                                 Ok(())
                             }
@@ -592,6 +592,14 @@ impl Cli {
     /// s10-managed child process — not called directly by users.
     #[cfg(not(target_os = "windows"))]
     pub fn render_server(self, args: RenderServerArgs) -> miette::Result<()> {
+        // The supervisor can die without stopping us (SIGKILL, crash); leave when it is gone.
+        let supervisor = std::os::unix::process::parent_id();
+        std::thread::spawn(move || {
+            while std::os::unix::process::parent_id() == supervisor {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            std::process::exit(0);
+        });
         let mut app = App::new();
         app.add_plugins(elodin_editor::headless::HeadlessEditorPlugin);
         app.add_plugins(
@@ -642,6 +650,19 @@ impl Cli {
             .into_diagnostic()
             .context("failed to open window state file")
     }
+}
+
+/// Waits for Ctrl-C, SIGTERM, or SIGHUP and returns its name and the matching 128 + signal exit code.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn stop_signal() -> std::io::Result<(&'static str, i32)> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    Ok(tokio::select! {
+        result = tokio::signal::ctrl_c() => result.map(|()| ("Ctrl-C", 130))?,
+        _ = term.recv() => ("SIGTERM", 143),
+        _ = hup.recv() => ("SIGHUP", 129),
+    })
 }
 
 #[cfg(any(target_os = "windows", test))]

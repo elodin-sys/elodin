@@ -10,6 +10,8 @@
 - **(feat:examples)** Add a video-sources example: one video panel fed by a simulated camera, a live H.264 stream, or an MP4 imported after the run.
 - **(feat)** `elodin upload` uploads recorded video as MP4. Each recorded sensor camera and H.264 message log becomes `assets/videos/<name>.mp4` and a frame index with the recorded frame times, so the database's schematic plays it in the same `video_stream` panel. Raw frames are encoded to H.264. The source database is not modified. A `video_stream` panel named after an H.264 sensor camera now plays an asset of that name.
 - **(fix)** Opening a database no longer warns `Skipping component without schema` for each entity. The warning remains for a component directory that holds samples but no schema.
+- **(fix)** `elodin run` and `elodin editor` stop their recipes on SIGTERM and SIGHUP, as on Ctrl-C, and exit with 128 plus the signal number. Before, a SIGTERM (a canceled CI job, a closed terminal) left recipes in their own process group running.
+- **(fix)** The sensor-camera render server exits when the `elodin` process that started it dies. A render server orphaned by a killed `elodin` used to reconnect forever at full CPU.
 
 ## v0.21
 
