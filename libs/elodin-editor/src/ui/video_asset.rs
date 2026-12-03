@@ -23,12 +23,22 @@ const HEADER_WINDOW: u64 = 64 * 1024;
 const MAX_FETCH_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_BOX_STEPS: u8 = 8;
 const FETCH_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Media time fetched past an uncovered sliver, so playback does not open a
+/// new range request for every frame.
+const FETCH_LOOKAHEAD_US: i64 = 1_000_000;
+/// A forward playhead step no larger than this is still continuous playback
+/// when the editor frame itself took that long.
+const CONTINUOUS_SLACK_US: i64 = 250_000;
+/// Prefetch the opening GOP once the playhead is this close to the clip.
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+const PREFETCH_BEFORE_START_US: i64 = 3_000_000;
 
 #[derive(Clone, Debug)]
 pub struct Mp4Sample {
     pub offset: u64,
     pub size: u32,
     pub pts_us: i64,
+    pub duration_us: i64,
     pub sync: bool,
 }
 
@@ -44,6 +54,29 @@ impl SampleTable {
             return None;
         }
         self.samples.get(index as usize).map(|sample| sample.pts_us)
+    }
+
+    fn first_pts(&self) -> Option<i64> {
+        self.samples.first().map(|sample| sample.pts_us)
+    }
+
+    fn duration_us(&self, pts_us: i64) -> Option<i64> {
+        let index = self
+            .samples
+            .partition_point(|sample| sample.pts_us < pts_us);
+        self.samples
+            .get(index)
+            .filter(|sample| sample.pts_us == pts_us)
+            .map(|sample| sample.duration_us)
+    }
+
+    /// Display timestamp of the sample shown at `media`, holding the last
+    /// sample once playback runs past the end of the table.
+    fn frame_pts(&self, media: i64) -> Option<i64> {
+        let end = self
+            .samples
+            .partition_point(|sample| sample.pts_us <= media);
+        (end > 0).then(|| self.samples[end - 1].pts_us)
     }
 
     /// PTS of the last sync sample at or before `pts`. Imports reject
@@ -67,15 +100,25 @@ impl SampleTable {
         }
     }
 
-    fn samples_covering(&self, gap: Range<i64>) -> Vec<Mp4Sample> {
+    /// Samples for one range read. `gap` already reaches back to the required
+    /// sync sample. The read continues one second past the uncovered range,
+    /// until the byte span reaches [`MAX_FETCH_BYTES`].
+    fn samples_for_gap(&self, gap: Range<i64>) -> Vec<Mp4Sample> {
+        let Some(start) = self
+            .samples
+            .iter()
+            .position(|sample| gap.contains(&sample.pts_us))
+        else {
+            return Vec::new();
+        };
+        let horizon = gap.end.saturating_add(FETCH_LOOKAHEAD_US);
         let mut chosen = Vec::new();
         let mut span_start = u64::MAX;
         let mut span_end = 0u64;
-        for sample in self
-            .samples
-            .iter()
-            .filter(|sample| gap.contains(&sample.pts_us))
-        {
+        for sample in &self.samples[start..] {
+            if !chosen.is_empty() && sample.pts_us >= horizon {
+                break;
+            }
             let sample_end = sample.offset.saturating_add(u64::from(sample.size));
             let next_start = span_start.min(sample.offset);
             let next_end = span_end.max(sample_end);
@@ -102,6 +145,71 @@ struct SampleFetch {
     task: Task<Result<FetchedFrames, String>>,
     gap: Range<Timestamp>,
     anchor: Timestamp,
+    generation: u64,
+}
+
+/// How the database playhead moved since the previous video tick.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    /// Same database time. Keep the frame already selected.
+    Hold,
+    /// Pause, frame step, or a seek. Use the indexed sample.
+    Exact,
+    /// Forward playback. The next MP4 sample follows the previous one.
+    Project,
+}
+
+struct PlayClock {
+    origin: Option<i64>,
+    last_db: Option<i64>,
+    last_wall: Option<Instant>,
+    generation: u64,
+    picture: i64,
+}
+
+impl Default for PlayClock {
+    fn default() -> Self {
+        Self {
+            origin: None,
+            last_db: None,
+            last_wall: None,
+            generation: 0,
+            picture: i64::MIN,
+        }
+    }
+}
+
+impl PlayClock {
+    fn transport(&mut self, db_time: i64, paused: bool, speed: f64) -> Transport {
+        let now = Instant::now();
+        let last = self.last_db;
+        let wall = self.last_wall;
+        if last != Some(db_time) {
+            self.last_db = Some(db_time);
+            self.last_wall = Some(now);
+        }
+        let Some(last) = last else {
+            return Transport::Exact;
+        };
+        if db_time == last {
+            return Transport::Hold;
+        }
+        let forward = db_time - last;
+        if paused || forward < 0 {
+            self.generation = self.generation.wrapping_add(1);
+            return Transport::Exact;
+        }
+        let wall_us = wall
+            .map(|start| now.saturating_duration_since(start).as_micros() as i64)
+            .unwrap_or(0);
+        let expected = (wall_us as f64 * speed.max(0.01)) as i64;
+        if forward <= expected.saturating_mul(2).max(CONTINUOUS_SLACK_US) {
+            Transport::Project
+        } else {
+            self.generation = self.generation.wrapping_add(1);
+            Transport::Exact
+        }
+    }
 }
 
 #[derive(Component)]
@@ -111,6 +219,7 @@ pub struct VideoAsset {
     open: OpenState,
     fetch: Option<SampleFetch>,
     retry_at: Option<Instant>,
+    clock: PlayClock,
 }
 
 impl VideoAsset {
@@ -141,17 +250,51 @@ impl VideoAsset {
             return None;
         };
         let value = telemetry.get_at_or_before(&self.component_id, db_time)?;
-        let index = match value.get(0) {
-            Some(impeller::types::ElementValue::I64(index)) => index,
-            _ => None?,
-        };
+        let index = index_of(value)?;
         table.pts_us(index).map(Timestamp)
+    }
+
+    /// Container duration of the sample displayed at `pts_us`.
+    pub fn sample_duration_us(&self, pts_us: i64) -> Option<i64> {
+        let OpenState::Ready(table) = &self.open else {
+            return None;
+        };
+        table.duration_us(pts_us)
+    }
+
+    /// Frame selected for WASM playback. Continuous play projects MP4 time
+    /// from one anchored index row, so the next frame does not wait on its
+    /// database row. Pause and seeks use the indexed sample.
+    pub fn playback_media(
+        &mut self,
+        telemetry: &TelemetryCache,
+        db_time: Timestamp,
+        paused: bool,
+        speed: f64,
+    ) -> Timestamp {
+        let transport = self.clock.transport(db_time.0, paused, speed);
+        let held = cached_index(telemetry, &self.component_id, db_time, true);
+        let future = cached_index(telemetry, &self.component_id, db_time, false);
+        let OpenState::Ready(table) = &self.open else {
+            return Timestamp(i64::MIN);
+        };
+        let picture = select_picture(&mut self.clock, table, db_time.0, transport, held, future);
+        self.clock.picture = picture;
+        Timestamp(picture)
+    }
+
+    /// Media time being shown, when WASM playback has selected a frame.
+    #[cfg(target_family = "wasm")]
+    pub fn shown(&self) -> Option<Timestamp> {
+        (self.clock.picture != i64::MIN).then_some(Timestamp(self.clock.picture))
     }
 
     pub fn drive(
         &mut self,
         cache: &mut VideoFrameCache,
         db_time: Timestamp,
+        paused: bool,
+        speed: f64,
         telemetry: &TelemetryCache,
     ) {
         self.poll_open();
@@ -162,7 +305,7 @@ impl VideoAsset {
         if self.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
-        let Some(media) = self.media_timestamp(telemetry, db_time) else {
+        let Some(media) = self.fetch_media(db_time, paused, speed, telemetry) else {
             return;
         };
         let (gap, samples, converter) = {
@@ -172,7 +315,7 @@ impl VideoAsset {
             let Some(gap) = table.fetch_gap(cache, media) else {
                 return;
             };
-            let samples = table.samples_covering(gap.start.0..gap.end.0);
+            let samples = table.samples_for_gap(gap.start.0..gap.end.0);
             (gap, samples, table.converter.clone())
         };
         if samples.is_empty() {
@@ -190,13 +333,46 @@ impl VideoAsset {
             .max()
             .expect("gap selected at least one sample");
         let url = self.url.clone();
+        let generation = self.clock.generation;
         self.fetch = Some(SampleFetch {
             gap,
             anchor: media,
+            generation,
             task: IoTaskPool::get().spawn(async move {
                 fetch_samples(url, span_start, span_end, samples, converter).await
             }),
         });
+    }
+
+    /// Native playback follows the indexed frame. WASM playback follows the
+    /// projected frame, and prefetches the opening GOP before the clip starts.
+    fn fetch_media(
+        &mut self,
+        db_time: Timestamp,
+        paused: bool,
+        speed: f64,
+        telemetry: &TelemetryCache,
+    ) -> Option<Timestamp> {
+        #[cfg(target_family = "wasm")]
+        {
+            let picture = self.playback_media(telemetry, db_time, paused, speed);
+            if picture.0 != i64::MIN {
+                return Some(picture);
+            }
+            let origin = self.clock.origin?;
+            let projected = db_time.0 - origin;
+            let OpenState::Ready(table) = &self.open else {
+                return None;
+            };
+            let first = table.first_pts()?;
+            (projected < first && first - projected <= PREFETCH_BEFORE_START_US)
+                .then_some(Timestamp(first))
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let _ = (paused, speed);
+            self.media_timestamp(telemetry, db_time)
+        }
     }
 
     fn poll_open(&mut self) {
@@ -216,6 +392,10 @@ impl VideoAsset {
         let Some(fetch) = &mut self.fetch else {
             return;
         };
+        if !fetch_matches(fetch.generation, self.clock.generation) {
+            self.fetch = None;
+            return;
+        }
         let Some(result) = future::block_on(future::poll_once(&mut fetch.task)) else {
             return;
         };
@@ -235,6 +415,94 @@ impl VideoAsset {
             }
         }
     }
+}
+
+fn index_of(value: &impeller_bevy::ComponentValue) -> Option<i64> {
+    match value.get(0) {
+        Some(impeller::types::ElementValue::I64(index)) => Some(index),
+        _ => None,
+    }
+}
+
+fn cached_index(
+    telemetry: &TelemetryCache,
+    component_id: &ComponentId,
+    db_time: Timestamp,
+    at_or_before: bool,
+) -> Option<(Timestamp, i64)> {
+    let sample = if at_or_before {
+        telemetry.sample_at_or_before(component_id, db_time)
+    } else {
+        telemetry.sample_after(component_id, db_time)
+    }?;
+    index_of(sample.1).map(|index| (sample.0, index))
+}
+
+fn select_picture(
+    clock: &mut PlayClock,
+    table: &SampleTable,
+    db_time: i64,
+    transport: Transport,
+    held: Option<(Timestamp, i64)>,
+    future: Option<(Timestamp, i64)>,
+) -> i64 {
+    if let Some((row_ts, index)) = held {
+        if index < 0 {
+            clock.origin = future_origin(table, future);
+            return i64::MIN;
+        }
+        if let Some(pts) = table.pts_us(index) {
+            let origin = row_ts.0 - pts;
+            return match transport {
+                Transport::Project => {
+                    let drift = clock
+                        .origin
+                        .map(|current| (current - origin).abs())
+                        .unwrap_or(i64::MAX);
+                    if drift > 1_000 {
+                        clock.origin = Some(origin);
+                    }
+                    let origin = clock.origin.unwrap_or(origin);
+                    table.frame_pts(db_time - origin).unwrap_or(pts)
+                }
+                Transport::Exact => {
+                    clock.origin = Some(origin);
+                    pts
+                }
+                Transport::Hold => {
+                    let drift = clock
+                        .origin
+                        .map(|current| (current - origin).abs())
+                        .unwrap_or(0);
+                    if clock.origin.is_none() || drift > 1_000 {
+                        clock.origin = Some(origin);
+                        return pts;
+                    }
+                    clock.picture
+                }
+            };
+        }
+    }
+    clock.origin = clock.origin.or_else(|| future_origin(table, future));
+    if transport == Transport::Project
+        && let Some(origin) = clock.origin
+    {
+        let projected = db_time - origin;
+        if table.first_pts().is_some_and(|first| projected < first) {
+            return i64::MIN;
+        }
+        return table.frame_pts(projected).unwrap_or(i64::MIN);
+    }
+    i64::MIN
+}
+
+fn future_origin(table: &SampleTable, future: Option<(Timestamp, i64)>) -> Option<i64> {
+    let (row_ts, index) = future.filter(|(_, index)| *index >= 0)?;
+    table.pts_us(index).map(|pts| row_ts.0 - pts)
+}
+
+fn fetch_matches(fetch_generation: u64, clock_generation: u64) -> bool {
+    fetch_generation == clock_generation
 }
 
 pub fn attach_video_assets(
@@ -283,6 +551,7 @@ pub fn attach_video_assets(
             open,
             fetch: None,
             retry_at: None,
+            clock: PlayClock::default(),
         });
     }
 }
@@ -431,15 +700,24 @@ fn table_from_bytes(bytes: &[u8]) -> Result<SampleTable, String> {
     }
     let first_pts = track.samples[0].composition_timestamp;
     let mut samples = Vec::with_capacity(track.samples.len());
+    let mut previous_pts = None;
     for sample in &track.samples {
         let pts_us = ((i128::from(sample.composition_timestamp) - i128::from(first_pts))
             * 1_000_000)
             / i128::from(track.timescale);
+        let pts_us =
+            i64::try_from(pts_us).map_err(|_| "frame timestamp does not fit".to_string())?;
+        if previous_pts.is_some_and(|previous| pts_us < previous) {
+            return Err("video samples are not in display order".to_string());
+        }
+        previous_pts = Some(pts_us);
+        let duration_us = (i128::from(sample.duration) * 1_000_000) / i128::from(track.timescale);
         samples.push(Mp4Sample {
             offset: sample.offset,
             size: u32::try_from(sample.size).map_err(|_| "frame does not fit".to_string())?,
-            pts_us: i64::try_from(pts_us)
-                .map_err(|_| "frame timestamp does not fit".to_string())?,
+            pts_us,
+            duration_us: i64::try_from(duration_us.max(1))
+                .map_err(|_| "frame duration does not fit".to_string())?,
             sync: sample.is_sync,
         });
     }
@@ -641,6 +919,7 @@ mod tests {
                     offset: i as u64 * 10,
                     size: 10,
                     pts_us: i * 100_000,
+                    duration_us: 100_000,
                     sync: syncs_us.contains(&(i * 100_000)),
                 })
                 .collect(),
@@ -653,6 +932,7 @@ mod tests {
         let table = table(1, &[0]);
         assert_eq!(table.pts_us(0), Some(0));
         assert_eq!(table.pts_us(1), Some(100_000));
+        assert_eq!(table.duration_us(100_000), Some(100_000));
         assert_eq!(table.pts_us(-1), None);
         assert_eq!(table.pts_us(10), None);
     }
@@ -664,11 +944,12 @@ mod tests {
         let gap = table.fetch_gap(&cache, Timestamp(8_000_000)).unwrap();
         assert_eq!(gap.start, Timestamp(0));
 
-        for sample in table.samples_covering(gap.start.0..gap.end.0) {
+        for sample in table.samples_for_gap(gap.start.0..gap.end.0) {
             cache.insert_raw(Timestamp(sample.pts_us), vec![0; 4], Timestamp(8_000_000));
         }
-        let next = table.fetch_gap(&cache, Timestamp(8_000_000)).unwrap();
-        assert!(next.start.0 > 8_000_000, "refetched {next:?}");
+        if let Some(next) = table.fetch_gap(&cache, Timestamp(8_000_000)) {
+            assert!(next.start.0 > 8_000_000, "refetched {next:?}");
+        }
     }
 
     #[test]
@@ -678,5 +959,208 @@ mod tests {
             .fetch_gap(&VideoFrameCache::default(), Timestamp(8_000_000))
             .unwrap();
         assert_eq!(gap.start, Timestamp(5_000_000));
+    }
+
+    fn sample(offset: u64, pts_us: i64, duration_us: i64, sync: bool) -> Mp4Sample {
+        Mp4Sample {
+            offset,
+            size: 100,
+            pts_us,
+            duration_us,
+            sync,
+        }
+    }
+
+    fn samples_table(samples: Vec<Mp4Sample>) -> SampleTable {
+        SampleTable {
+            samples,
+            converter: AnnexBConverter::new(ParameterSets::default()),
+        }
+    }
+
+    #[test]
+    fn a_narrow_gap_fetches_a_second_of_lookahead() {
+        let samples: Vec<_> = (0..90)
+            .map(|index| {
+                sample(
+                    index as u64 * 100,
+                    index as i64 * 33_333,
+                    33_333,
+                    index % 30 == 0,
+                )
+            })
+            .collect();
+        let table = samples_table(samples);
+        let chosen = table.samples_for_gap(1_000_000..1_033_333);
+        assert!(chosen.len() > 20);
+        assert_eq!(chosen[0].pts_us, 1_033_323);
+        assert!(chosen.last().unwrap().pts_us >= 1_033_333 + 900_000);
+    }
+
+    #[test]
+    fn a_gap_without_a_cached_keyframe_starts_at_the_sync_sample() {
+        let table = samples_table(vec![
+            sample(0, 0, 33_333, true),
+            sample(100, 33_333, 33_333, false),
+            sample(200, 66_666, 33_333, false),
+            sample(300, 1_000_000, 33_333, true),
+        ]);
+        let gap = table
+            .fetch_gap(&VideoFrameCache::default(), Timestamp(66_666))
+            .unwrap();
+        let chosen = table.samples_for_gap(gap.start.0..gap.end.0);
+        assert_eq!(chosen[0].pts_us, 0);
+        assert!(chosen.iter().any(|sample| sample.pts_us == 66_666));
+        assert!(chosen.last().unwrap().pts_us >= 1_000_000);
+    }
+
+    fn index_value(value: i64) -> impeller_bevy::ComponentValue {
+        let bytes = value.to_ne_bytes();
+        let view = impeller::types::ComponentView::try_from_bytes_shape(
+            &bytes,
+            &[1],
+            impeller::types::PrimType::I64,
+        )
+        .expect("i64 index");
+        impeller_bevy::ComponentValue::from_view(view)
+    }
+
+    fn ready_asset(samples: Vec<Mp4Sample>) -> VideoAsset {
+        VideoAsset {
+            component_id: ComponentId::new("cam"),
+            url: String::new(),
+            open: OpenState::Ready(samples_table(samples)),
+            fetch: None,
+            retry_at: None,
+            clock: PlayClock::default(),
+        }
+    }
+
+    fn paced_samples(frames: i64) -> Vec<Mp4Sample> {
+        (0..frames)
+            .map(|index| sample(index as u64 * 100, index * 33_333, 33_333, index % 30 == 0))
+            .collect()
+    }
+
+    #[test]
+    fn variable_frame_timing_selects_the_sample_on_screen() {
+        let table = samples_table(vec![
+            sample(0, 0, 10_000, true),
+            sample(100, 10_000, 40_000, false),
+            sample(200, 50_000, 33_333, false),
+        ]);
+        assert_eq!(table.frame_pts(0), Some(0));
+        assert_eq!(table.frame_pts(20_000), Some(10_000));
+        assert_eq!(table.frame_pts(80_000), Some(50_000));
+        assert_eq!(table.duration_us(10_000), Some(40_000));
+    }
+
+    #[test]
+    fn continuous_playback_advances_without_the_next_index_row() {
+        let mut asset = ready_asset(paced_samples(90));
+        let mut telemetry = TelemetryCache::default();
+        let start = Timestamp(5_000_000);
+        telemetry.insert(asset.component_id, start, index_value(0));
+
+        let first = asset.playback_media(&telemetry, start, false, 1.0);
+        assert_eq!(first.0, 0);
+        let next = asset.playback_media(&telemetry, Timestamp(start.0 + 40_000), false, 1.0);
+        assert_eq!(next.0, 33_333);
+    }
+
+    #[test]
+    fn pause_holds_the_projected_frame_and_a_step_uses_the_index() {
+        let mut asset = ready_asset(paced_samples(90));
+        let mut telemetry = TelemetryCache::default();
+        telemetry.insert(asset.component_id, Timestamp(5_000_000), index_value(0));
+        asset.playback_media(&telemetry, Timestamp(5_000_000), false, 1.0);
+        let playing = asset.playback_media(&telemetry, Timestamp(5_040_000), false, 1.0);
+        assert_eq!(playing.0, 33_333);
+
+        let paused = asset.playback_media(&telemetry, Timestamp(5_040_000), true, 1.0);
+        assert_eq!(paused, playing);
+
+        telemetry.insert(asset.component_id, Timestamp(5_066_666), index_value(2));
+        let stepped = asset.playback_media(&telemetry, Timestamp(5_066_666), true, 1.0);
+        assert_eq!(stepped.0, 66_666);
+    }
+
+    #[test]
+    fn a_backward_or_large_seek_uses_the_indexed_sample() {
+        let mut asset = ready_asset(paced_samples(300));
+        let mut telemetry = TelemetryCache::default();
+        telemetry.insert(asset.component_id, Timestamp(1_000_000), index_value(0));
+        telemetry.insert(asset.component_id, Timestamp(4_000_000), index_value(90));
+        asset.playback_media(&telemetry, Timestamp(1_000_000), false, 1.0);
+        let playing = asset.playback_media(&telemetry, Timestamp(1_040_000), false, 1.0);
+        assert!(playing.0 > 0);
+        let generation = asset.clock.generation;
+
+        let back = asset.playback_media(&telemetry, Timestamp(1_000_000), false, 1.0);
+        assert_eq!(back.0, 0);
+        assert!(!fetch_matches(generation, asset.clock.generation));
+
+        let jumped = asset.playback_media(&telemetry, Timestamp(4_000_000), false, 1.0);
+        assert_eq!(jumped.0, 90 * 33_333);
+    }
+
+    #[test]
+    fn a_gap_marker_clears_the_picture_until_the_next_clip() {
+        let mut asset = ready_asset(paced_samples(90));
+        let mut telemetry = TelemetryCache::default();
+        telemetry.insert(asset.component_id, Timestamp(1_000_000), index_value(0));
+        asset.playback_media(&telemetry, Timestamp(1_000_000), false, 1.0);
+        telemetry.insert(asset.component_id, Timestamp(2_000_000), index_value(-1));
+        telemetry.insert(asset.component_id, Timestamp(8_000_000), index_value(0));
+
+        let gap = asset.playback_media(&telemetry, Timestamp(2_000_000), false, 1.0);
+        assert_eq!(gap.0, i64::MIN);
+        assert_eq!(asset.clock.origin, Some(8_000_000));
+
+        let before = asset.playback_media(&telemetry, Timestamp(7_500_000), false, 1.0);
+        assert_eq!(before.0, i64::MIN);
+        let resumed = asset.playback_media(&telemetry, Timestamp(8_000_000), false, 1.0);
+        assert_eq!(resumed.0, 0);
+    }
+
+    #[test]
+    fn playback_holds_the_last_sample_until_the_end_marker() {
+        let mut asset = ready_asset(paced_samples(3));
+        let mut telemetry = TelemetryCache::default();
+        telemetry.insert(asset.component_id, Timestamp(0), index_value(0));
+        asset.playback_media(&telemetry, Timestamp(0), false, 1.0);
+        let held = asset.playback_media(&telemetry, Timestamp(200_000), false, 1.0);
+        assert_eq!(held.0, 2 * 33_333);
+
+        telemetry.insert(asset.component_id, Timestamp(250_000), index_value(-1));
+        let ended = asset.playback_media(&telemetry, Timestamp(250_000), false, 1.0);
+        assert_eq!(ended.0, i64::MIN);
+    }
+
+    #[test]
+    fn a_cached_future_row_anchors_playback_before_the_clip_starts() {
+        let mut asset = ready_asset(paced_samples(90));
+        let mut telemetry = TelemetryCache::default();
+        telemetry.insert(asset.component_id, Timestamp(5_000_000), index_value(0));
+
+        let before = asset.playback_media(&telemetry, Timestamp(4_700_000), false, 1.0);
+        assert_eq!(before.0, i64::MIN);
+        assert_eq!(asset.clock.origin, Some(5_000_000));
+        let closer = asset.playback_media(&telemetry, Timestamp(4_900_000), false, 1.0);
+        assert_eq!(closer.0, i64::MIN);
+        let started = asset.playback_media(&telemetry, Timestamp(5_100_000), false, 1.0);
+        assert_eq!(started.0, 99_999);
+    }
+
+    #[test]
+    fn a_disagreement_in_the_index_reanchors_playback() {
+        let mut asset = ready_asset(paced_samples(90));
+        let mut telemetry = TelemetryCache::default();
+        telemetry.insert(asset.component_id, Timestamp(0), index_value(0));
+        asset.playback_media(&telemetry, Timestamp(0), false, 1.0);
+        telemetry.insert(asset.component_id, Timestamp(40_000), index_value(0));
+        let snapped = asset.playback_media(&telemetry, Timestamp(40_000), false, 1.0);
+        assert_eq!(snapped.0, 0);
+        assert_eq!(asset.clock.origin, Some(40_000));
     }
 }

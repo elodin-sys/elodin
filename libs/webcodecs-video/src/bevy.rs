@@ -122,6 +122,17 @@ impl VideoStream {
     /// Sequential decode. Returns false before the first keyframe, while a
     /// seek is in flight, or when the decoder cannot take another sample yet.
     pub fn push(&mut self, pts_us: i64, annexb: &[u8]) -> bool {
+        self.push_with_duration(pts_us, annexb, None)
+    }
+
+    /// Sequential decode with the container's sample duration. `None` keeps
+    /// the timestamp delta used for live streams.
+    pub fn push_with_duration(
+        &mut self,
+        pts_us: i64,
+        annexb: &[u8],
+        duration_us: Option<f64>,
+    ) -> bool {
         let key = nal::is_keyframe(annexb);
         with_slot(self.id, |slot| {
             let Some(decoder) = slot.decoder.as_mut() else {
@@ -142,7 +153,7 @@ impl VideoStream {
             if decoder.open_frames() >= MAX_READY_PLAY {
                 return false;
             }
-            let duration_us = duration_from(slot.last_pts, pts_us);
+            let duration_us = duration_us.unwrap_or_else(|| duration_from(slot.last_pts, pts_us));
             if decoder.submit(pts_us, annexb, key, duration_us).is_err() {
                 return false;
             }
@@ -158,18 +169,23 @@ impl VideoStream {
     /// GOP does not fill the decode queue in one tick.
     pub fn seek(&mut self, frames: Vec<(i64, Vec<u8>)>) {
         let target_pts = frames.last().map(|(pts, _)| *pts).unwrap_or(0);
-        self.seek_through(frames, target_pts);
+        self.seek_through(frames, target_pts, None);
     }
 
     /// Like [`seek`](Self::seek), but `frames` may include one sample after
     /// `target_pts`. High-profile streams hold a frame until the next sample
     /// arrives, so a one-frame seek would otherwise never paint.
-    pub fn seek_through(&mut self, frames: Vec<(i64, Vec<u8>)>, target_pts: i64) {
+    pub fn seek_through(
+        &mut self,
+        frames: Vec<(i64, Vec<u8>)>,
+        target_pts: i64,
+        tail_duration_us: Option<f64>,
+    ) {
         if frames.is_empty() {
             return;
         }
         let last_pts = frames.last().map(|(pts, _)| *pts);
-        let samples = seek_samples(frames);
+        let samples = seek_samples(frames, tail_duration_us);
         with_slot(self.id, |slot| {
             let Some(decoder) = slot.decoder.as_mut() else {
                 return;
@@ -349,28 +365,36 @@ fn feed_seek(slot: &mut Slot) {
         if blocked {
             return;
         }
-        let sample = {
+        let (index, pts_us, key, duration_us, data) = {
             let Some(seek) = slot.seek.as_mut() else {
                 return;
             };
             if seek.next >= seek.frames.len() {
                 return;
             }
-            let sample = &mut seek.frames[seek.next];
+            let index = seek.next;
+            let sample = &mut seek.frames[index];
             let pts_us = sample.pts_us;
             let key = sample.key;
             let duration_us = sample.duration_us;
             let data = std::mem::take(&mut sample.data);
-            seek.next += 1;
-            (pts_us, key, duration_us, data)
+            (index, pts_us, key, duration_us, data)
         };
         let Some(decoder) = slot.decoder.as_mut() else {
+            if let Some(seek) = slot.seek.as_mut() {
+                seek.frames[index].data = data;
+            }
             return;
         };
-        let (pts_us, key, duration_us, data) = sample;
         if let Err(err) = decoder.submit(pts_us, &data, key, duration_us) {
+            if let Some(seek) = slot.seek.as_mut() {
+                seek.frames[index].data = data;
+            }
             slot.note = Some(err);
             return;
+        }
+        if let Some(seek) = slot.seek.as_mut() {
+            seek.next = index + 1;
         }
         submitted += 1;
     }
@@ -668,7 +692,7 @@ fn duration_from(previous: Option<i64>, pts_us: i64) -> f64 {
         .unwrap_or(1_000_000.0 / 60.0)
 }
 
-fn seek_samples(frames: Vec<(i64, Vec<u8>)>) -> Vec<SeekSample> {
+fn seek_samples(frames: Vec<(i64, Vec<u8>)>, tail_duration_us: Option<f64>) -> Vec<SeekSample> {
     let pts: Vec<i64> = frames.iter().map(|(pts, _)| *pts).collect();
     frames
         .into_iter()
@@ -677,6 +701,7 @@ fn seek_samples(frames: Vec<(i64, Vec<u8>)>) -> Vec<SeekSample> {
             let duration_us = pts
                 .get(index + 1)
                 .map(|next| (*next - pts_us).max(1) as f64)
+                .or(tail_duration_us.filter(|duration| *duration >= 1.0))
                 .unwrap_or_else(|| duration_from(pts.get(index.wrapping_sub(1)).copied(), pts_us));
             let key = nal::is_keyframe(&data);
             SeekSample {

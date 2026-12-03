@@ -602,8 +602,34 @@ impl TelemetryCache {
         component_id: &ComponentId,
         ts: Timestamp,
     ) -> Option<&ComponentValue> {
+        self.sample_at_or_before(component_id, ts).map(|(_, v)| v)
+    }
+
+    /// Cached sample at or before `ts`, including that sample's database time.
+    /// This does not request anything from the database.
+    pub fn sample_at_or_before(
+        &self,
+        component_id: &ComponentId,
+        ts: Timestamp,
+    ) -> Option<(Timestamp, &ComponentValue)> {
         let series = self.components.get(component_id)?;
-        series.range(..=ts).next_back().map(|(_, v)| v)
+        series
+            .range(..=ts)
+            .next_back()
+            .map(|(ts, value)| (*ts, value))
+    }
+
+    /// First cached sample strictly after `ts`.
+    pub fn sample_after(
+        &self,
+        component_id: &ComponentId,
+        ts: Timestamp,
+    ) -> Option<(Timestamp, &ComponentValue)> {
+        let series = self.components.get(component_id)?;
+        series
+            .range((Bound::Excluded(ts), Bound::Unbounded))
+            .next()
+            .map(|(ts, value)| (*ts, value))
     }
 
     /// Whether the cached hold is known to be the latest sample at `ts`.

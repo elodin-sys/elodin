@@ -241,6 +241,9 @@ impl Decoder {
             self.inner.borrow_mut().submitted.pop_back();
             return Err(err.into());
         }
+        if key {
+            self.inner.borrow_mut().needs_keyframe = false;
+        }
         Ok(())
     }
 
