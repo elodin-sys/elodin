@@ -1058,6 +1058,16 @@ and keep it stopped until upload finishes. The command automatically sends only
 committed log bytes, excluding sparse preallocation. It does not modify the source database or infer
 simulation/flight provenance from its contents. Symlinks, special files, and
 nonportable paths are rejected.</p>
+<p>Recorded video is uploaded as MP4. Each recorded sensor camera and each H.264
+message log, such as one from <code>elodinsink</code>, becomes <code>assets/videos/&lt;name&gt;.mp4</code>
+and a frame-index component <code>&lt;name&gt;</code>, as <code>elodin-db import-video</code> writes. Each
+frame keeps its recorded timestamp, so <code>video_stream</code> panels play the same video
+at the same times. Raw RGBA and gray8 frames are encoded to H.264, which is
+lossy, and the uploaded <code>db_state</code> lists those cameras as <code>format: "h264"</code>. The
+MP4s are written to a temporary directory. A stream keeps its recorded frames,
+with a warning, when its name is not a portable file name, a component or asset
+of that name already exists, its timestamps go backwards or repeat, or any of
+its frames are malformed or missing.</p>
 <pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> login</span></span>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> projects</span><span style="color: light-dark(#2AA198, #2AA198);"> create</span><span style="color: light-dark(#2AA198, #2AA198);"> demo</span></span>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> upload</span><span style="color: light-dark(#2AA198, #2AA198);"> dbs/ball</span></span>
