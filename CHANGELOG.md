@@ -12,6 +12,7 @@
 - **(fix)** Opening a database no longer warns `Skipping component without schema` for each entity. The warning remains for a component directory that holds samples but no schema.
 - **(fix)** `elodin run` and `elodin editor` stop their recipes on SIGTERM and SIGHUP, as on Ctrl-C, and exit with 128 plus the signal number. Before, a SIGTERM (a canceled CI job, a closed terminal) left recipes in their own process group running.
 - **(fix)** The sensor-camera render server exits when the `elodin` process that started it dies. A render server orphaned by a killed `elodin` used to reconnect forever at full CPU.
+- **(fix)** Live message streams (Impeller, HTTP and gRPC) deliver a message pushed while they were sending the previous one. Before, about one burst in a hundred never delivered its last message until the next push.
 
 ## v0.21
 
