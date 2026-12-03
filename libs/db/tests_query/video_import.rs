@@ -5,7 +5,9 @@ use std::path::Path;
 use elodin_db::DB;
 use elodin_db::video_frames::{VideoFormat, VideoFrames};
 use impeller::types::{ComponentId, Timestamp, msg_id};
-use impeller_wkt::{SensorCameraConfig, VIDEO_ASSET_METADATA_KEY};
+use impeller_wkt::{
+    MsgMetadata, SensorCameraConfig, VIDEO_ASSET_METADATA_KEY, opaque_bytes_msg_schema,
+};
 use muxide::api::{MuxerBuilder, VideoCodec};
 use openh264::OpenH264API;
 use openh264::decoder::Decoder;
@@ -156,11 +158,41 @@ fn imported_video_is_an_asset_indexed_by_frame() {
         metadata.video_asset()
     );
 
+    // A message log of the same name, such as a live stream, is not exported over the asset.
+    db.with_state_mut(|state| {
+        state.set_msg_metadata(
+            msg_id(NAME),
+            MsgMetadata {
+                name: NAME.into(),
+                schema: opaque_bytes_msg_schema(),
+                metadata: Default::default(),
+            },
+            &db.path,
+        )
+    })
+    .expect("set_msg_metadata");
+    for (index, frame) in encode_frames().iter().enumerate() {
+        db.push_msg(Timestamp(index as i64 * FRAME_US), msg_id(NAME), frame)
+            .expect("push_msg");
+    }
+    db.flush_all().expect("flush");
+    drop(db);
+
     let exported = tempdir.path().join("exported");
     elodin_db::export_videos::run(db_path, exported.clone(), None, 25).expect("export_videos");
     assert_eq!(
         std::fs::read(exported.join(format!("{NAME}.mp4"))).expect("exported mp4"),
         clip_bytes
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(exported.join("video-timestamps.json")).expect("manifest"),
+    )
+    .expect("manifest json");
+    let streams = manifest["streams"].as_array().expect("streams");
+    assert_eq!(streams.len(), 1, "{streams:?}");
+    assert_eq!(
+        streams[0]["frame_timestamps_us"],
+        serde_json::json!(expected)
     );
 }
 

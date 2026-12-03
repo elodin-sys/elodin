@@ -89,6 +89,17 @@ committed log bytes, excluding sparse preallocation. It does not modify the sour
 simulation/flight provenance from its contents. Symlinks, special files, and
 nonportable paths are rejected.
 
+Recorded video is uploaded as MP4. Each recorded sensor camera and each H.264
+message log, such as one from `elodinsink`, becomes `assets/videos/<name>.mp4`
+and a frame-index component `<name>`, as `elodin-db import-video` writes. Each
+frame keeps its recorded timestamp, so `video_stream` panels play the same video
+at the same times. Raw RGBA and gray8 frames are encoded to H.264, which is
+lossy, and the uploaded `db_state` lists those cameras as `format: "h264"`. The
+MP4s are written to a temporary directory. A stream keeps its recorded frames,
+with a warning, when its name is not a portable file name, a component or asset
+of that name already exists, its timestamps go backwards or repeat, or any of
+its frames are malformed or missing.
+
 ```bash
 elodin login
 elodin projects create demo

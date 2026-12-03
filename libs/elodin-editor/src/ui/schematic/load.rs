@@ -2316,34 +2316,56 @@ mod tests {
         use std::collections::HashMap;
 
         bevy::tasks::IoTaskPool::get_or_init(bevy::tasks::TaskPool::default);
-        let mut app = test_app();
-        let component_id = impeller::types::ComponentId::new("ball.cam");
-        app.world_mut()
-            .insert_resource(impeller_bevy::ComponentMetadataRegistry(HashMap::from([(
-                component_id,
-                impeller_wkt::ComponentMetadata {
+        // A camera that records H.264 plays the asset; raw or local rendering keeps the camera.
+        for (camera, attached) in [
+            (None, true),
+            (Some(("h264", false)), true),
+            (Some(("rgba", false)), false),
+            (Some(("h264", true)), false),
+        ] {
+            let mut app = test_app();
+            if let Some((format, render_local)) = camera {
+                app.world_mut()
+                    .resource_mut::<SensorCameraConfigs>()
+                    .0
+                    .push(impeller_wkt::SensorCameraConfig {
+                        camera_name: "ball.cam".into(),
+                        format: format.into(),
+                        render_local,
+                        ..Default::default()
+                    });
+            }
+            let component_id = impeller::types::ComponentId::new("ball.cam");
+            app.world_mut()
+                .insert_resource(impeller_bevy::ComponentMetadataRegistry(HashMap::from([(
                     component_id,
-                    name: "ball.cam".into(),
-                    metadata: HashMap::from([(
-                        impeller_wkt::VIDEO_ASSET_METADATA_KEY.to_string(),
-                        "videos/ball.cam.mp4".to_string(),
-                    )]),
-                },
-            )])));
-        load_schematic(
-            &mut app,
-            &Schematic::from_kdl(r#"tabs { video_stream "ball.cam" }"#).unwrap(),
-        );
-        app.world_mut()
-            .run_system_cached(crate::ui::video_asset::attach_video_assets)
-            .unwrap();
+                    impeller_wkt::ComponentMetadata {
+                        component_id,
+                        name: "ball.cam".into(),
+                        metadata: HashMap::from([(
+                            impeller_wkt::VIDEO_ASSET_METADATA_KEY.to_string(),
+                            "videos/ball.cam.mp4".to_string(),
+                        )]),
+                    },
+                )])));
+            load_schematic(
+                &mut app,
+                &Schematic::from_kdl(r#"tabs { video_stream "ball.cam" }"#).unwrap(),
+            );
+            app.world_mut()
+                .run_system_cached(crate::ui::video_asset::attach_video_assets)
+                .unwrap();
 
-        let mut query = app
-            .world_mut()
-            .query::<&crate::ui::video_asset::VideoAsset>();
-        let asset = query.single(app.world()).unwrap();
-        assert_eq!(asset.component_id, component_id);
-        assert!(asset.url().contains("/assets/videos/ball.cam.mp4"));
+            let mut query = app
+                .world_mut()
+                .query::<&crate::ui::video_asset::VideoAsset>();
+            let asset = query.iter(app.world()).next();
+            assert_eq!(asset.is_some(), attached, "{camera:?}");
+            if let Some(asset) = asset {
+                assert_eq!(asset.component_id, component_id);
+                assert!(asset.url().contains("/assets/videos/ball.cam.mp4"));
+            }
+        }
     }
 
     #[test]

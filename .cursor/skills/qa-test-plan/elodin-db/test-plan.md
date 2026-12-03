@@ -64,7 +64,7 @@ then runs the **whole `elodin-db` command surface** over them. Coverage map (eve
 
 1. **Teardown = process-group kill.** `elodin run` spawns an s10-managed python child with an *instant restart* policy; killing only the child respawns it and port 2240 never frees. Always `setsid` + `kill -9 -- -$PID` + wait for the port (run_probe.sh does all three).
 2. **Port arithmetic.** A DB on TCP port `N` spawns its asset HTTP server on `N+1`. A source on 2240 therefore owns 2241 — put followers on **2242+**, never 2241.
-3. `elodin-db` offline commands print `INFO`/`WARN` housekeeping lines on stderr (e.g. `Skipping component without schema` for entity-name metadata dirs) — normal, not failures.
+3. `elodin-db` offline commands print `INFO` housekeeping lines on stderr — normal, not failures. `WARN Skipping component without schema` means a component directory holds samples but no schema.
 4. `query` gotchas: `--precision` has no `-p` short form; `--time-format` values are `omit|datetime|seconds|milliseconds|microseconds` (the `mono-us`/`mono-ns` spellings belong to `export`).
 
 ## Execution Rules
@@ -347,7 +347,7 @@ nix develop --command elodin-db list-components --long /tmp/qa-db/drone
 
 - [ ] `info` prints `version_created` / `version_last_opened` matching the built version, `recording: true`, `default_stream_time_step`, and metadata including `time.start_timestamp` and `schematic.active: schematics/main.kdl`
 - [ ] Plain listing shows all `drone.*` component names; `--long` adds `first`/`last`/`entries` columns with ~3000 entries per 100 Hz component and consistent timestamps
-- [ ] Exit code 0 for all three (stderr `WARN Skipping component without schema` lines are normal — see operational rule 4)
+- [ ] Exit code 0 for all three, with no `WARN Skipping component without schema` on stderr (see operational rule 3)
 
 **Result:**
 **Evidence:**

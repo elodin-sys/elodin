@@ -8,6 +8,8 @@
 - **(feat)** `video_stream` panels play every video source: H.264 from `elodinsink` or `rtsp-streamer`, an MP4 imported as an asset, and a sensor camera's frames when the panel has the camera's name, with its frustum color on the tab and its inspector. A schematic built for a simulation keeps working for a flight that stores its camera under the same name. `sensor_view` and `ui.sensor_view` remain as aliases; the editor and `elodin.ui` now write `video_stream`.
 - **(feat)** Add `elodin-db import-video`. It copies an H.264 MP4 to `assets/videos/<name>.mp4` and writes an `i64` frame-index time series under that name, with `video.asset` metadata and a `-1` sample at the end of the clip. The first frame lands at an offset from the playback start or at an absolute timestamp. The asset server answers a single HTTP `Range`, and the editor reads the `moov` box and the samples near the playhead. `export-videos` copies the file back out.
 - **(feat:examples)** Add a video-sources example: one video panel fed by a simulated camera, a live H.264 stream, or an MP4 imported after the run.
+- **(feat)** `elodin upload` uploads recorded video as MP4. Each recorded sensor camera and H.264 message log becomes `assets/videos/<name>.mp4` and a frame index with the recorded frame times, so the database's schematic plays it in the same `video_stream` panel. Raw frames are encoded to H.264. The source database is not modified. A `video_stream` panel named after an H.264 sensor camera now plays an asset of that name.
+- **(fix)** Opening a database no longer warns `Skipping component without schema` for each entity. The warning remains for a component directory that holds samples but no schema.
 
 ## v0.21
 
