@@ -45,7 +45,11 @@ Create a nightly Buildkite schedule on `main` with cron `0 8 * * *` (UTC) and:
 CI_RUNNER_CACHE_MAINTENANCE=1
 ```
 
-The scheduled build runs one host-wide maintenance step on each runner queue. It always removes `/tmp/nix-shell.*` scratch trees older than 24 hours, while skipping shells referenced by active processes. It then starts evicting least-recently-used checkout caches below 500 GiB free and stops at 1 TiB free, while skipping active or Cargo-locked checkouts and retaining at least four caches total and one per repository. Run `.buildkite/maintain-runner-cache.sh --dry-run` on a runner to preview both cleanup phases. Override the shell age for testing with `NIX_SHELL_GC_MIN_AGE_MINUTES`.
+The scheduled build runs one host-wide maintenance step on each runner queue. It starts evicting least-recently-used checkout caches below 500 GiB free and stops at 1 TiB free, while skipping active or Cargo-locked checkouts and retaining at least four caches total and one per repository. Run `.buildkite/maintain-runner-cache.sh --dry-run` on a runner to preview the eviction order.
+
+`/tmp` is not part of it. `nix develop` never deletes its `/tmp/nix-shell.*` scratch, so [user-data](user-data) writes `/etc/tmpfiles.d/tmp.conf`, which lowers Ubuntu's `/tmp` age from 30 to 21 days. The host's daily `systemd-tmpfiles-clean.timer` then removes old scratch as root, whichever user created it.
+
+The `elodin` pipeline's settings in Buildkite send an email when a maintenance or prewarm build fails.
 
 ## Quick Start
 
