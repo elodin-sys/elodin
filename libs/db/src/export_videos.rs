@@ -616,6 +616,17 @@ pub fn run(
         if let Some(ref pat) = glob_pattern {
             video_logs.retain(|(_, name, _)| pat.matches(name));
         }
+        video_logs.retain(|(_, name, _)| {
+            // Both would be written to <name>.mp4, and a video_stream panel plays the asset.
+            let shadowed = state
+                .component_metadata
+                .values()
+                .any(|metadata| metadata.video_asset().is_some() && metadata.name == *name);
+            if shadowed {
+                println!("  {name}: exporting the imported asset instead of the message log");
+            }
+            !shadowed
+        });
         let asset_count = state
             .component_metadata
             .values()

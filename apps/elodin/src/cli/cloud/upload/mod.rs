@@ -214,7 +214,7 @@ fn archive(root: &Path, manifest: &Manifest) -> miette::Result<(tempfile::NamedT
 /// and frame index; see `elodin_db::video_assets`. The database is not modified.
 fn package_converted(
     root: &Path,
-    mut sources: Vec<Source>,
+    sources: Vec<Source>,
     output: tempfile::NamedTempFile,
 ) -> miette::Result<(Manifest, tempfile::NamedTempFile, Archive)> {
     if !sources
@@ -241,16 +241,25 @@ fn package_converted(
         );
     }
     let overlay_files = listed(overlay.path())?;
-    sources.retain(|source| {
-        !converted
+    let (replaced, mut sources): (Vec<_>, Vec<_>) = sources.into_iter().partition(|source| {
+        converted
             .iter()
             .any(|stream| source.disk_path.starts_with(root.join(&stream.replaces)))
-            && !overlay_files.iter().any(|file| file.path == source.path)
+            || overlay_files.iter().any(|file| file.path == source.path)
     });
     sources.extend(overlay_files);
     sources.sort_by(|left, right| Path::new(&left.path).cmp(Path::new(&right.path)));
     check_paths(&sources)?;
-    package(sources, output)
+    let packaged = package(sources, output)?;
+    // `package` checks only the files it sends; a frame written meanwhile would be missing from the MP4.
+    for source in replaced {
+        if upload_file_len(&source.disk_path)? != source.size_bytes {
+            return Err(miette::miette!(
+                "upload source changed; keep the database stopped"
+            ));
+        }
+    }
+    Ok(packaged)
 }
 
 fn package(
@@ -1393,14 +1402,9 @@ mod tests {
         assert_ne!(first_archive.sha256, changed_archive.sha256);
     }
 
-    #[test]
-    fn recorded_camera_uploads_as_an_mp4_asset_without_touching_the_database() {
-        use impeller::types::{Timestamp, msg_id};
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("db");
-        let cache = dir.path().join("cache");
-        let db = elodin_db::DB::create(root.clone()).unwrap();
+    /// A database with gray8 camera `drone.cam` and `frames` frames 100 ms apart.
+    fn record_camera(root: &Path, frames: u8) -> elodin_db::DB {
+        let db = elodin_db::DB::create(root.to_path_buf()).unwrap();
         let camera = impeller_wkt::SensorCameraConfig {
             camera_name: "drone.cam".into(),
             width: 16,
@@ -1415,14 +1419,27 @@ mod tests {
                 serde_json::to_string(&[camera]).unwrap(),
             )
         });
-        let id = msg_id("drone.cam");
-        for step in 0..4u8 {
-            let at = Timestamp(1_000_000 + i64::from(step) * 100_000);
-            db.push_msg(at, id, &[step * 16; 256]).unwrap();
+        for step in 0..frames {
+            push_frame(&db, step);
         }
         db.save_db_state().unwrap();
         db.flush_all().unwrap();
-        drop(db);
+        db
+    }
+
+    fn push_frame(db: &elodin_db::DB, step: u8) {
+        let at = impeller::types::Timestamp(1_000_000 + i64::from(step) * 100_000);
+        db.push_msg(at, impeller::types::msg_id("drone.cam"), &[step * 16; 256])
+            .unwrap();
+    }
+
+    #[test]
+    fn recorded_camera_uploads_as_an_mp4_asset_without_touching_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let cache = dir.path().join("cache");
+        drop(record_camera(&root, 4));
+        let id = impeller::types::msg_id("drone.cam");
         let recorded = serde_json::to_value(manifest(&root).unwrap()).unwrap();
         let log = format!("msgs/{}/", u16::from_le_bytes(id));
 
@@ -1460,6 +1477,21 @@ mod tests {
             serde_json::to_value(uploaded).unwrap(),
             "converting again must give the same bytes, so uploads can resume"
         );
+    }
+
+    #[test]
+    fn a_frame_recorded_after_listing_fails_the_converted_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let db = record_camera(&root, 2);
+        let sources = upload_paths(&root).unwrap();
+        push_frame(&db, 2);
+        db.flush_all().unwrap();
+        let error = package_converted(&root, sources, tempfile::NamedTempFile::new().unwrap())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("upload source changed"), "{error}");
     }
 
     #[test]
