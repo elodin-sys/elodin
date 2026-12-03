@@ -199,8 +199,8 @@
             </a>
             <span>
                 <select name="version" class="version-select" disabled>
-                    <option value="v0.21.1" selected>
-                        v0.21.1
+                    <option value="v0.22.0" selected>
+                        v0.22.0
                     </option>
                 </select>
             </span>
@@ -320,6 +320,11 @@
         <h3>On this page</h3>
         <nav id="TableOfContents">
             <ul>
+                
+                <li>
+                    <a href="/releases/changelog/#v0-22-0">v0.22.0</a>
+                    
+                </li>
                 
                 <li>
                     <a href="/releases/changelog/#v0-21">v0.21</a>
@@ -799,7 +804,19 @@
  
               <main class="docs-content col-lg-11 col-xxl-10">
                   <h1>Changelog</h1>
-                   <h2 id="v0-21">v0.21</h2>
+                   <h2 id="v0-22-0">v0.22.0</h2>
+<ul>
+<li><strong>(breaking)</strong> <code>sensor_camera</code> removes <code>camera_model</code> and its Boson preset. Pass <code>width</code>, <code>height</code> and all parameters for the selected effect. LWIR also requires <code>ev100</code>. The default frame rate is 30 fps. See <code>examples/rc-jet/boson640p.py</code> for the replacement profile (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1020">#1020</a>).</li>
+<li><strong>(feat)</strong> <code>video_stream</code> panels play live H.264, sensor-camera frames and imported MP4s. Existing <code>sensor_view</code> schematics still work. See the new <code>video-sources</code> example (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1026">#1026</a>).</li>
+<li><strong>(feat)</strong> Import H.264 MP4s with <code>elodin-db import-video</code>. <code>elodin upload</code> converts recorded camera streams to MP4, and the browser editor streams playback without a database read per frame (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1026">#1026</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1029">#1029</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1031">#1031</a>).</li>
+<li><strong>(feat)</strong> LWIR cameras render thruster plumes with a thermal profile and support finer terrain temperature detail. The RC-jet Boson profile was retuned and fixed-pattern dithering removed (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1020">#1020</a>).</li>
+<li><strong>(feat)</strong> Open or serve existing recordings with <code>elodin editor --read-only</code> or <code>elodin run --read-only</code> to prevent client writes and asset uploads (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1021">#1021</a>).</li>
+<li><strong>(fix)</strong> Fix native Falcon 9 replay and RC-jet sensor-camera timing. Correct filtering, yaw allocation and motor reaction torque in the drone example (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1022">#1022</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1014">#1014</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1017">#1017</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1018">#1018</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1019">#1019</a>).</li>
+<li><strong>(feat:examples)</strong> Add an offline gate navigator and evaluation script to the Betaflight SITL example (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/997">#997</a>).</li>
+<li><strong>(perf)</strong> Reduce database log creation overhead on Linux, speeding up simulation builds on WSL2 (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1025">#1025</a>).</li>
+<li><strong>(fix)</strong> Install and visual-check scripts respect <code>CARGO_TARGET_DIR</code>. Opening a database no longer warns about empty component directories without schemas (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1020">#1020</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1029">#1029</a>).</li>
+</ul>
+<h2 id="v0-21">v0.21</h2>
 <h3 id="v0-21-1">v0.21.1</h3>
 <ul>
 <li><strong>(feat)</strong> Add revision 6 flight-controller bring-up: a G0 debug probe with CMSIS-DAP and the UART3 and UART6 consoles, an H747 self-test, and ExpressLRS 4.1 flashing for the onboard ESP32-C3. Stacked factory boards use <code>bringup-stacked.sh</code>. (#1011)</li>
