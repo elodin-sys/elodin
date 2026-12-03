@@ -1290,7 +1290,7 @@ Later frames keep their spacing from the file, so frame `i` lands at the first f
 
   Keyframes a second or two apart (`-g` frames) keep scrubbing in the editor responsive. The file's own keyframe table is what the editor seeks with.
 - The name must not belong to a sensor camera that records raw frames, and the component must not already exist. One clip per name.
-- The file is checked before the asset is copied. A rejected file leaves neither the asset nor the component. The asset is copied before the index is written.
+- The file is checked before a missing database is created or the asset is copied. If a later step fails, the import removes what it wrote (a database it created, the asset, the component), so the same command can be retried.
 
 ###### **Example**
 

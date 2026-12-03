@@ -311,6 +311,39 @@ fn sample_past_the_end_of_the_file_is_rejected() {
     assert_untouched(&db_path, NAME);
 }
 
+#[test]
+fn rejected_video_does_not_create_the_database() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let clip = tempdir.path().join(format!("{NAME}.mp4"));
+    let db_path = tempdir.path().join("db");
+    std::fs::write(&clip, b"not an mp4").expect("write clip");
+
+    elodin_db::import_video::run(db_path.clone(), clip, None, None, Some(1_000_000))
+        .expect_err("garbage is rejected");
+    assert!(!db_path.exists());
+}
+
+#[test]
+fn failed_index_write_can_be_retried() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let clip = tempdir.path().join(format!("{NAME}.mp4"));
+    let db_path = tempdir.path().join("db");
+    write_clip(&clip);
+    new_db(&db_path, 1_000_000);
+    // A file where the component directory goes fails the write after the asset copy.
+    let blocker = db_path.join(ComponentId::new(NAME).to_string());
+    std::fs::write(&blocker, b"").expect("blocker");
+
+    elodin_db::import_video::run(db_path.clone(), clip.clone(), None, None, None)
+        .expect_err("index write fails");
+    std::fs::remove_file(&blocker).expect("remove blocker");
+    assert_untouched(&db_path, NAME);
+
+    elodin_db::import_video::run(db_path.clone(), clip, None, None, None).expect("retry");
+    let db = DB::open(db_path).expect("DB::open");
+    assert_eq!(index_rows(&db, NAME).1.len(), FRAMES + 1);
+}
+
 fn message_at(db: &DB, timestamp: i64) -> Option<(i64, Vec<u8>)> {
     db.with_state(|state| {
         let log = state.get_msg_log(msg_id("cam.raw"))?;

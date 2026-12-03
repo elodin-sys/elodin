@@ -22,9 +22,26 @@ fn invalid_input(message: impl Into<String>) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidInput, message.into()))
 }
 
-struct IndexedFrame {
-    timestamp: i64,
-    index: i64,
+/// Deletes what an unfinished import wrote so the same import can be retried.
+#[derive(Default)]
+struct Rollback(Vec<PathBuf>);
+
+impl Rollback {
+    fn disarm(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for Rollback {
+    fn drop(&mut self) {
+        for path in self.0.drain(..).rev() {
+            let _ = if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+        }
+    }
 }
 
 /// Import the first video track of `video` as component `name` (default: the
@@ -61,30 +78,10 @@ pub fn run(
     }
 
     let created = !db_path.exists();
-    let db = if created {
-        if start_timestamp.is_none() {
-            return Err(invalid_input(
-                "database does not exist; pass --start-timestamp to create it, or record a simulation first",
-            ));
-        }
-        DB::create(db_path.clone())?
-    } else {
-        DB::open(db_path.clone())?
-    };
-    let start = match start_timestamp {
-        Some(start) => start,
-        None => {
-            let playback_start = utils::resolve_playback_start(&db_path)?.ok_or_else(|| {
-                invalid_input("database has no playback start; pass --start-timestamp")
-            })?;
-            playback_start
-                .timestamp()
-                .checked_add(offset.unwrap_or(0))
-                .ok_or_else(|| invalid_input(format!("{source}: timestamp overflow")))?
-        }
-    };
-    if created {
-        db.set_earliest_timestamp(Timestamp(start))?;
+    if created && start_timestamp.is_none() {
+        return Err(invalid_input(
+            "database does not exist; pass --start-timestamp to create it, or record a simulation first",
+        ));
     }
 
     let file_len = std::fs::metadata(&video)?.len();
@@ -116,8 +113,8 @@ pub fn run(
     }
 
     let first_pts = track.samples[0].composition_timestamp;
-    let mut frames = Vec::with_capacity(track.samples.len());
-    for (index, sample) in track.samples.iter().enumerate() {
+    let mut frame_pts = Vec::with_capacity(track.samples.len());
+    for sample in &track.samples {
         if sample.offset.saturating_add(sample.size) > file_len {
             return Err(invalid_input(format!("{source}: file is truncated")));
         }
@@ -125,35 +122,49 @@ pub fn run(
             * 1_000_000)
             .checked_div(i128::from(track.timescale))
             .ok_or_else(|| invalid_input(format!("{source}: video track has no timescale")))?;
-        let timestamp =
-            start
-                .checked_add(i64::try_from(pts_us).map_err(|_| {
-                    invalid_input(format!("{source}: frame timestamp does not fit"))
-                })?)
-                .ok_or_else(|| invalid_input(format!("{source}: timestamp overflow")))?;
-        if frames
-            .last()
-            .is_some_and(|frame: &IndexedFrame| timestamp <= frame.timestamp)
-        {
+        let pts_us = i64::try_from(pts_us)
+            .map_err(|_| invalid_input(format!("{source}: frame timestamp does not fit")))?;
+        if frame_pts.last().is_some_and(|&prev| pts_us <= prev) {
             return Err(invalid_input(format!(
                 "{source}: frames are stored out of display order (B-frames); {REENCODE}"
             )));
         }
-        frames.push(IndexedFrame {
-            timestamp,
-            index: index as i64,
-        });
+        frame_pts.push(pts_us);
     }
-    let last = frames.last().expect("track has frames");
+    let last_pts = *frame_pts.last().expect("track has frames");
     let last_sample = track.samples.last().expect("track has frames");
     let duration_us = (i128::from(last_sample.duration) * 1_000_000)
         .checked_div(i128::from(track.timescale))
         .ok_or_else(|| invalid_input(format!("{source}: video track has no timescale")))?;
     let duration_us = i64::try_from(duration_us).unwrap_or(1).max(1);
-    let end = last
-        .timestamp
+
+    let mut rollback = Rollback::default();
+    let db = if created {
+        let db = DB::create(db_path.clone())?;
+        rollback.0.push(db_path.clone());
+        db
+    } else {
+        DB::open(db_path.clone())?
+    };
+    let start = match start_timestamp {
+        Some(start) => start,
+        None => {
+            let playback_start = utils::resolve_playback_start(&db_path)?.ok_or_else(|| {
+                invalid_input("database has no playback start; pass --start-timestamp")
+            })?;
+            playback_start
+                .timestamp()
+                .checked_add(offset.unwrap_or(0))
+                .ok_or_else(|| invalid_input(format!("{source}: timestamp overflow")))?
+        }
+    };
+    let end = last_pts
         .checked_add(duration_us)
+        .and_then(|end| start.checked_add(end))
         .ok_or_else(|| invalid_input(format!("{source}: timestamp overflow")))?;
+    if created {
+        db.set_earliest_timestamp(Timestamp(start))?;
+    }
 
     let id = ComponentId::new(&name);
     db.with_state(|state| {
@@ -195,11 +206,15 @@ pub fn run(
         let _ = std::fs::remove_file(&temporary);
         return Err(Error::Io(err));
     }
+    rollback.0.push(asset_path);
+    let component_dir = db.path.join(id.to_string());
+    if !component_dir.exists() {
+        rollback.0.push(component_dir);
+    }
 
     let width = avc1.width;
     let height = avc1.height;
-    let frame_count = frames.len();
-    let first = frames[0].timestamp;
+    let frame_count = frame_pts.len();
     db.with_state_mut(|state| -> Result<(), Error> {
         state.set_component_metadata(
             ComponentMetadata {
@@ -213,10 +228,10 @@ pub fn run(
         let component = state
             .get_component(id)
             .expect("frame index component was just inserted");
-        for frame in &frames {
+        for (index, pts_us) in frame_pts.iter().enumerate() {
             component
                 .time_series
-                .push_buf(Timestamp(frame.timestamp), &frame.index.to_le_bytes())?;
+                .push_buf(Timestamp(start + pts_us), &(index as i64).to_le_bytes())?;
         }
         component
             .time_series
@@ -224,15 +239,16 @@ pub fn run(
         Ok(())
     })?;
     db.last_updated.update_max(Timestamp(end));
-    if first != 0 {
-        db.earliest_timestamp.update_min(Timestamp(first));
+    if start != 0 {
+        db.earliest_timestamp.update_min(Timestamp(start));
     }
     db.bump_assets_revision()?;
     db.flush_all()?;
+    rollback.disarm();
 
     println!(
-        "Imported {frame_count} frames ({width}x{height}, {:.1}s) from {source} as \"{name}\", first frame at {first} µs",
-        (end - first) as f64 / 1_000_000.0
+        "Imported {frame_count} frames ({width}x{height}, {:.1}s) from {source} as \"{name}\", first frame at {start} µs",
+        (end - start) as f64 / 1_000_000.0
     );
     Ok(())
 }
