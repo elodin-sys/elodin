@@ -5,6 +5,7 @@
 //! playhead, and feeds Annex-B access units into the existing decoder cache.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use bevy::prelude::{Commands, Component, Entity, Query, Res};
 use bevy::tasks::{IoTaskPool, Task, futures_lite::future};
@@ -12,6 +13,7 @@ use impeller::types::{ComponentId, Timestamp};
 use impeller_bevy::{ComponentMetadataRegistry, ConnectionAddr, TelemetryCache};
 use re_mp4::{Mp4, StsdBoxContent, TrackKind};
 use rtsp_ingest::annexb::{AnnexBConverter, ParameterSets};
+use web_time::Instant;
 
 use super::video_stream::{VideoFrameCache, VideoStream};
 use crate::plugins::http_client::{self, RangedBytes};
@@ -20,12 +22,14 @@ use crate::sensor_camera::SensorCameraConfigs;
 const HEADER_WINDOW: u64 = 64 * 1024;
 const MAX_FETCH_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_BOX_STEPS: u8 = 8;
+const FETCH_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub struct Mp4Sample {
     pub offset: u64,
     pub size: u32,
     pub pts_us: i64,
+    pub sync: bool,
 }
 
 #[derive(Clone)]
@@ -40,6 +44,27 @@ impl SampleTable {
             return None;
         }
         self.samples.get(index as usize).map(|sample| sample.pts_us)
+    }
+
+    /// PTS of the last sync sample at or before `pts`. Imports reject
+    /// reordered frames, so samples are in display order.
+    fn sync_at_or_before(&self, pts: i64) -> Option<i64> {
+        let end = self.samples.partition_point(|sample| sample.pts_us <= pts);
+        self.samples[..end]
+            .iter()
+            .rev()
+            .find(|sample| sample.sync)
+            .map(|sample| sample.pts_us)
+    }
+
+    /// First unfetched range around `media`. Reaches back to the sync sample
+    /// the playhead decodes from when its GOP starts before the window.
+    fn fetch_gap(&self, cache: &VideoFrameCache, media: Timestamp) -> Option<Range<Timestamp>> {
+        let gap = cache.first_uncovered(&super::video_stream::playback_window(media))?;
+        match self.sync_at_or_before(media.0) {
+            Some(sync) if sync < gap.start.0 => cache.first_uncovered(&(Timestamp(sync)..gap.end)),
+            _ => Some(gap),
+        }
     }
 
     fn samples_covering(&self, gap: Range<i64>) -> Vec<Mp4Sample> {
@@ -85,6 +110,7 @@ pub struct VideoAsset {
     url: String,
     open: OpenState,
     fetch: Option<SampleFetch>,
+    retry_at: Option<Instant>,
 }
 
 impl VideoAsset {
@@ -133,19 +159,21 @@ impl VideoAsset {
         if self.fetch.is_some() || !self.is_ready() {
             return;
         }
+        if self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
         let Some(media) = self.media_timestamp(telemetry, db_time) else {
             return;
         };
-        let want = super::video_stream::playback_window(media);
-        let Some(gap) = cache.first_uncovered(&want) else {
-            return;
-        };
-        let (samples, converter) = {
+        let (gap, samples, converter) = {
             let OpenState::Ready(table) = &self.open else {
                 return;
             };
+            let Some(gap) = table.fetch_gap(cache, media) else {
+                return;
+            };
             let samples = table.samples_covering(gap.start.0..gap.end.0);
-            (samples, table.converter.clone())
+            (gap, samples, table.converter.clone())
         };
         if samples.is_empty() {
             cache.note_covered(gap);
@@ -202,8 +230,8 @@ impl VideoAsset {
             }
             Ok(_) => cache.note_covered(gap),
             Err(message) => {
-                bevy::log::warn!(error = %message, "video asset sample read failed");
-                cache.note_covered(gap);
+                bevy::log::warn!(error = %message, "video asset sample read failed; retrying");
+                self.retry_at = Some(Instant::now() + FETCH_RETRY_DELAY);
             }
         }
     }
@@ -253,6 +281,7 @@ pub fn attach_video_assets(
             url,
             open,
             fetch: None,
+            retry_at: None,
         });
     }
 }
@@ -359,10 +388,12 @@ async fn fetch_samples(
             .bytes
             .get(start..end)
             .ok_or_else(|| format!("{url}: sample extends past the response"))?;
-        let annexb = converter
-            .convert(access_unit)
-            .map_err(|err| format!("{url}: {err}"))?;
-        frames.push((Timestamp(sample.pts_us), annexb));
+        match converter.convert(access_unit) {
+            Ok(annexb) => frames.push((Timestamp(sample.pts_us), annexb)),
+            Err(err) => {
+                bevy::log::warn!(%url, pts_us = sample.pts_us, %err, "skipped undecodable video sample")
+            }
+        }
     }
     Ok(frames)
 }
@@ -408,6 +439,7 @@ fn table_from_bytes(bytes: &[u8]) -> Result<SampleTable, String> {
             size: u32::try_from(sample.size).map_err(|_| "frame does not fit".to_string())?,
             pts_us: i64::try_from(pts_us)
                 .map_err(|_| "frame timestamp does not fit".to_string())?,
+            sync: sample.is_sync,
         });
     }
     Ok(SampleTable { samples, converter })
@@ -600,26 +632,50 @@ mod tests {
         assert_eq!(nal_unit_type(nals[2]), Some(nal_type::IDR_SLICE));
     }
 
+    /// One frame every 100 ms for `seconds`, sync samples at `syncs_us`.
+    fn table(seconds: i64, syncs_us: &[i64]) -> SampleTable {
+        SampleTable {
+            samples: (0..seconds * 10)
+                .map(|i| Mp4Sample {
+                    offset: i as u64 * 10,
+                    size: 10,
+                    pts_us: i * 100_000,
+                    sync: syncs_us.contains(&(i * 100_000)),
+                })
+                .collect(),
+            converter: AnnexBConverter::new(ParameterSets::default()),
+        }
+    }
+
     #[test]
     fn frame_index_maps_to_media_time() {
-        let table = SampleTable {
-            samples: vec![
-                Mp4Sample {
-                    offset: 0,
-                    size: 1,
-                    pts_us: 0,
-                },
-                Mp4Sample {
-                    offset: 10,
-                    size: 1,
-                    pts_us: 40_000,
-                },
-            ],
-            converter: AnnexBConverter::new(ParameterSets::default()),
-        };
+        let table = table(1, &[0]);
         assert_eq!(table.pts_us(0), Some(0));
-        assert_eq!(table.pts_us(1), Some(40_000));
+        assert_eq!(table.pts_us(1), Some(100_000));
         assert_eq!(table.pts_us(-1), None);
-        assert_eq!(table.pts_us(2), None);
+        assert_eq!(table.pts_us(10), None);
+    }
+
+    #[test]
+    fn seek_into_a_long_gop_fetches_from_its_sync_sample() {
+        let table = table(20, &[0, 12_000_000]);
+        let mut cache = VideoFrameCache::default();
+        let gap = table.fetch_gap(&cache, Timestamp(8_000_000)).unwrap();
+        assert_eq!(gap.start, Timestamp(0));
+
+        for sample in table.samples_covering(gap.start.0..gap.end.0) {
+            cache.insert_raw(Timestamp(sample.pts_us), vec![0; 4], Timestamp(8_000_000));
+        }
+        let next = table.fetch_gap(&cache, Timestamp(8_000_000)).unwrap();
+        assert!(next.start.0 > 8_000_000, "refetched {next:?}");
+    }
+
+    #[test]
+    fn sync_inside_the_window_keeps_the_window() {
+        let table = table(20, &[0, 6_000_000]);
+        let gap = table
+            .fetch_gap(&VideoFrameCache::default(), Timestamp(8_000_000))
+            .unwrap();
+        assert_eq!(gap.start, Timestamp(5_000_000));
     }
 }
