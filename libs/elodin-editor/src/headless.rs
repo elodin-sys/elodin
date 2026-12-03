@@ -1348,11 +1348,9 @@ fn render_server_runner(mut app: App) -> AppExit {
             continue;
         }
         // A pre-written series, such as an imported video index, can put
-        // `LastUpdated` ahead of the live simulation. Pace cameras from the
-        // sim tick when it is more than a second behind.
+        // `LastUpdated` ahead of the live simulation, so follow the sim tick.
         let sim_ts = match sim_playhead(app.world()) {
-            Some(playhead) if data_end.0.saturating_sub(playhead.0) > 1_000_000 => playhead,
-            Some(_) => data_end,
+            Some(playhead) => playhead,
             None => {
                 let started = tick_wait_started.get_or_insert_with(Instant::now);
                 if started.elapsed() < Duration::from_secs(2) {
