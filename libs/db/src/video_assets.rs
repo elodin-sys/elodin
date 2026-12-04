@@ -230,6 +230,11 @@ struct ImportedVideo {
     samples: Vec<ImportedSample>,
 }
 
+struct FrameIndex {
+    rows: Vec<(Timestamp, i64)>,
+    frame_timestamps: Vec<i64>,
+}
+
 fn cap_imported_asset(
     source: &Path,
     staging: &DB,
@@ -255,8 +260,10 @@ fn cap_imported_asset(
     }
     let source_path = source.join("assets").join(key);
     let video = read_imported_video(&source_path, &metadata.name)?;
-    let (rows, frame_timestamps) =
-        frame_index_rows(component, video.samples.len(), &metadata.name)?;
+    let FrameIndex {
+        rows,
+        frame_timestamps,
+    } = frame_index_rows(component, video.samples.len(), &metadata.name)?;
     let mut selector = FrameSelector::new(max_fps);
     let selected: Vec<_> = rows
         .iter()
@@ -373,7 +380,7 @@ fn frame_index_rows(
     component: &Component,
     sample_count: usize,
     name: &str,
-) -> Result<(Vec<(Timestamp, i64)>, Vec<i64>), Error> {
+) -> Result<FrameIndex, Error> {
     if component.schema != ComponentSchema::new(PrimType::I64, &[]) {
         return Err(invalid(format!(
             "{name}: video frame index is not scalar i64"
@@ -416,7 +423,10 @@ fn frame_index_rows(
             frame_timestamps.len()
         )));
     }
-    Ok((rows, frame_timestamps))
+    Ok(FrameIndex {
+        rows,
+        frame_timestamps,
+    })
 }
 
 fn transcode_imported(
