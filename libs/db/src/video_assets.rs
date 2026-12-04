@@ -20,7 +20,7 @@ use re_mp4::{Mp4, StsdBoxContent, TrackKind};
 use rtsp_ingest::annexb::{AnnexBConverter, ParameterSets};
 
 use crate::export_videos::{
-    self, SensorEncoder, VideoTimestampStream, export_one_capped, select_frame,
+    self, FrameSelector, SensorEncoder, VideoTimestampStream, export_one_capped,
     sensor_camera_export_fps, starts_with_start_code,
 };
 use crate::import_video::write_frame_index;
@@ -134,7 +134,7 @@ pub fn convert(
                     Some(camera) => !camera.render_local,
                     None => holds_annexb(msg_log),
                 };
-                if !video || shadowed.contains(&name) {
+                if !video || msg_log.timestamps().is_empty() || shadowed.contains(&name) {
                     continue;
                 }
                 if let Some(reason) = refusal(
@@ -257,17 +257,17 @@ fn cap_imported_asset(
     let video = read_imported_video(&source_path, &metadata.name)?;
     let (rows, frame_timestamps) =
         frame_index_rows(component, video.samples.len(), &metadata.name)?;
-    let mut last = None;
-    let selected: Vec<_> = frame_timestamps
+    let mut selector = FrameSelector::new(max_fps);
+    let selected: Vec<_> = rows
         .iter()
-        .enumerate()
-        .filter_map(|(index, &timestamp)| {
-            if select_frame(last, timestamp, max_fps) {
-                last = Some(timestamp);
-                Some(index)
-            } else {
-                None
+        .filter_map(|(timestamp, index)| {
+            if *index == -1 {
+                selector = FrameSelector::new(max_fps);
+                return None;
             }
+            selector
+                .select(timestamp.0)
+                .then_some(usize::try_from(*index).expect("frame index was validated"))
         })
         .collect();
     if selected.len() == video.samples.len() {
@@ -791,18 +791,11 @@ mod tests {
     }
 
     fn selected_times(timestamps: &[i64], fps: u32) -> Vec<i64> {
-        let mut last = None;
+        let mut selector = FrameSelector::new(fps);
         timestamps
             .iter()
             .copied()
-            .filter(|&timestamp| {
-                if select_frame(last, timestamp, fps) {
-                    last = Some(timestamp);
-                    true
-                } else {
-                    false
-                }
-            })
+            .filter(|&timestamp| selector.select(timestamp))
             .collect()
     }
 
@@ -892,11 +885,12 @@ mod tests {
         let converted = convert(&source, &overlay, 24, |_| true).unwrap();
         let expected = selected_times(&timestamps, 24);
         assert_eq!(converted[0].frames, expected.len());
-        assert!(
-            expected
-                .windows(2)
-                .all(|pair| { (i128::from(pair[1]) - i128::from(pair[0])) * 24 >= 1_000_000 })
-        );
+        let origin = expected[0];
+        assert!(expected.windows(2).all(|pair| {
+            let bucket =
+                |timestamp| (i128::from(timestamp) - i128::from(origin) + 1) * 24 / 1_000_000;
+            bucket(pair[0]) < bucket(pair[1])
+        }));
 
         let uploaded = uploaded(&source, &overlay, &converted);
         let db = DB::open_read_only(uploaded.path().to_path_buf()).unwrap();
@@ -920,7 +914,10 @@ mod tests {
         let source = dir.path().join("db");
         let mut local_camera = camera("drone.h264", "h264");
         local_camera.render_local = true;
-        let db = create(&source, &serde_json::to_value([local_camera]).unwrap());
+        let db = create(
+            &source,
+            &serde_json::to_value([local_camera, camera("empty.camera", "gray8")]).unwrap(),
+        );
         let mut encoder = SensorEncoder::new(SIDE as u32, SIDE as u32, 5.0).unwrap();
         let encoded: Vec<Vec<u8>> = (0..25)
             .map(|step| {
@@ -957,6 +954,7 @@ mod tests {
             .unwrap();
         db.with_state_mut(|state| {
             state.get_or_insert_msg_log(msg_id("empty"), &db.path)?;
+            state.get_or_insert_msg_log(msg_id("empty.camera"), &db.path)?;
             state.insert_component(
                 ComponentId::new("drone.h264"),
                 ComponentSchema::new(PrimType::F64, &[]),
@@ -981,7 +979,7 @@ mod tests {
             time_range(&db),
             time_range(&DB::open_read_only(source).unwrap())
         );
-        let kept = ["drone.h264", "unnamed", "events", "empty"].map(msg_id);
+        let kept = ["drone.h264", "unnamed", "events", "empty", "empty.camera"].map(msg_id);
         db.with_state(|state| {
             assert!(state.get_msg_log(video).is_none());
             assert!(kept.iter().all(|id| state.get_msg_log(*id).is_some()));
@@ -1169,7 +1167,10 @@ mod tests {
         assert_eq!(uploaded_metadata, metadata);
         assert_eq!(uploaded_metadata.video_asset(), Some(key));
         let output_rows = component_rows(&uploaded, name);
-        let expected = selected_times(&timestamps, 24);
+        let expected: Vec<_> = selected_times(&timestamps[..10], 24)
+            .into_iter()
+            .chain(selected_times(&timestamps[10..], 24))
+            .collect();
         let positive: Vec<_> = output_rows
             .iter()
             .filter_map(|(timestamp, value)| (*value >= 0).then_some((*timestamp, *value)))

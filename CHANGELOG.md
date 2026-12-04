@@ -4,12 +4,13 @@
 - **(fix)** `elodin run` and `elodin editor` stop their recipes on SIGTERM and SIGHUP, as on Ctrl-C, and exit with 128 plus the signal number. Before, a SIGTERM (a canceled CI job, a closed terminal) left recipes in their own process group running.
 - **(fix)** The sensor-camera render server exits when the `elodin` process that started it dies. A render server orphaned by a killed `elodin` used to reconnect forever at full CPU.
 - **(fix)** Live message streams (Impeller, HTTP and gRPC) deliver a message pushed while they were sending the previous one. Before, about one burst in a hundred never delivered its last message until the next push.
+- **(fix)** Browser MP4 playback no longer resets the decoder for frames that WebCodecs has already buffered.
+- **(feat)** `elodin upload --fps` applies a strict video frame-rate cap (default 24) while preserving retained recording timestamps.
 
 ## v0.22.0
 - **(breaking)** `sensor_camera` removes `camera_model` and its Boson preset. Pass `width`, `height` and all parameters for the selected effect. LWIR also requires `ev100`. The default frame rate is 30 fps. See `examples/rc-jet/boson640p.py` for the replacement profile ([#1020](https://github.com/elodin-sys/elodin/pull/1020)).
 - **(feat)** `video_stream` panels play live H.264, sensor-camera frames and imported MP4s. Existing `sensor_view` schematics still work. See the new `video-sources` example ([#1026](https://github.com/elodin-sys/elodin/pull/1026)).
 - **(feat)** Import H.264 MP4s with `elodin-db import-video`. `elodin upload` converts recorded camera streams to MP4, and the browser editor streams playback without a database read per frame ([#1026](https://github.com/elodin-sys/elodin/pull/1026), [#1029](https://github.com/elodin-sys/elodin/pull/1029), [#1031](https://github.com/elodin-sys/elodin/pull/1031)).
-- **(feat)** `elodin upload --fps` applies a strict video frame-rate cap (default 24) while preserving retained recording timestamps.
 - **(feat)** LWIR cameras render thruster plumes with a thermal profile and support finer terrain temperature detail. The RC-jet Boson profile was retuned and fixed-pattern dithering removed ([#1020](https://github.com/elodin-sys/elodin/pull/1020)).
 - **(feat)** Open or serve existing recordings with `elodin editor --read-only` or `elodin run --read-only` to prevent client writes and asset uploads ([#1021](https://github.com/elodin-sys/elodin/pull/1021)).
 - **(fix)** Fix native Falcon 9 replay and RC-jet sensor-camera timing. Correct filtering, yaw allocation and motor reaction torque in the drone example ([#1022](https://github.com/elodin-sys/elodin/pull/1022), [#1014](https://github.com/elodin-sys/elodin/pull/1014), [#1017](https://github.com/elodin-sys/elodin/pull/1017), [#1018](https://github.com/elodin-sys/elodin/pull/1018), [#1019](https://github.com/elodin-sys/elodin/pull/1019)).

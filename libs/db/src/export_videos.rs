@@ -229,8 +229,35 @@ pub(crate) fn sensor_camera_export_fps(cfg: &SensorCameraConfig, default_fps: u3
     }
 }
 
-pub(crate) fn select_frame(last: Option<i64>, current: i64, fps: u32) -> bool {
-    last.is_none_or(|last| (i128::from(current) - i128::from(last)) * i128::from(fps) >= 1_000_000)
+pub(crate) struct FrameSelector {
+    fps: u32,
+    origin: Option<i64>,
+    bucket: i128,
+}
+
+impl FrameSelector {
+    pub(crate) fn new(fps: u32) -> Self {
+        Self {
+            fps,
+            origin: None,
+            bucket: 0,
+        }
+    }
+
+    pub(crate) fn select(&mut self, current: i64) -> bool {
+        let Some(origin) = self.origin else {
+            self.origin = Some(current);
+            return true;
+        };
+        // One-microsecond tolerance preserves exact-rate timestamps truncated to integer µs.
+        let bucket =
+            (i128::from(current) - i128::from(origin) + 1) * i128::from(self.fps) / 1_000_000;
+        if bucket <= self.bucket {
+            return false;
+        }
+        self.bucket = bucket;
+        true
+    }
 }
 
 /// Export a single H.264 Annex B message log to an MP4 file.
@@ -290,13 +317,12 @@ fn export_one_h264(
                 .is_some_and(|payload| is_h264_keyframe(&payload))
         });
         if let Some(first_idr) = first_idr {
-            let mut last = None;
+            let mut selector = FrameSelector::new(max_fps);
             let selected: Vec<_> = timestamps[first_idr..]
                 .iter()
                 .enumerate()
                 .filter_map(|(offset, timestamp)| {
-                    if select_frame(last, timestamp.0, max_fps) {
-                        last = Some(timestamp.0);
+                    if selector.select(timestamp.0) {
                         Some(first_idr + offset)
                     } else {
                         None
@@ -673,7 +699,7 @@ fn export_one_sensor_capped(
             .with_fast_start(true)
             .build()
             .map_err(|e| invalid_data(format!("muxide: {e}")))?;
-        let mut last = None;
+        let mut selector = FrameSelector::new(max_fps);
         let mut encoded_timestamps = Vec::new();
         for &timestamp in timestamps {
             let payload = msg_log.get(timestamp).ok_or_else(|| {
@@ -686,10 +712,9 @@ fn export_one_sensor_capped(
                     expected_bytes
                 )));
             }
-            if !select_frame(last, timestamp.0, max_fps) {
+            if !selector.select(timestamp.0) {
                 continue;
             }
-            last = Some(timestamp.0);
             let yuv = if cfg.format == "gray8" {
                 gray8_to_i420(&payload, width, height)?
             } else {
@@ -1064,6 +1089,23 @@ mod tests {
         assert_eq!(
             sensor_camera_export_fps(&sensor_camera_config(f32::NAN), 30),
             30.0
+        );
+    }
+
+    #[test]
+    fn frame_cap_uses_rational_buckets_and_keeps_truncated_timestamps() {
+        let mut selector = FrameSelector::new(24);
+        let selected: Vec<_> = [0, 16_667, 33_334, 50_000, 66_667, 83_333]
+            .into_iter()
+            .filter(|timestamp| selector.select(*timestamp))
+            .collect();
+        assert_eq!(selected, [0, 50_000, 83_333]);
+
+        let mut selector = FrameSelector::new(24);
+        assert!(
+            [0, 41_666, 83_333]
+                .into_iter()
+                .all(|timestamp| selector.select(timestamp))
         );
     }
 
