@@ -78,6 +78,7 @@ impl Decoder {
         let error_inner = inner.clone();
         let error = Closure::wrap(Box::new(move |err: JsValue| {
             let mut inner = error_inner.borrow_mut();
+            inner.submitted.clear();
             if inner.error.is_none() {
                 inner.error = Some(Error::from(err));
             }
@@ -125,7 +126,9 @@ impl Decoder {
 
     pub fn has_buffered_pts(&self, pts_us: i64) -> bool {
         let inner = self.inner.borrow();
-        inner.submitted.contains(&pts_us) || inner.queue.iter().any(|frame| frame.pts_us == pts_us)
+        inner.error.is_none()
+            && (inner.submitted.contains(&pts_us)
+                || inner.queue.iter().any(|frame| frame.pts_us == pts_us))
     }
 
     pub fn decoded(&self) -> u64 {
@@ -399,6 +402,8 @@ fn on_generation_output(inner: &Rc<RefCell<Inner>>, generation: u64, frame: web_
         return;
     };
     if reported != 0 && reported != expected {
+        inner.submitted.clear();
+        inner.error = Some(Error::Message("decoder output timestamp mismatch"));
         frame.close();
         return;
     }
