@@ -82,6 +82,7 @@ mod follow_identity;
 mod follow_stream;
 #[cfg(feature = "grpc")]
 pub mod grpc;
+pub mod import_video;
 pub mod list_components;
 pub mod merge;
 pub mod msg_log;
@@ -92,6 +93,10 @@ pub(crate) mod time_series;
 pub mod trim;
 pub mod truncate;
 pub mod utils;
+#[cfg(feature = "video-export")]
+pub mod video_assets;
+#[cfg(feature = "video-export")]
+pub mod video_frames;
 mod vtable_stream;
 mod watch;
 
@@ -736,11 +741,14 @@ impl DB {
 
             let schema_path = path.join("schema");
             if !schema_path.exists() {
-                warn!(
-                    component.id = ?component_id.0,
-                    component.dir = %path.display(),
-                    "Skipping component without schema while opening database"
-                );
+                // Entities are metadata-only directories, so only orphaned samples are worth a warning.
+                if path.join("index").exists() || path.join("data").exists() {
+                    warn!(
+                        component.id = ?component_id.0,
+                        component.dir = %path.display(),
+                        "Skipping component without schema while opening database"
+                    );
+                }
                 continue;
             }
 
@@ -2967,11 +2975,9 @@ pub async fn handle_msg_stream<A: AsyncWrite>(
     tx: Arc<Mutex<PacketSink<A>>>,
 ) -> Result<(), Error> {
     let mut pkt = LenPacket::msg(msg_id, 64).with_request_id(req_id);
+    let mut seen = msg_log.cursor();
     loop {
-        msg_log.wait().await;
-        let Some((_timestamp, msg)) = msg_log.latest() else {
-            continue;
-        };
+        let (_timestamp, msg) = msg_log.next_latest(&mut seen).await;
         pkt.clear();
         pkt.extend_from_slice(&msg);
         pkt = send_with_timeout(&tx, pkt).await?;
@@ -2987,11 +2993,9 @@ pub async fn handle_timestamped_msg_stream<A: AsyncWrite>(
     tx: Arc<Mutex<PacketSink<A>>>,
 ) -> Result<(), Error> {
     let mut pkt = LenPacket::msg_with_timestamp(msg_id, Timestamp(0), 64).with_request_id(req_id);
+    let mut seen = msg_log.cursor();
     loop {
-        msg_log.wait().await;
-        let Some((timestamp, msg)) = msg_log.latest() else {
-            continue;
-        };
+        let (timestamp, msg) = msg_log.next_latest(&mut seen).await;
         pkt.clear();
         pkt.extend_from_slice(timestamp.as_bytes());
         pkt.extend_from_slice(&msg);
@@ -3021,7 +3025,10 @@ pub async fn handle_fixed_rate_msg_stream<A: AsyncWrite + Send + Sync>(
             // Wait for data to arrive in the msg_log.
             // This yields to the runtime (preventing scheduler starvation) without
             // advancing the stream timestamp, so we don't skip past incoming video frames.
-            msg_log.wait().await;
+            let _ = msg_log
+                .waiter()
+                .wait_for(|| !msg_log.timestamps().is_empty())
+                .await;
             continue;
         };
 
@@ -4397,6 +4404,61 @@ mod tests {
         }
     }
 
+    /// Pushes `second` while the first packet is being written.
+    struct PushDuringFirstWrite {
+        log: MsgLog,
+        written: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncWrite for PushDuringFirstWrite {
+        async fn write<B: stellarator::buf::IoBuf>(
+            &self,
+            buf: B,
+        ) -> stellarator::BufResult<usize, B> {
+            let first = self.written.lock().unwrap().is_empty();
+            if first {
+                self.log.push(Timestamp(2), b"second").unwrap();
+            }
+            self.written
+                .lock()
+                .unwrap()
+                .extend_from_slice(stellarator::buf::deref(&buf));
+            (Ok(buf.init_len()), buf)
+        }
+    }
+
+    #[stellarator::test]
+    async fn msg_stream_sends_a_push_made_during_a_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = MsgLog::create(dir.path()).unwrap();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tx = Arc::new(Mutex::new(PacketSink::new(PushDuringFirstWrite {
+            log: log.clone(),
+            written: written.clone(),
+        })));
+        let stream = handle_timestamped_msg_stream([1, 0], 0, log.clone(), tx);
+        let delivered = async {
+            stellarator::sleep(Duration::from_millis(10)).await;
+            log.push(Timestamp(1), b"first").unwrap();
+            for _ in 0..100 {
+                if written.lock().unwrap().ends_with(b"second") {
+                    return true;
+                }
+                stellarator::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let stream = async {
+            let _ = stream.await;
+            false
+        };
+        let delivered = futures_lite::future::race(stream, delivered).await;
+        assert!(
+            delivered,
+            "the message pushed during the first send never arrived"
+        );
+    }
+
     #[stellarator::test]
     async fn send_with_timeout_fails_when_client_write_never_completes() {
         let tx = Arc::new(Mutex::new(PacketSink::new(PendingWrite)));
@@ -4915,5 +4977,37 @@ mod tests {
                 .join("schematics/evil.kdl")
                 .exists()
         );
+    }
+
+    #[test]
+    fn opening_warns_only_about_samples_without_a_schema() {
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let entity = ComponentId::new("drone");
+        let db = DB::create(path.clone()).unwrap();
+        db.set_component_metadata(ComponentMetadata {
+            component_id: entity,
+            name: "drone".into(),
+            metadata: Default::default(),
+        })
+        .unwrap();
+        db.save_db_state().unwrap();
+        drop(db);
+        let warnings = dir.path().join("warnings");
+        let open = || {
+            let _log = tracing_subscriber::fmt()
+                .with_writer(std::sync::Arc::new(
+                    std::fs::File::create(&warnings).unwrap(),
+                ))
+                .with_max_level(tracing::Level::WARN)
+                .set_default();
+            DB::open_read_only(path.clone()).unwrap();
+            std::fs::read_to_string(&warnings).unwrap()
+        };
+        assert_eq!(open(), "");
+        std::fs::write(path.join(entity.to_string()).join("index"), []).unwrap();
+        assert!(open().contains("Skipping component without schema"));
     }
 }

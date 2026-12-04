@@ -116,3 +116,5 @@ signal-hook = "0.3.18"
 
 [dev-dependencies]
 approx = "0.5"
+muxide = { workspace = true }
+openh264 = "0.8"

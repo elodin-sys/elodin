@@ -173,6 +173,10 @@ The Elodin simulation world.
 
     The same for the message log `name` (e.g. `"drone.scene_cam"`), which may not exist yet when it is prepared.
 
+- `prepare_video_history(name, format="rgba")` -> `elodin.HistoryHandle`
+
+    The imported MP4 indexed by component `name`, for `WorldStepContext.read_at`. `format` is `"rgba"` or `"annexb"`, with the same meaning as `StepContext.read_video_at`. `exact` matches that frame's timestamp; `at_or_before` holds the previous frame.
+
 - `prepare_timestamped_writer(fields)` -> `elodin.TimestampedWriter`
 
     Resolve once the components that `WorldStepContext.defer_write` appends to: `fields` maps each value's key to an `entity.component` pair, which must be marked `external_control` so the simulation never writes it.
@@ -382,6 +386,16 @@ Context object passed to `pre_step` and `post_step` callbacks, providing direct 
     {% alert(kind="notice") %}
     Use `timestamp=ctx.timestamp - latency_us` to read a sensor camera frame as it would have appeared `latency_us` µs ago. This is how you model camera latency in flight-software-in-the-loop simulations.
     {% end %}
+
+- `read_video_at(name, timestamp, format="rgba")` -> `tuple[int, numpy.ndarray] | None`
+
+    Read one video frame at or before `timestamp`. The return is the same shape as `read_msg_at`: the selected frame's timestamp and a flat `uint8` array. A time before the first frame returns `None`.
+
+    An MP4 imported with `elodin-db import-video` is decoded from its frame index. The `-1` sample that ends the clip also returns `None`. A message log of the same name is returned as stored when `format` matches the payload.
+
+    - `name` : `string`, the imported component name (e.g., `"archive.cam"`) or the message name (e.g., `"ball.cam"`).
+    - `timestamp` : `int`, microseconds since epoch.
+    - `format` : `"rgba"` (pixels, `height * width * 4` for an imported frame) or `"annexb"` (one H.264 access unit; imported keyframes start with SPS and PPS). A raw sensor-camera message is `"rgba"`. An H.264 message is `"annexb"`.
 
 - `truncate()` -> None
 

@@ -888,6 +888,12 @@ impl Plugin for EditorPlugin {
             sensor_camera::update_sensor_camera_frustum_source_transforms.after(PositionSync),
         )
         .add_systems(Update, sensor_camera::patch_sensor_view_dims)
+        .add_systems(
+            Update,
+            ui::video_asset::attach_video_assets
+                .after(sensor_camera::patch_sensor_view_dims)
+                .before(ui::video_stream::connect_streams),
+        )
         .add_systems(Update, throttle_for_sensor_cameras);
 
         app.insert_resource(stream_filter::StreamFilterRate::FullResolution)

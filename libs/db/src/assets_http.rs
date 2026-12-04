@@ -11,8 +11,9 @@ use futures_util::{SinkExt, StreamExt};
 use miette::IntoDiagnostic;
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -600,6 +601,97 @@ fn asset_etag(bytes: &[u8]) -> String {
     format!("\"{:016x}-{}\"", hasher.finish(), bytes.len())
 }
 
+/// One `Range: bytes=` request resolved against a file of `len` bytes.
+///
+/// `Ok(None)` serves the whole file: the header is absent, not a single byte
+/// range, or syntactically invalid. `Err` is a well-formed range that selects
+/// no bytes, which the server answers with 416.
+fn resolve_byte_range(header: &str, len: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(spec) = header.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    let Some((start, end)) = spec.trim().split_once('-') else {
+        return Ok(None);
+    };
+    if start.is_empty() {
+        let Ok(suffix) = end.parse::<u64>() else {
+            return Ok(None);
+        };
+        if suffix == 0 || len == 0 {
+            return Err(());
+        }
+        return Ok(Some((len.saturating_sub(suffix), len - 1)));
+    }
+    let Ok(start) = start.parse::<u64>() else {
+        return Ok(None);
+    };
+    if start >= len {
+        return Err(());
+    }
+    let end = if end.is_empty() {
+        len - 1
+    } else {
+        let Ok(end) = end.parse::<u64>() else {
+            return Ok(None);
+        };
+        if end < start {
+            return Ok(None);
+        }
+        end.min(len - 1)
+    };
+    Ok(Some((start, end)))
+}
+
+enum AssetBody {
+    Full(Vec<u8>),
+    Partial {
+        bytes: Vec<u8>,
+        start: u64,
+        end: u64,
+        total: u64,
+    },
+    Unsatisfiable {
+        total: u64,
+    },
+}
+
+/// Read an asset, seeking to a single byte range instead of loading the file
+/// when the request asks for one.
+fn read_asset_body(path: PathBuf, range: Option<String>) -> io::Result<AssetBody> {
+    let mut file = File::open(path)?;
+    let total = file.metadata()?.len();
+    let span = match range
+        .as_deref()
+        .map(|header| resolve_byte_range(header, total))
+    {
+        Some(Err(())) => return Ok(AssetBody::Unsatisfiable { total }),
+        Some(Ok(Some(span))) => Some(span),
+        Some(Ok(None)) | None => None,
+    };
+    let Some((start, end)) = span else {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        return Ok(AssetBody::Full(bytes));
+    };
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0u8; (end - start + 1) as usize];
+    file.read_exact(&mut bytes)?;
+    Ok(AssetBody::Partial {
+        bytes,
+        start,
+        end,
+        total,
+    })
+}
+
+fn accept_ranges(res: &mut Response) {
+    res.headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+}
+
 async fn get_asset(
     AxumPath(path): AxumPath<String>,
     headers: HeaderMap,
@@ -616,12 +708,18 @@ async fn get_asset(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let full = state.assets_dir.join(rel);
-    match tokio::task::spawn_blocking(move || std::fs::read(full)).await {
-        Ok(Ok(bytes)) => {
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    match tokio::task::spawn_blocking(move || read_asset_body(full, range)).await {
+        Ok(Ok(AssetBody::Full(bytes))) => {
             let etag = asset_etag(&bytes);
-            if let Some(inm) = headers
-                .get(header::IF_NONE_MATCH)
-                .and_then(|v| v.to_str().ok())
+            if let Some(inm) = if_none_match.as_deref()
                 && inm
                     .split(',')
                     .map(str::trim)
@@ -631,12 +729,36 @@ async fn get_asset(
                 if let Ok(val) = HeaderValue::from_str(&etag) {
                     res.headers_mut().insert(header::ETAG, val);
                 }
+                accept_ranges(&mut res);
                 return res;
             }
             let mut res = bytes.into_response();
             if let Ok(val) = HeaderValue::from_str(&etag) {
                 res.headers_mut().insert(header::ETAG, val);
             }
+            accept_ranges(&mut res);
+            res
+        }
+        Ok(Ok(AssetBody::Partial {
+            bytes,
+            start,
+            end,
+            total,
+        })) => {
+            let mut res = bytes.into_response();
+            *res.status_mut() = StatusCode::PARTIAL_CONTENT;
+            if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                res.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+            accept_ranges(&mut res);
+            res
+        }
+        Ok(Ok(AssetBody::Unsatisfiable { total })) => {
+            let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                res.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+            accept_ranges(&mut res);
             res
         }
         Ok(Err(err)) if err.kind() == io::ErrorKind::NotFound => {
@@ -854,11 +976,11 @@ fn apply_cors(res: &mut Response, origin: &HeaderValue) {
     );
     res.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("content-type, if-none-match, etag"),
+        HeaderValue::from_static("content-type, if-none-match, etag, range"),
     );
     res.headers_mut().insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("etag"),
+        HeaderValue::from_static("etag, content-range, accept-ranges, content-length"),
     );
 }
 
@@ -1589,6 +1711,142 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn header_str<'a>(response: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    }
+
+    #[tokio::test]
+    async fn ranged_get_returns_only_the_requested_bytes() {
+        let dir = tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        let payload: Vec<u8> = (0u8..100).collect();
+        write_asset_file(&assets, "videos/clip.mp4", &payload).unwrap();
+        let bound = spawn_test_asset_server(assets, false).await;
+        let url = impeller::asset_http_url(&format!("http://{bound}"), "videos/clip.mp4");
+        let client = reqwest::Client::new();
+
+        let mid = client
+            .get(&url)
+            .header(header::RANGE, "bytes=10-19")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mid.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_str(&mid, "content-range"), Some("bytes 10-19/100"));
+        assert_eq!(header_str(&mid, "accept-ranges"), Some("bytes"));
+        assert!(mid.headers().get(header::ETAG).is_none());
+        assert_eq!(&mid.bytes().await.unwrap()[..], &payload[10..20]);
+
+        let open = client
+            .get(&url)
+            .header(header::RANGE, "bytes=90-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(open.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_str(&open, "content-range"), Some("bytes 90-99/100"));
+        assert_eq!(&open.bytes().await.unwrap()[..], &payload[90..]);
+
+        let suffix = client
+            .get(&url)
+            .header(header::RANGE, "bytes=-5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header_str(&suffix, "content-range"),
+            Some("bytes 95-99/100")
+        );
+        assert_eq!(&suffix.bytes().await.unwrap()[..], &payload[95..]);
+
+        let clamped = client
+            .get(&url)
+            .header(header::RANGE, "bytes=95-500")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clamped.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header_str(&clamped, "content-range"),
+            Some("bytes 95-99/100")
+        );
+
+        let past = client
+            .get(&url)
+            .header(header::RANGE, "bytes=100-110")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(header_str(&past, "content-range"), Some("bytes */100"));
+        assert!(past.bytes().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn range_preflight_allows_the_range_header() {
+        let dir = tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        write_asset_file(&assets, "videos/clip.mp4", b"0123456789").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let state = Arc::new(AssetsState {
+            assets_dir: assets,
+            writable: false,
+            db: None,
+            impeller_addr: "127.0.0.1:0".parse().unwrap(),
+        });
+        tokio::spawn(async move {
+            axum::serve(listener, assets_router(state)).await.unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let url = impeller::asset_http_url(&format!("http://{bound}"), "videos/clip.mp4");
+        let client = reqwest::Client::new();
+        let preflight = client
+            .request(Method::OPTIONS, &url)
+            .header(header::ORIGIN, "http://127.0.0.1:8080")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "range")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        let allow = header_str(&preflight, "access-control-allow-headers").unwrap();
+        assert!(allow.split(',').any(|name| name.trim() == "range"));
+
+        let ranged = client
+            .get(&url)
+            .header(header::ORIGIN, "http://127.0.0.1:8080")
+            .header(header::RANGE, "bytes=0-3")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        let expose = header_str(&ranged, "access-control-expose-headers").unwrap();
+        for name in ["content-range", "accept-ranges", "content-length"] {
+            assert!(
+                expose.split(',').any(|header| header.trim() == name),
+                "{name} is not exposed: {expose}"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_range_covers_span_suffix_and_open_end() {
+        assert_eq!(resolve_byte_range("bytes=10-19", 100), Ok(Some((10, 19))));
+        assert_eq!(resolve_byte_range("bytes=90-", 100), Ok(Some((90, 99))));
+        assert_eq!(resolve_byte_range("bytes=-5", 100), Ok(Some((95, 99))));
+        assert_eq!(resolve_byte_range("bytes=95-500", 100), Ok(Some((95, 99))));
+        assert_eq!(resolve_byte_range("bytes=100-110", 100), Err(()));
+        assert_eq!(resolve_byte_range("bytes=0-0", 0), Err(()));
+        assert_eq!(resolve_byte_range("bytes=0-1,2-3", 100), Ok(None));
+        assert_eq!(resolve_byte_range("not-bytes", 100), Ok(None));
     }
 
     #[tokio::test]

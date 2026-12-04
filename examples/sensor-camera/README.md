@@ -11,7 +11,7 @@ Five colored balls bounce around a walled room under gravity. Two of them carry 
 
 The simulation never blocks on rendering. The render server runs as a sibling process (managed by `s10`), subscribes to the DB for live world state, and emits one frame per camera every `1 / fps` µs of sim time. The simulation reads frames with `ctx.read_msg(name, timestamp=...)`.
 
-The editor displays a 3D viewport alongside live sensor camera feeds using `sensor_view` panels.
+The editor displays a 3D viewport alongside live sensor camera feeds using `video_stream` panels.
 
 ```
 ┌──────────────────────┬──────────────────────┐
@@ -130,12 +130,14 @@ def post_step(tick, ctx):
 
 #### Displaying in the editor
 
-Add `sensor_view` panels to your KDL schematic:
+Add `video_stream` panels named after the cameras to your KDL schematic:
 
 ```kdl
-sensor_view "drone.scene_cam" name="RGB Camera"
-sensor_view "drone.thermal_cam" name="Thermal"
+video_stream "drone.scene_cam" name="RGB Camera"
+video_stream "drone.thermal_cam" name="Thermal"
 ```
+
+A real camera whose H.264 is stored under the same name plays in the same panel; see the [video-sources example](../video-sources/).
 
 ### GPU Post-Processing Effects
 
@@ -252,5 +254,5 @@ Returns a NumPy `uint8` array containing the raw RGBA bytes, or `None` if no fra
 ### KDL Schematic
 
 ```kdl
-sensor_view "entity.camera_name" name="Display Label"
+video_stream "entity.camera_name" name="Display Label"
 ```
