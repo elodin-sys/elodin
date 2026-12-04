@@ -282,54 +282,18 @@ fn analyze_component(index_path: &Path) -> Result<(i64, usize), std::io::Error> 
     Ok((first_timestamp, entry_count))
 }
 
-/// Apply a time shift to an index file by adding offset to all timestamps.
+/// Add `offset` to an index file's header timestamp and every sample timestamp.
 ///
-/// This modifies the index file in-place:
-/// 1. Updates the start_timestamp in the header
-/// 2. Applies offset to all timestamp entries
-fn apply_time_shift(index_path: &Path, offset: i64) -> Result<(), Error> {
-    // If offset is zero, nothing to do
+/// The shifted bytes are computed first. A timestamp that would overflow `i64`
+/// returns an error and leaves the file unchanged.
+pub(crate) fn apply_time_shift(index_path: &Path, offset: i64) -> Result<(), Error> {
     if offset == 0 {
         return Ok(());
     }
 
-    let mut file = OpenOptions::new().read(true).write(true).open(index_path)?;
+    let (header, data) = shifted_index(index_path, offset)?;
 
-    // Read header
-    let mut header = [0u8; HEADER_SIZE];
-    file.read_exact(&mut header)?;
-
-    let committed_len = u64::from_le_bytes(header[0..8].try_into().unwrap()) as usize;
-    let data_len = committed_len.saturating_sub(HEADER_SIZE);
-
-    // Validate data_len is multiple of 8
-    if !data_len.is_multiple_of(8) {
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "Malformed index file: data length {} is not a multiple of 8 bytes",
-                data_len
-            ),
-        )));
-    }
-
-    // Update start_timestamp in header (bytes 16-24)
-    let start_ts = i64::from_le_bytes(header[16..24].try_into().unwrap());
-    let new_start_ts = start_ts.saturating_add(offset);
-    header[16..24].copy_from_slice(&new_start_ts.to_le_bytes());
-
-    // Read all timestamps
-    let mut data = vec![0u8; data_len];
-    file.read_exact(&mut data)?;
-
-    // Apply offset to all timestamps
-    for chunk in data.as_chunks_mut::<8>().0 {
-        let ts = i64::from_le_bytes(*chunk);
-        let new_ts = ts.saturating_add(offset);
-        *chunk = new_ts.to_le_bytes();
-    }
-
-    // Write back
+    let mut file = OpenOptions::new().write(true).open(index_path)?;
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&header)?;
     file.write_all(&data)?;
@@ -341,6 +305,59 @@ fn apply_time_shift(index_path: &Path, offset: i64) -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+/// Returns an error if adding `offset` to any timestamp in the index would overflow.
+pub(crate) fn check_time_shift(index_path: &Path, offset: i64) -> Result<(), Error> {
+    if offset == 0 {
+        return Ok(());
+    }
+    shifted_index(index_path, offset).map(|_| ())
+}
+
+/// Read an index and apply `offset` in memory. Does not write the file.
+fn shifted_index(index_path: &Path, offset: i64) -> Result<([u8; HEADER_SIZE], Vec<u8>), Error> {
+    let mut file = File::open(index_path)?;
+
+    let mut header = [0u8; HEADER_SIZE];
+    file.read_exact(&mut header)?;
+
+    let committed_len = u64::from_le_bytes(header[0..8].try_into().unwrap()) as usize;
+    let data_len = committed_len.saturating_sub(HEADER_SIZE);
+
+    if !data_len.is_multiple_of(8) {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Malformed index file: data length {} is not a multiple of 8 bytes",
+                data_len
+            ),
+        )));
+    }
+
+    let start_ts = i64::from_le_bytes(header[16..24].try_into().unwrap());
+    let new_start_ts = checked_add(start_ts, offset)?;
+    header[16..24].copy_from_slice(&new_start_ts.to_le_bytes());
+
+    let mut data = vec![0u8; data_len];
+    file.read_exact(&mut data)?;
+
+    for chunk in data.as_chunks_mut::<8>().0 {
+        let ts = i64::from_le_bytes(*chunk);
+        let new_ts = checked_add(ts, offset)?;
+        *chunk = new_ts.to_le_bytes();
+    }
+
+    Ok((header, data))
+}
+
+fn checked_add(timestamp: i64, offset: i64) -> Result<i64, Error> {
+    timestamp.checked_add(offset).ok_or_else(|| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("timestamp {timestamp} + {offset} overflows i64"),
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -485,23 +502,18 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_time_shift_uses_saturating_add() {
+    fn test_apply_time_shift_rejects_overflow() {
         let temp = TempDir::new().unwrap();
         let index_path = temp.path().join("index");
 
-        // Create index with max timestamp
         let start_ts = i64::MAX - 100;
         let timestamps = vec![i64::MAX - 100, i64::MAX - 50];
         create_index_file(&index_path, start_ts, &timestamps);
+        let before = fs::read(&index_path).unwrap();
 
-        // Apply large positive offset (should saturate, not overflow)
-        let offset = 1000i64;
-        apply_time_shift(&index_path, offset).unwrap();
-
-        // Verify saturated to MAX
-        let (new_start_ts, new_timestamps) = read_index_file(&index_path);
-        assert_eq!(new_start_ts, i64::MAX);
-        assert_eq!(new_timestamps, vec![i64::MAX, i64::MAX]);
+        let err = apply_time_shift(&index_path, 1000).unwrap_err();
+        assert!(err.to_string().contains("overflows i64"));
+        assert_eq!(fs::read(&index_path).unwrap(), before);
     }
 
     /// Helper to create a minimal test database with components
