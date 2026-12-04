@@ -14,10 +14,11 @@ use impeller_wkt::SensorCameraConfig;
 use muxide::api::{MuxerBuilder, VideoCodec};
 use muxide::codec::h264::is_h264_keyframe;
 use openh264::OpenH264API;
+use openh264::decoder::Decoder;
 use openh264::encoder::{
     BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, SpsPpsStrategy,
 };
-use openh264::formats::{RgbaSliceU8, YUVBuffer};
+use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
 use scuffle_h264::Sps;
 use serde::Serialize;
 
@@ -212,7 +213,7 @@ impl SensorEncoder {
         Ok(Self { encoder })
     }
 
-    pub(crate) fn encode_frame(&mut self, yuv: &YUVBuffer) -> Result<Vec<u8>, Error> {
+    pub(crate) fn encode_frame(&mut self, yuv: &impl YUVSource) -> Result<Vec<u8>, Error> {
         self.encoder
             .encode(yuv)
             .map(|bitstream| bitstream.to_vec())
@@ -228,12 +229,17 @@ pub(crate) fn sensor_camera_export_fps(cfg: &SensorCameraConfig, default_fps: u3
     }
 }
 
+pub(crate) fn select_frame(last: Option<i64>, current: i64, fps: u32) -> bool {
+    last.is_none_or(|last| (i128::from(current) - i128::from(last)) * i128::from(fps) >= 1_000_000)
+}
+
 /// Export a single H.264 Annex B message log to an MP4 file.
 fn export_one_h264(
     msg_log: &MsgLog,
     name: &str,
     output_path: &std::path::Path,
     default_fps: u32,
+    max_fps: Option<u32>,
     log: &mut dyn Write,
 ) -> Result<Option<VideoTimestampStream>, Error> {
     let timestamps = msg_log.timestamps();
@@ -268,6 +274,50 @@ fn export_one_h264(
     let width = sps.width() as u32;
     let height = sps.height() as u32;
     let fps = sps.frame_rate().unwrap_or(default_fps as f64);
+    if let Some(max_fps) = max_fps {
+        if let Some(timestamp) = timestamps
+            .iter()
+            .find(|&&timestamp| msg_log.get(timestamp).is_none())
+        {
+            return Err(invalid_data(format!(
+                "{name}: frame at {} is missing",
+                timestamp.0
+            )));
+        }
+        let first_idr = timestamps.iter().position(|&timestamp| {
+            msg_log
+                .get(timestamp)
+                .is_some_and(|payload| is_h264_keyframe(&payload))
+        });
+        if let Some(first_idr) = first_idr {
+            let mut last = None;
+            let selected: Vec<_> = timestamps[first_idr..]
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, timestamp)| {
+                    if select_frame(last, timestamp.0, max_fps) {
+                        last = Some(timestamp.0);
+                        Some(first_idr + offset)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if selected.len() < timestamps.len() - first_idr {
+                return export_one_h264_capped(
+                    msg_log,
+                    name,
+                    output_path,
+                    width,
+                    height,
+                    max_fps,
+                    first_idr,
+                    &selected,
+                    log,
+                );
+            }
+        }
+    }
 
     let safe_name = safe_output_name(name);
     let output_file = format!("{}.mp4", safe_name);
@@ -366,6 +416,102 @@ fn export_one_h264(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn export_one_h264_capped(
+    msg_log: &MsgLog,
+    name: &str,
+    output_path: &std::path::Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    first_idr: usize,
+    selected: &[usize],
+    log: &mut dyn Write,
+) -> Result<Option<VideoTimestampStream>, Error> {
+    let timestamps = msg_log.timestamps();
+    let safe_name = safe_output_name(name);
+    let output_file = format!("{safe_name}.mp4");
+    let mp4_path = output_path.join(&output_file);
+    let result = (|| {
+        let file = File::create(&mp4_path)?;
+        let mut decoder =
+            Decoder::new().map_err(|e| invalid_data(format!("openh264 decoder init: {e}")))?;
+        let mut encoder = SensorEncoder::new(width, height, fps as f32)?;
+        let mut muxer = MuxerBuilder::new(file)
+            .video(VideoCodec::H264, width, height, f64::from(fps))
+            .with_fast_start(true)
+            .build()
+            .map_err(|e| invalid_data(format!("muxide: {e}")))?;
+        let first_timestamp = timestamps[selected[0]].0;
+        let mut selected = selected.iter().copied().peekable();
+        let mut encoded_timestamps = Vec::new();
+        for (index, &timestamp) in timestamps.iter().enumerate().skip(first_idr) {
+            let payload = msg_log.get(timestamp).ok_or_else(|| {
+                invalid_data(format!("{name}: frame at {} is missing", timestamp.0))
+            })?;
+            let decoded = decoder
+                .decode(&payload)
+                .map_err(|e| invalid_data(format!("{name}: frame at {}: {e}", timestamp.0)))?
+                .ok_or_else(|| {
+                    invalid_data(format!("{name}: frame at {} did not decode", timestamp.0))
+                })?;
+            if decoded.dimensions() != (width as usize, height as usize) {
+                return Err(invalid_data(format!(
+                    "{name}: frame at {} changed resolution",
+                    timestamp.0
+                )));
+            }
+            if selected.peek().copied() != Some(index) {
+                continue;
+            }
+            selected.next();
+            let annexb = encoder.encode_frame(&decoded)?;
+            if annexb.is_empty() {
+                return Err(invalid_data(format!(
+                    "{name}: frame at {} did not encode",
+                    timestamp.0
+                )));
+            }
+            let pts_secs =
+                (i128::from(timestamp.0) - i128::from(first_timestamp)) as f64 / 1_000_000.0;
+            muxer
+                .write_video(pts_secs, &annexb, is_h264_keyframe(&annexb))
+                .map_err(|e| invalid_data(format!("muxide write_video: {e}")))?;
+            encoded_timestamps.push(timestamp.0);
+        }
+        let delayed = decoder
+            .flush_remaining()
+            .map_err(|e| invalid_data(format!("{name}: decoder flush: {e}")))?;
+        if selected.next().is_some() || !delayed.is_empty() {
+            return Err(invalid_data(format!(
+                "{name}: frames are missing or stored out of display order"
+            )));
+        }
+        muxer
+            .finish_with_stats()
+            .map_err(|e| invalid_data(format!("muxide finish: {e}")))?;
+        writeln!(
+            log,
+            "  {name}: {} of {} frames (capped at {fps} fps)",
+            encoded_timestamps.len(),
+            timestamps.len() - first_idr
+        )?;
+        Ok(Some(VideoTimestampStream {
+            message_name: name.to_string(),
+            output_file,
+            frame_timestamps_us: encoded_timestamps,
+            source_frame_count: timestamps.len(),
+            skipped_leading_frames: first_idr,
+            skipped_malformed_frames: 0,
+            skipped_missing_frames: 0,
+        }))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(mp4_path);
+    }
+    result
+}
+
 /// Export a raw RGBA sensor-camera message log by encoding it to H.264 first.
 fn export_one_sensor(
     msg_log: &MsgLog,
@@ -373,8 +519,20 @@ fn export_one_sensor(
     output_path: &std::path::Path,
     cfg: &SensorCameraConfig,
     default_fps: u32,
+    max_fps: Option<u32>,
     log: &mut dyn Write,
 ) -> Result<Option<VideoTimestampStream>, Error> {
+    if let Some(max_fps) = max_fps {
+        return export_one_sensor_capped(
+            msg_log,
+            name,
+            output_path,
+            cfg,
+            default_fps,
+            max_fps,
+            log,
+        );
+    }
     let timestamps = msg_log.timestamps();
     if timestamps.is_empty() {
         eprintln!("  {}: no frames, skipping", name);
@@ -473,6 +631,109 @@ fn export_one_sensor(
     }))
 }
 
+fn export_one_sensor_capped(
+    msg_log: &MsgLog,
+    name: &str,
+    output_path: &std::path::Path,
+    cfg: &SensorCameraConfig,
+    default_fps: u32,
+    max_fps: u32,
+    log: &mut dyn Write,
+) -> Result<Option<VideoTimestampStream>, Error> {
+    let timestamps = msg_log.timestamps();
+    if timestamps.is_empty() {
+        return Ok(None);
+    }
+    let width = cfg.width as usize;
+    let height = cfg.height as usize;
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(invalid_data(format!(
+            "sensor camera dimensions must be even for I420: {width}x{height}"
+        )));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| invalid_data("sensor camera frame dimensions overflow"))?;
+    let expected_bytes = if cfg.format == "gray8" {
+        pixels
+    } else {
+        pixels
+            .checked_mul(4)
+            .ok_or_else(|| invalid_data("sensor camera frame dimensions overflow"))?
+    };
+    let fps = sensor_camera_export_fps(cfg, default_fps).min(max_fps as f32);
+    let safe_name = safe_output_name(name);
+    let output_file = format!("{safe_name}.mp4");
+    let mp4_path = output_path.join(&output_file);
+    let result = (|| {
+        let file = File::create(&mp4_path)?;
+        let mut encoder = SensorEncoder::new(cfg.width, cfg.height, fps)?;
+        let mut muxer = MuxerBuilder::new(file)
+            .video(VideoCodec::H264, cfg.width, cfg.height, f64::from(fps))
+            .with_fast_start(true)
+            .build()
+            .map_err(|e| invalid_data(format!("muxide: {e}")))?;
+        let mut last = None;
+        let mut encoded_timestamps = Vec::new();
+        for &timestamp in timestamps {
+            let payload = msg_log.get(timestamp).ok_or_else(|| {
+                invalid_data(format!("{name}: frame at {} is missing", timestamp.0))
+            })?;
+            if payload.len() != expected_bytes {
+                return Err(invalid_data(format!(
+                    "unexpected sensor camera frame size {} (expected {})",
+                    payload.len(),
+                    expected_bytes
+                )));
+            }
+            if !select_frame(last, timestamp.0, max_fps) {
+                continue;
+            }
+            last = Some(timestamp.0);
+            let yuv = if cfg.format == "gray8" {
+                gray8_to_i420(&payload, width, height)?
+            } else {
+                rgba_to_i420(&payload, width, height)?
+            };
+            let annexb = encoder.encode_frame(&yuv)?;
+            if annexb.is_empty() {
+                return Err(invalid_data(format!(
+                    "{name}: frame at {} did not encode",
+                    timestamp.0
+                )));
+            }
+            let pts_secs =
+                (i128::from(timestamp.0) - i128::from(timestamps[0].0)) as f64 / 1_000_000.0;
+            muxer
+                .write_video(pts_secs, &annexb, is_h264_keyframe(&annexb))
+                .map_err(|e| invalid_data(format!("muxide write_video: {e}")))?;
+            encoded_timestamps.push(timestamp.0);
+        }
+        muxer
+            .finish_with_stats()
+            .map_err(|e| invalid_data(format!("muxide finish: {e}")))?;
+        writeln!(
+            log,
+            "  {name}: {} of {} frames (capped at {max_fps} fps)",
+            encoded_timestamps.len(),
+            timestamps.len()
+        )?;
+        Ok(Some(VideoTimestampStream {
+            message_name: name.to_string(),
+            output_file,
+            frame_timestamps_us: encoded_timestamps,
+            source_frame_count: timestamps.len(),
+            skipped_leading_frames: 0,
+            skipped_malformed_frames: 0,
+            skipped_missing_frames: 0,
+        }))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(mp4_path);
+    }
+    result
+}
+
 /// Write `<name>.mp4` under `output_path`. Progress goes to `log`, skip reasons to stderr.
 pub(crate) fn export_one(
     msg_log: &MsgLog,
@@ -482,13 +743,54 @@ pub(crate) fn export_one(
     sensor_cfg: Option<&SensorCameraConfig>,
     log: &mut dyn Write,
 ) -> Result<Option<VideoTimestampStream>, Error> {
+    export_one_inner(
+        msg_log,
+        name,
+        output_path,
+        default_fps,
+        sensor_cfg,
+        None,
+        log,
+    )
+}
+
+pub(crate) fn export_one_capped(
+    msg_log: &MsgLog,
+    name: &str,
+    output_path: &std::path::Path,
+    default_fps: u32,
+    sensor_cfg: Option<&SensorCameraConfig>,
+    max_fps: u32,
+    log: &mut dyn Write,
+) -> Result<Option<VideoTimestampStream>, Error> {
+    export_one_inner(
+        msg_log,
+        name,
+        output_path,
+        default_fps,
+        sensor_cfg,
+        Some(max_fps),
+        log,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_one_inner(
+    msg_log: &MsgLog,
+    name: &str,
+    output_path: &std::path::Path,
+    default_fps: u32,
+    sensor_cfg: Option<&SensorCameraConfig>,
+    max_fps: Option<u32>,
+    log: &mut dyn Write,
+) -> Result<Option<VideoTimestampStream>, Error> {
     match sensor_cfg {
         Some(cfg) if cfg.format == "h264" => {
             let fps = sensor_camera_export_fps(cfg, default_fps).round().max(1.0) as u32;
-            export_one_h264(msg_log, name, output_path, fps, log)
+            export_one_h264(msg_log, name, output_path, fps, max_fps, log)
         }
-        Some(cfg) => export_one_sensor(msg_log, name, output_path, cfg, default_fps, log),
-        None => export_one_h264(msg_log, name, output_path, default_fps, log),
+        Some(cfg) => export_one_sensor(msg_log, name, output_path, cfg, default_fps, max_fps, log),
+        None => export_one_h264(msg_log, name, output_path, default_fps, max_fps, log),
     }
 }
 

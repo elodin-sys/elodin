@@ -81,7 +81,7 @@ to inspect your identity and `elodin logout` to end that issuer's session.
 
 ## `elodin upload`
 
-**Usage:** `elodin upload <DB_PATH> [--project <NAME_OR_UUID>] [--json] [--timeout <SECONDS>]`
+**Usage:** `elodin upload <DB_PATH> [--project <NAME_OR_UUID>] [--json] [--timeout <SECONDS>] [--fps <FPS>]`
 
 Only TelemetryDB directories containing `db_state` are supported. Stop the writer
 and keep it stopped until upload finishes. The command automatically sends only
@@ -92,13 +92,14 @@ nonportable paths are rejected.
 Recorded video is uploaded as MP4. Each recorded sensor camera and each H.264
 message log, such as one from `elodinsink`, becomes `assets/videos/<name>.mp4`
 and a frame-index component `<name>`, as `elodin-db import-video` writes. Each
-frame keeps its recorded timestamp, so `video_stream` panels play the same video
-at the same times. Raw RGBA and gray8 frames are encoded to H.264, which is
-lossy, and the uploaded `db_state` lists those cameras as `format: "h264"`. The
-MP4s are written to a temporary directory. A stream keeps its recorded frames,
-with a warning, when its name is not a portable file name, a component or asset
-of that name already exists, its timestamps go backwards or repeat, or any of
-its frames are malformed or missing.
+retained frame keeps its recorded timestamp, so `video_stream` panels play it at
+the same time. `--fps` is a hard maximum for uploaded video and defaults to 24.
+Video already at or below the cap is copied or remuxed without re-encoding. Raw
+RGBA and gray8 frames are encoded to H.264, which is lossy, and the uploaded
+`db_state` lists those cameras as `format: "h264"`. Imported H.264 assets over
+the cap are replaced at the same asset key. The MP4s are written to a temporary
+directory. Upload preparation fails instead of keeping an uncapped or corrupt
+recognized video.
 
 ```bash
 elodin login
