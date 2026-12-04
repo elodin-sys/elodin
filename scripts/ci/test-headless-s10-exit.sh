@@ -53,8 +53,9 @@ if not pid_file.exists():
     sys.exit(99)
 
 exit_code = int(os.environ["SIM_EXIT_CODE"])
+print("SIM_FIXTURE_READY", flush=True)
+time.sleep(float(os.environ["SIM_HOLD_SECONDS"]))
 print(f"SIM_FIXTURE_EXIT={exit_code}", flush=True)
-time.sleep(0.1)
 sys.exit(exit_code)
 PY
 
@@ -70,18 +71,15 @@ fail_case() {
     return 1
 }
 
-run_case() {
-    local name="$1"
+write_plan() {
+    local case_dir="$1"
     local sim_exit="$2"
-    local expected="$3"
-    local case_dir="${work}/${name}"
+    local own_group="$3"
+    local hold="$4"
     local pid_file="${case_dir}/sidecar.pid"
-    local plan="${case_dir}/s10.toml"
-    local log="${case_dir}/elodin.log"
-    local status pid
 
     mkdir -p "${case_dir}"
-    cat >"${plan}" <<TOML
+    cat >"${case_dir}/s10.toml" <<TOML
 type = "group"
 refs = []
 
@@ -93,7 +91,7 @@ restart_policy = "never"
 fail_on_error = false
 silence = false
 depends_on = []
-own_process_group = false
+own_process_group = ${own_group}
 no_watch = true
 
 [recipes.sidecar.env]
@@ -110,8 +108,41 @@ own-process-group = false
 [recipes.sim.env]
 SIDECAR_PID_FILE = "${pid_file}"
 SIM_EXIT_CODE = "${sim_exit}"
+SIM_HOLD_SECONDS = "${hold}"
 TOML
+}
 
+# Fails the case unless the sidecar wrote its PID and is gone.
+sidecar_reaped() {
+    local name="$1"
+    local pid_file="${work}/${name}/sidecar.pid"
+    local pid
+
+    if [[ ! -s "${pid_file}" ]]; then
+        fail_case "${name}" "sidecar did not write its PID file"
+        return
+    fi
+    pid="$(cat "${pid_file}")"
+    for _ in {1..50}; do
+        kill -0 "${pid}" 2>/dev/null || break
+        sleep 0.02
+    done
+    if kill -0 "${pid}" 2>/dev/null; then
+        fail_case "${name}" "sidecar PID ${pid} survived elodin exit"
+        return
+    fi
+    rm -f "${pid_file}"
+}
+
+run_case() {
+    local name="$1"
+    local sim_exit="$2"
+    local expected="$3"
+    local plan="${work}/${name}/s10.toml"
+    local log="${work}/${name}/elodin.log"
+    local status
+
+    write_plan "${work}/${name}" "${sim_exit}" false 0.1
     set +e
     ELODIN_PYTHON="${python_bin}" timeout --signal=TERM --kill-after=2s 15s \
         "${elodin_bin}" run "${plan}" >"${log}" 2>&1
@@ -134,24 +165,46 @@ TOML
         fail_case "${name}" "simulation fixture did not reach its intended exit"
         return
     fi
-    if [[ ! -s "${pid_file}" ]]; then
-        fail_case "${name}" "sidecar did not write its PID file"
-        return
-    fi
+    sidecar_reaped "${name}" || return
+    echo "PASS [${name}]: elodin status=${status}, sidecar reaped"
+}
 
-    pid="$(cat "${pid_file}")"
-    for _ in {1..50}; do
-        kill -0 "${pid}" 2>/dev/null || break
+# A canceled CI job SIGTERMs elodin; recipes in their own process group must still stop.
+run_sigterm_case() {
+    local name=sigterm
+    local log="${work}/${name}/elodin.log"
+    local elodin_pid status
+
+    write_plan "${work}/${name}" 0 true 30
+    ELODIN_PYTHON="${python_bin}" "${elodin_bin}" run "${work}/${name}/s10.toml" >"${log}" 2>&1 &
+    elodin_pid=$!
+    for _ in {1..500}; do
+        grep -q SIM_FIXTURE_READY "${log}" && break
         sleep 0.02
     done
-    if kill -0 "${pid}" 2>/dev/null; then
-        fail_case "${name}" "sidecar PID ${pid} survived elodin exit"
+    if ! grep -q SIM_FIXTURE_READY "${log}"; then
+        kill -KILL "${elodin_pid}" 2>/dev/null || true
+        fail_case "${name}" "simulation fixture did not start"
         return
     fi
-
-    rm -f "${pid_file}"
-    echo "PASS [${name}]: elodin status=${status}, sidecar ${pid} reaped"
+    kill -TERM "${elodin_pid}"
+    for _ in {1..500}; do
+        kill -0 "${elodin_pid}" 2>/dev/null || break
+        sleep 0.02
+    done
+    if kill -0 "${elodin_pid}" 2>/dev/null; then
+        kill -KILL "${elodin_pid}" 2>/dev/null || true
+        fail_case "${name}" "elodin run did not exit within 10s of SIGTERM"
+        return
+    fi
+    set +e
+    wait "${elodin_pid}"
+    status=$?
+    set -e
+    sidecar_reaped "${name}" || return
+    echo "PASS [${name}]: elodin status=${status}, sidecar reaped"
 }
 
 run_case success 0 success
 run_case failure 7 failure
+run_sigterm_case

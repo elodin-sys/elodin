@@ -47,7 +47,9 @@ CI_RUNNER_CACHE_MAINTENANCE=1
 
 The scheduled build runs one host-wide maintenance step on each runner queue. It starts evicting least-recently-used checkout caches below 500 GiB free and stops at 1 TiB free, while skipping active or Cargo-locked checkouts and retaining at least four caches total and one per repository. Run `.buildkite/maintain-runner-cache.sh --dry-run` on a runner to preview the eviction order.
 
-`/tmp` is not part of it. `nix develop` never deletes its `/tmp/nix-shell.*` scratch, so [user-data](user-data) writes `/etc/tmpfiles.d/tmp.conf`, which lowers Ubuntu's `/tmp` age from 30 to 21 days. The host's daily `systemd-tmpfiles-clean.timer` then removes old scratch as root, whichever user created it.
+`/tmp` is not part of it. `nix develop` never deletes its `/tmp/nix-shell.*` scratch, so [user-data](user-data) writes `/etc/tmpfiles.d/tmp.conf`, which lowers Ubuntu's `/tmp` age from 30 to 16 days. The host's daily `systemd-tmpfiles-clean.timer` then removes old scratch as root, whichever user created it.
+
+Leftover processes: when a job is canceled, the agent signals only the job's process group, so anything in its own group (an s10 recipe, a `setsid` child) keeps running. user-data installs an agent `pre-exit` hook that ends every process still carrying the job's `BUILDKITE_JOB_ID` when the job finishes, canceled or not, and lists them in the job log. The maintenance step then runs [kill-stray-processes.sh](kill-stray-processes.sh), which kills agent-user processes orphaned for more than six hours and fails the build (and sends the email) if it found any.
 
 The `elodin` pipeline's settings in Buildkite send an email when a maintenance or prewarm build fails.
 

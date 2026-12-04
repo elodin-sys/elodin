@@ -129,7 +129,7 @@ write_files:
       BUILDKITE_AGENT_TOKEN="bkt_your_actual_token_here"
       
       sed -i "s/xxx/$BUILDKITE_AGENT_TOKEN/g" /etc/buildkite-agent/buildkite-agent.cfg
-      sed -i 's/# spawn=1/spawn=5/' /etc/buildkite-agent/buildkite-agent.cfg
+      sed -i 's/# spawn=1/spawn=8/' /etc/buildkite-agent/buildkite-agent.cfg
       sed -i "s/# tags=\"key1=val2,key2=val2\"/tags=\"nix=true,os=nixos,arch=${AGENT_ARCH},queue=${AGENT_QUEUE}\"/" /etc/buildkite-agent/buildkite-agent.cfg
       # Keep target/ between jobs so cargo builds incrementally (default -ffxdq wipes it)
       echo 'git-clean-flags="-ffdqx -e target"' >> /etc/buildkite-agent/buildkite-agent.cfg
@@ -197,7 +197,34 @@ write_files:
     owner: root:root
     content: |
       # nix develop never deletes its /tmp/nix-shell.* scratch; age it out sooner than Ubuntu's 30d.
-      D /tmp 1777 root root 21d
+      D /tmp 1777 root root 16d
+
+  - path: /etc/buildkite-agent/hooks/pre-exit
+    permissions: "0755"
+    owner: root:root
+    content: |
+      #!/usr/bin/env bash
+      # The agent signals only a job's process group, and only on cancel. End whatever this job left running.
+      (
+        leftovers() {
+          local pid comm
+          local -A ours=()
+          for pid in $(pgrep --ignore-ancestors -u "$(id -u)"); do ours[$pid]=1; done
+          for pid in $(grep -lzxF "BUILDKITE_JOB_ID=${BUILDKITE_JOB_ID}" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3); do
+            [[ -n "${ours[$pid]:-}" ]] && { read -r comm < "/proc/${pid}/comm"; } 2>/dev/null || continue
+            [[ "${comm}" == git ]] || echo "${pid}" # a detached `git gc` ends on its own
+          done
+        }
+        [[ -n "${BUILDKITE_JOB_ID:-}" ]] || exit 0
+        mapfile -t pids < <(leftovers)
+        (( ${#pids[@]} )) || exit 0
+        echo "~~~ Ending ${#pids[@]} process(es) this job left running"
+        ps -o pid,etime,args -p "$(IFS=,; echo "${pids[*]}")" | cut -c1-200
+        kill -TERM "${pids[@]}" 2>/dev/null
+        sleep 2
+        mapfile -t pids < <(leftovers)
+        (( ${#pids[@]} )) && kill -KILL "${pids[@]}" 2>/dev/null
+      ) || true
 
 runcmd:
   # Run the bootstrap script directly (no reboot needed)
