@@ -298,7 +298,7 @@ fn glob_match_components(components: &[ComponentInfo], pattern: &str) -> Vec<Com
 /// Supports:
 /// - `*` matches any sequence of characters
 /// - `?` matches any single character
-fn glob_matches(text: &str, pattern: &str) -> bool {
+pub(crate) fn glob_matches(text: &str, pattern: &str) -> bool {
     let text_chars: Vec<char> = text.chars().collect();
     let pattern_chars: Vec<char> = pattern.chars().collect();
 
