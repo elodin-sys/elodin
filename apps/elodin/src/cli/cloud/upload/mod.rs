@@ -21,7 +21,7 @@ use super::auth::{random_token, tokens};
 
 const PART_UPLOAD_CONCURRENCY: usize = 4;
 const _: () = assert!(PART_UPLOAD_CONCURRENCY * 64 * 1024 * 1024 <= 256 * 1024 * 1024);
-const ARCHIVE_CACHE_VERSION: u32 = 2;
+const ARCHIVE_CACHE_VERSION: u32 = 3;
 const ZSTD_LEVEL: i32 = 3;
 const ZSTD_THREADS: u32 = 4;
 
@@ -41,6 +41,9 @@ pub struct UploadArgs {
     /// Maximum seconds to wait for publication after acceptance.
     #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: u64,
+    /// Maximum frame rate for uploaded video.
+    #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(1..))]
+    pub fps: u32,
     /// Absolute normalized cache path outside the database; reuses unchanged prepared archives.
     #[arg(long, env = "ELODIN_UPLOAD_CACHE_DIR")]
     pub archive_cache: Option<PathBuf>,
@@ -216,10 +219,11 @@ fn package_converted(
     root: &Path,
     sources: Vec<Source>,
     output: tempfile::NamedTempFile,
+    fps: u32,
 ) -> miette::Result<(Manifest, tempfile::NamedTempFile, Archive)> {
     if !sources
         .iter()
-        .any(|source| source.path.starts_with("msgs/"))
+        .any(|source| source.path.starts_with("msgs/") || source.path.ends_with("/metadata"))
     {
         return package(sources, output);
     }
@@ -230,22 +234,24 @@ fn package_converted(
             .with_writer(std::io::stderr)
             .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
             .set_default();
-        elodin_db::video_assets::convert(root, overlay.path(), portable_path)
+        elodin_db::video_assets::convert(root, overlay.path(), fps, portable_path)
     }
     .into_diagnostic()
     .wrap_err("failed to convert recorded video for upload")?;
     for stream in &converted {
         eprintln!(
-            "Converted {} to assets/videos/{}.mp4 ({} frames)",
-            stream.name, stream.name, stream.frames
+            "Prepared video {} for upload ({} frames)",
+            stream.name, stream.frames
         );
     }
     let overlay_files = listed(overlay.path())?;
     let (replaced, mut sources): (Vec<_>, Vec<_>) = sources.into_iter().partition(|source| {
-        converted
-            .iter()
-            .any(|stream| source.disk_path.starts_with(root.join(&stream.replaces)))
-            || overlay_files.iter().any(|file| file.path == source.path)
+        converted.iter().any(|stream| {
+            stream
+                .replaces
+                .iter()
+                .any(|path| source.disk_path.starts_with(root.join(path)))
+        }) || overlay_files.iter().any(|file| file.path == source.path)
     });
     sources.extend(overlay_files);
     sources.sort_by(|left, right| Path::new(&left.path).cmp(Path::new(&right.path)));
@@ -401,13 +407,14 @@ fn prepare(
     root: &Path,
     cache: Option<&Path>,
 ) -> miette::Result<(Manifest, ArchiveFile, Archive, bool)> {
-    prepare_salted(root, cache, "")
+    prepare_salted(root, cache, "", 24)
 }
 
 fn prepare_salted(
     root: &Path,
     cache: Option<&Path>,
     cache_salt: &str,
+    fps: u32,
 ) -> miette::Result<(Manifest, ArchiveFile, Archive, bool)> {
     if let Some(cache) = cache {
         validate_cache_location(root, cache)?;
@@ -415,11 +422,11 @@ fn prepare_salted(
     let sources = upload_paths(root)?;
     let Some(cache) = cache else {
         let output = tempfile::NamedTempFile::new().into_diagnostic()?;
-        let (manifest, output, archive) = package_converted(root, sources, output)?;
+        let (manifest, output, archive) = package_converted(root, sources, output, fps)?;
         return Ok((manifest, ArchiveFile::Temporary(output), archive, false));
     };
     std::fs::create_dir_all(cache).into_diagnostic()?;
-    let key = archive_cache_key(root, &sources, cache_salt)?;
+    let key = archive_cache_key(root, &sources, cache_salt, fps)?;
     let archive_path = cache.join(format!("{key}.tar.zst"));
     let metadata_path = cache.join(format!("{key}.json"));
     let _lock = CacheLock::acquire(cache.join(format!("{key}.lock")))?;
@@ -436,7 +443,7 @@ fn prepare_salted(
         ));
     }
     let output = tempfile::NamedTempFile::new_in(cache).into_diagnostic()?;
-    let (manifest, output, archive) = package_converted(root, sources, output)?;
+    let (manifest, output, archive) = package_converted(root, sources, output, fps)?;
     let cached = CachedPackage { manifest, archive };
     remove_cached_file(&archive_path)?;
     output.persist(&archive_path).into_diagnostic()?;
@@ -510,11 +517,17 @@ fn remove_cached_file(path: &Path) -> miette::Result<()> {
     }
 }
 
-fn archive_cache_key(root: &Path, sources: &[Source], cache_salt: &str) -> miette::Result<String> {
+fn archive_cache_key(
+    root: &Path,
+    sources: &[Source],
+    cache_salt: &str,
+    fps: u32,
+) -> miette::Result<String> {
     let mut hash = Digest::new(&SHA256);
     hash.update(
         format!("v{ARCHIVE_CACHE_VERSION}:zstd-{ZSTD_LEVEL}-threads-{ZSTD_THREADS}\0").as_bytes(),
     );
+    hash.update(&fps.to_le_bytes());
     hash.update(&(cache_salt.len() as u64).to_le_bytes());
     hash.update(cache_salt.as_bytes());
     let root = std::fs::canonicalize(root).into_diagnostic()?;
@@ -603,11 +616,13 @@ pub async fn run(ctx: &AuthCtx, args: &UploadArgs) -> miette::Result<()> {
     let root = args.db_path.clone();
     let cache = args.archive_cache.clone();
     let cache_salt = args.archive_cache_salt.clone();
+    let fps = args.fps;
     let prepare_started = Instant::now();
-    let (manifest, archive_file, archive, cache_hit) =
-        tokio::task::spawn_blocking(move || prepare_salted(&root, cache.as_deref(), &cache_salt))
-            .await
-            .into_diagnostic()??;
+    let (manifest, archive_file, archive, cache_hit) = tokio::task::spawn_blocking(move || {
+        prepare_salted(&root, cache.as_deref(), &cache_salt, fps)
+    })
+    .await
+    .into_diagnostic()??;
     eprintln!(
         "event=upload_performance stage=prepare duration_ms={} files={} archive_bytes={} cache_hit={} cache_version={} zstd_level={} zstd_threads={}",
         prepare_started.elapsed().as_millis(),
@@ -1319,6 +1334,23 @@ impl Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn upload_fps_defaults_overrides_and_rejects_zero() {
+        let parsed = Cli::try_parse_from(["elodin", "upload", "db"]).unwrap();
+        let Some(crate::cli::Commands::Upload(args)) = parsed.command else {
+            panic!("expected upload");
+        };
+        assert_eq!(args.fps, 24);
+
+        let parsed = Cli::try_parse_from(["elodin", "upload", "db", "--fps", "12"]).unwrap();
+        let Some(crate::cli::Commands::Upload(args)) = parsed.command else {
+            panic!("expected upload");
+        };
+        assert_eq!(args.fps, 12);
+        assert!(Cli::try_parse_from(["elodin", "upload", "db", "--fps", "0"]).is_err());
+    }
 
     #[test]
     fn archive_is_deterministic_compressed_and_detects_changed_sources() {
@@ -1391,9 +1423,12 @@ mod tests {
         assert!(!rebuilt_hit);
         assert_eq!(first_path, rebuilt.path());
         let (_, salted, _, salted_hit) =
-            prepare_salted(&root, Some(&cache), "new-cli-revision").unwrap();
+            prepare_salted(&root, Some(&cache), "new-cli-revision", 24).unwrap();
         assert!(!salted_hit);
         assert_ne!(first_path, salted.path());
+        let (_, capped, _, capped_hit) = prepare_salted(&root, Some(&cache), "", 12).unwrap();
+        assert!(!capped_hit);
+        assert_ne!(first_path, capped.path());
         std::thread::sleep(Duration::from_millis(2));
         std::fs::write(root.join("db_state"), b"xyz").unwrap();
         let (_, changed, changed_archive, changed_hit) = prepare(&root, Some(&cache)).unwrap();
@@ -1487,7 +1522,7 @@ mod tests {
         let sources = upload_paths(&root).unwrap();
         push_frame(&db, 2);
         db.flush_all().unwrap();
-        let error = package_converted(&root, sources, tempfile::NamedTempFile::new().unwrap())
+        let error = package_converted(&root, sources, tempfile::NamedTempFile::new().unwrap(), 24)
             .err()
             .unwrap()
             .to_string();
@@ -1608,6 +1643,7 @@ mod tests {
                 json: false,
                 restart: false,
                 timeout: 1,
+                fps: 24,
                 archive_cache: Some(dir.path().join("cache")),
                 archive_cache_salt: String::new(),
                 prepare_only: true,
@@ -1637,6 +1673,7 @@ mod tests {
                 json: false,
                 restart: false,
                 timeout: 1,
+                fps: 24,
                 archive_cache: None,
                 archive_cache_salt: String::new(),
                 prepare_only: true,
@@ -1923,6 +1960,7 @@ mod tests {
                 json: true,
                 restart: false,
                 timeout: if status_blips { 10 } else { 1 },
+                fps: 24,
                 archive_cache: None,
                 archive_cache_salt: String::new(),
                 prepare_only: false,
