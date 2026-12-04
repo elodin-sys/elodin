@@ -18,6 +18,24 @@ trap cleanup EXIT
 
 source scripts/ci/free_ports.sh
 pick_ports
+
+# A supervisor that died before the render server started must still end it.
+true &
+dead_pid=$!
+wait "${dead_pid}"
+ELODIN_RENDER_SERVER_SUPERVISOR="${dead_pid}" elodin render-server --addr "127.0.0.1:${db_port}" >"${log}" 2>&1 &
+render_pid=$!
+for _ in $(seq 1 50); do
+  kill -0 "${render_pid}" 2>/dev/null || break
+  sleep 0.1
+done
+status=0
+kill -0 "${render_pid}" 2>/dev/null && { echo "FAIL: render server outlived a supervisor that was already gone" >&2; exit 1; }
+wait "${render_pid}" || status=$?
+render_pid=""
+(( status == 0 )) || { echo "FAIL: render server exited with ${status}, not because its supervisor was gone" >&2; exit 1; }
+echo "PASS: render server exited when its supervisor was already gone"
+
 ELODIN_ASSETS="${PWD}/assets" elodin run examples/sensor-camera/main.py --addr "127.0.0.1:${db_port}" >"${log}" 2>&1 &
 elodin_pid=$!
 

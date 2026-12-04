@@ -593,7 +593,11 @@ impl Cli {
     #[cfg(not(target_os = "windows"))]
     pub fn render_server(self, args: RenderServerArgs) -> miette::Result<()> {
         // The supervisor can die without stopping us (SIGKILL, crash); leave when it is gone.
-        let supervisor = std::os::unix::process::parent_id();
+        // Its PID comes from the launcher, since our parent may already be init by the time we read it.
+        let supervisor = std::env::var(elodin_editor::run::RENDER_SERVER_SUPERVISOR_ENV)
+            .ok()
+            .and_then(|pid| pid.parse().ok())
+            .unwrap_or_else(std::os::unix::process::parent_id);
         std::thread::spawn(move || {
             while std::os::unix::process::parent_id() == supervisor {
                 std::thread::sleep(std::time::Duration::from_secs(1));
