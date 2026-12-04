@@ -84,6 +84,16 @@ pub fn convert(
                     .cmp(&right.name)
                     .then_with(|| left.component_id.cmp(&right.component_id))
             });
+            let mut asset_keys = HashMap::new();
+            for metadata in &assets {
+                let key = metadata.video_asset().expect("video.asset was filtered");
+                if let Some(owner) = asset_keys.insert(key.to_owned(), metadata.name.clone()) {
+                    return Err(invalid(format!(
+                        "{} and {} share video asset {key}",
+                        owner, metadata.name
+                    )));
+                }
+            }
             let shadowed: HashSet<_> = assets.iter().map(|asset| asset.name.clone()).collect();
             let mut names: HashSet<_> = assets
                 .iter()
@@ -132,7 +142,7 @@ pub fn convert(
                 let camera = cameras.get(&packet_id);
                 let video = match camera {
                     Some(camera) => !camera.render_local,
-                    None => holds_annexb(msg_log),
+                    None => schematic_names.contains_key(&packet_id) || holds_annexb(msg_log),
                 };
                 if !video || msg_log.timestamps().is_empty() || shadowed.contains(&name) {
                     continue;
@@ -228,6 +238,7 @@ struct ImportedVideo {
     sps: Vec<u8>,
     pps: Vec<u8>,
     samples: Vec<ImportedSample>,
+    auxiliary_tracks: bool,
 }
 
 struct FrameIndex {
@@ -280,6 +291,12 @@ fn cap_imported_asset(
     if selected.len() == video.samples.len() {
         return Ok(None);
     }
+    if video.auxiliary_tracks {
+        return Err(invalid(format!(
+            "{}: over-cap video asset has auxiliary tracks",
+            metadata.name
+        )));
+    }
 
     let output_path = overlay.join("assets").join(key);
     if let Some(parent) = output_path.parent() {
@@ -327,6 +344,7 @@ fn read_imported_video(path: &Path, name: &str) -> Result<ImportedVideo, Error> 
         .values()
         .find(|track| track.kind == Some(TrackKind::Video))
         .ok_or_else(|| invalid(format!("{name}: video asset has no video track")))?;
+    let auxiliary_tracks = mp4.tracks().len() > 1;
     let StsdBoxContent::Avc1(avc1) = &track.trak(&mp4).mdia.minf.stbl.stsd.contents else {
         return Err(invalid(format!("{name}: video asset is not H.264")));
     };
@@ -373,6 +391,7 @@ fn read_imported_video(path: &Path, name: &str) -> Result<ImportedVideo, Error> 
             .map(|nal| nal.bytes.clone())
             .unwrap_or_default(),
         samples,
+        auxiliary_tracks,
     })
 }
 
@@ -1291,6 +1310,55 @@ mod tests {
         let overlay = dir.path().join("overlay");
         let error = convert(&source, &overlay, 24, |_| true).unwrap_err();
         assert!(error.to_string().contains("timestamps"), "{error}");
+        assert!(!overlay.exists());
+    }
+
+    #[test]
+    fn schematic_video_with_invalid_payload_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("db");
+        let db = create(&source, &serde_json::json!([]));
+        db.store_asset("schematics/main.kdl", b"video_stream \"broken\"\n")
+            .unwrap();
+        db.set_active_schematic("schematics/main.kdl").unwrap();
+        db.push_msg(Timestamp(1_000_000), msg_id("broken"), b"not h264")
+            .unwrap();
+        db.flush_all().unwrap();
+        drop(db);
+
+        let overlay = dir.path().join("overlay");
+        let error = convert(&source, &overlay, 24, |_| true).unwrap_err();
+        assert!(error.to_string().contains("decodable"), "{error}");
+        assert!(!overlay.exists());
+    }
+
+    #[test]
+    fn duplicate_video_asset_keys_fail_before_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("db");
+        let db = create(&source, &serde_json::json!([]));
+        let key = "videos/shared.mp4";
+        let frames = encoded_frames(4, 10.0);
+        let asset = source.join("assets").join(key);
+        std::fs::create_dir_all(asset.parent().unwrap()).unwrap();
+        write_clip(&asset, &frames, 10);
+        for name in ["first", "second"] {
+            write_frame_index(
+                &db,
+                name,
+                key.into(),
+                (0..frames.len())
+                    .map(|index| (Timestamp(index as i64 * 100_000), index as i64))
+                    .chain([(Timestamp(400_000), -1)]),
+            )
+            .unwrap();
+        }
+        db.flush_all().unwrap();
+        drop(db);
+
+        let overlay = dir.path().join("overlay");
+        let error = convert(&source, &overlay, 5, |_| true).unwrap_err();
+        assert!(error.to_string().contains("share video asset"), "{error}");
         assert!(!overlay.exists());
     }
 }
