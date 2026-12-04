@@ -87,7 +87,9 @@ pub fn convert(
             let mut asset_keys = HashMap::new();
             for metadata in &assets {
                 let key = metadata.video_asset().expect("video.asset was filtered");
-                if let Some(owner) = asset_keys.insert(key.to_owned(), metadata.name.clone()) {
+                if let Some(owner) =
+                    asset_keys.insert(key.to_ascii_lowercase(), metadata.name.clone())
+                {
                     return Err(invalid(format!(
                         "{} and {} share video asset {key}",
                         owner, metadata.name
@@ -1342,11 +1344,14 @@ mod tests {
         let asset = source.join("assets").join(key);
         std::fs::create_dir_all(asset.parent().unwrap()).unwrap();
         write_clip(&asset, &frames, 10);
-        for name in ["first", "second"] {
+        for (name, asset_key) in [
+            ("first", key.to_string()),
+            ("second", "videos/SHARED.mp4".to_string()),
+        ] {
             write_frame_index(
                 &db,
                 name,
-                key.into(),
+                asset_key,
                 (0..frames.len())
                     .map(|index| (Timestamp(index as i64 * 100_000), index as i64))
                     .chain([(Timestamp(400_000), -1)]),
