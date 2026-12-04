@@ -114,8 +114,11 @@ impl Decoder {
 
     /// The decoder must reset or receive a keyframe before accepting deltas.
     pub fn needs_keyframe(&self) -> bool {
-        let inner = self.inner.borrow();
-        inner.needs_keyframe || inner.error.is_some()
+        self.inner.borrow().needs_keyframe
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.inner.borrow().error.is_some()
     }
 
     pub fn decode_queue_size(&self) -> u32 {

@@ -1311,7 +1311,7 @@ enum WasmSeekDecision {
     /// A seek is in flight and still inside [`SEEK_TIMEOUT_SECS`].
     Wait,
     /// Decode from the keyframe at or before the playhead.
-    /// `stale` means the previous seek timed out.
+    /// `stale` means the previous seek timed out or the decoder failed.
     Seek {
         stale: bool,
     },
@@ -1328,6 +1328,7 @@ struct WasmSeekQuery {
     /// Seconds since the in-flight seek was sent. `None` when nothing is in flight.
     seek_age_secs: Option<f32>,
     seeking: bool,
+    decoder_failed: bool,
     needs_keyframe: bool,
     /// Sample the playhead maps to: newest raw at or before it, or the first
     /// keyframe after it.
@@ -1387,18 +1388,21 @@ fn wasm_seek_decision(query: &WasmSeekQuery) -> WasmSeekDecision {
         });
 
     let wants_seek = query.can_seek
-        && !at_playhead
-        && (seek_stale
-            || (!wanted_buffered
-                && !already_sought
-                && (query.needs_keyframe || !can_feed_forward || !decoder_near)));
+        && (query.decoder_failed
+            || (!at_playhead
+                && (seek_stale
+                    || (!wanted_buffered
+                        && !already_sought
+                        && (query.needs_keyframe || !can_feed_forward || !decoder_near)))));
     if !wants_seek {
         return WasmSeekDecision::Idle;
     }
-    if query.seeking && !seek_stale {
+    if query.seeking && !seek_stale && !query.decoder_failed {
         return WasmSeekDecision::Wait;
     }
-    WasmSeekDecision::Seek { stale: seek_stale }
+    WasmSeekDecision::Seek {
+        stale: seek_stale || query.decoder_failed,
+    }
 }
 
 /// Samples to submit, and the sample that should appear.
@@ -1504,6 +1508,7 @@ fn drive_webcodecs(
         last_presented_us: wc.last_presented,
         seek_age_secs,
         seeking: decoder_seeking,
+        decoder_failed: wc.has_decoder_error(),
         needs_keyframe: wc.needs_keyframe(),
         wanted_us: wanted.map(|ts| ts.0),
         wanted_buffered: wanted.is_some_and(|wanted| wc.has_buffered_pts(wanted.0)),
@@ -2400,6 +2405,7 @@ mod tests {
             last_presented_us: None,
             seek_age_secs: None,
             seeking: false,
+            decoder_failed: false,
             needs_keyframe: false,
             wanted_us: None,
             wanted_buffered: false,
@@ -2451,6 +2457,22 @@ mod tests {
             decoder_cursor_us: Some(playhead - 50_000),
             seeking: true,
             seek_age_secs: Some(SEEK_TIMEOUT_SECS),
+            ..seek_query()
+        });
+        assert_eq!(decision, WasmSeekDecision::Seek { stale: true });
+    }
+
+    #[test]
+    fn decoder_error_restarts_an_in_flight_seek_at_the_playhead() {
+        let playhead = 5_000_000;
+        let decision = wasm_seek_decision(&WasmSeekQuery {
+            current_us: playhead,
+            decoder_cursor_us: Some(playhead),
+            last_presented_us: Some(playhead),
+            wanted_us: Some(playhead),
+            seek_wanted_us: Some(playhead),
+            seeking: true,
+            decoder_failed: true,
             ..seek_query()
         });
         assert_eq!(decision, WasmSeekDecision::Seek { stale: true });
