@@ -123,6 +123,11 @@ impl Decoder {
         self.inner.borrow().open
     }
 
+    pub fn has_buffered_pts(&self, pts_us: i64) -> bool {
+        let inner = self.inner.borrow();
+        inner.submitted.contains(&pts_us) || inner.queue.iter().any(|frame| frame.pts_us == pts_us)
+    }
+
     pub fn decoded(&self) -> u64 {
         self.inner.borrow().decoded
     }

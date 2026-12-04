@@ -220,6 +220,15 @@ impl VideoStream {
         with_slot(self.id, |slot| slot.seek.is_some()).unwrap_or(false)
     }
 
+    pub fn has_buffered_pts(&self, pts_us: i64) -> bool {
+        with_slot(self.id, |slot| {
+            slot.decoder
+                .as_ref()
+                .is_some_and(|decoder| decoder.has_buffered_pts(pts_us))
+        })
+        .unwrap_or(false)
+    }
+
     /// `flush` ran, so the next sample has to be a keyframe.
     pub fn needs_keyframe(&self) -> bool {
         with_slot(self.id, |slot| {
