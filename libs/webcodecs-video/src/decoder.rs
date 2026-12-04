@@ -106,14 +106,16 @@ impl Decoder {
         self.height = height;
     }
 
-    /// Safari rejects `decode()` while `flush()` is unresolved.
+    /// Decode submissions stop while a flush or reset-worthy error is pending.
     pub fn is_blocked(&self) -> bool {
-        self.inner.borrow().flush_inflight != 0
+        let inner = self.inner.borrow();
+        inner.flush_inflight != 0 || inner.error.is_some()
     }
 
-    /// `flush()` leaves the decoder configured, and the next chunk must be a keyframe.
+    /// The decoder must reset or receive a keyframe before accepting deltas.
     pub fn needs_keyframe(&self) -> bool {
-        self.inner.borrow().needs_keyframe
+        let inner = self.inner.borrow();
+        inner.needs_keyframe || inner.error.is_some()
     }
 
     pub fn decode_queue_size(&self) -> u32 {
