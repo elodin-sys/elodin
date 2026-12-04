@@ -1379,6 +1379,7 @@ fn wasm_seek_decision(query: &WasmSeekQuery) -> WasmSeekDecision {
     });
     let wanted_buffered = query.exact_sample
         && query.wanted_buffered
+        && !query.needs_keyframe
         && query.wanted_us.is_some_and(|wanted| {
             query
                 .last_presented_us
@@ -2609,6 +2610,18 @@ mod tests {
             ..seek_query()
         });
         assert_eq!(rewind, WasmSeekDecision::Seek { stale: false });
+
+        let needs_keyframe = wasm_seek_decision(&WasmSeekQuery {
+            current_us: wanted,
+            decoder_cursor_us: Some(wanted + 128_000),
+            last_presented_us: Some(wanted - 16_000),
+            wanted_us: Some(wanted),
+            wanted_buffered: true,
+            needs_keyframe: true,
+            exact_sample: true,
+            ..seek_query()
+        });
+        assert_eq!(needs_keyframe, WasmSeekDecision::Seek { stale: false });
     }
 
     #[test]
