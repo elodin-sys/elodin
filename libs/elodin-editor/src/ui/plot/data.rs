@@ -3638,12 +3638,14 @@ mod tests {
             rotate: (0.0, 0.0, 0.0),
             animations: vec![
                 JointAnimation {
+                    interpolation: Default::default(),
                     joint_name: "Root.Fin_3".into(),
                     eql_expr:
                         "(0, CANOPENMOTORMESSAGE3.ACTUAL_POSITION.cast(f32)/1000.0 - 22.0, 0)"
                             .into(),
                 },
                 JointAnimation {
+                    interpolation: Default::default(),
                     joint_name: "FinGhost_0".into(),
                     eql_expr: "(0, CONTROLMESSAGE.FIN_DEFLECTION_DEG[0], 0)".into(),
                 },

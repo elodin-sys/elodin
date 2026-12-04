@@ -48,6 +48,7 @@ pub use impeller_wkt::{ComponentPart, ComponentPath};
 
 pub use address;
 pub use url;
+pub mod interpolation;
 pub mod playback;
 pub mod prefetch;
 pub mod replay;

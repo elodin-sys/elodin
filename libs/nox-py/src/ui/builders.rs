@@ -1202,10 +1202,24 @@ fn ellipsoid(
 }
 
 #[pyfunction]
-#[pyo3(signature = (joint, rotation_vector))]
-fn joint(joint: &str, rotation_vector: &Bound<'_, PyAny>) -> PyResult<PyJoint> {
+#[pyo3(signature = (joint, rotation_vector, *, interpolation="linear"))]
+fn joint(
+    joint: &str,
+    rotation_vector: &Bound<'_, PyAny>,
+    interpolation: &str,
+) -> PyResult<PyJoint> {
+    let interpolation = match interpolation {
+        "linear" => JointInterpolation::Linear,
+        "step" => JointInterpolation::Step,
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "interpolation must be 'linear' or 'step'",
+            ));
+        }
+    };
     Ok(PyJoint {
         inner: JointAnimation {
+            interpolation,
             joint_name: joint.to_string(),
             eql_expr: extract_eql(rotation_vector)?,
         },
