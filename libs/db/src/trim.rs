@@ -98,8 +98,14 @@ pub fn run(
     }
     let recording_start = resolved_start.start;
     let recording_end = info.time_range.map_or(i64::MAX, |(_, end)| end);
-    let abs_start = from_start.map(|s| recording_start.saturating_add(s));
-    let abs_end = from_end.map(|e| recording_end.saturating_sub(e));
+    // A zero trim amount is an explicit no-op for that bound and must not drop
+    // samples earlier than `recording_start` (such as timestamp-0 init entries).
+    let abs_start = from_start
+        .filter(|&s| s > 0)
+        .map(|s| recording_start.saturating_add(s));
+    let abs_end = from_end
+        .filter(|&e| e > 0)
+        .map(|e| recording_end.saturating_sub(e));
 
     let kept_range = info.time_range.map(|(ds, de)| {
         let kept_start = abs_start.map_or(ds, |s| s.max(ds));
@@ -328,8 +334,8 @@ fn resolve_recording_start(config: &DbConfig, info: &TrimInfo) -> ResolvedStart 
         },
         Some(cfg) if cfg > data_start => {
             // When the only observed start is 0 (init-message sentinel), match DB::open_with
-            // by keeping a configured start that lies within [0, data_end].
-            if data_start == 0 && !info.has_nonzero_data_start && cfg <= data_end {
+            // by keeping a configured start strictly before `data_end` (equal is degenerate).
+            if data_start == 0 && !info.has_nonzero_data_start && cfg < data_end {
                 ResolvedStart {
                     start: cfg,
                     warning: None,
@@ -2060,7 +2066,7 @@ mod tests {
 
         // Trimming from end alone must not overwrite db_state time.start_timestamp with 0.
         run(
-            db_path,
+            db_path.clone(),
             None,
             Some(60_000_000),
             Some(trimmed_end.clone()),
@@ -2071,6 +2077,69 @@ mod tests {
 
         let end_config = DbConfig::read(trimmed_end.join("db_state")).unwrap();
         assert_eq!(end_config.time_start_timestamp_micros(), Some(base));
+
+        // --from-start 0 must keep every sample, including timestamp-0 init data.
+        let trimmed_zero = temp.path().join("trimmed_zero");
+        run(
+            db_path,
+            Some(0),
+            None,
+            Some(trimmed_zero.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let init_id = ComponentId::new("init.sentinel");
+        let (_init_start, init_ts) =
+            read_index_file(&trimmed_zero.join(init_id.to_string()).join("index"));
+        assert_eq!(init_ts, vec![0]);
+        let msg_ts = read_msg_timestamps(&trimmed_zero.join("msgs/7/timestamps")).unwrap();
+        assert_eq!(msg_ts, vec![0]);
+        let (_imu_start, imu_ts) =
+            read_index_file(&trimmed_zero.join(imu_id.to_string()).join("index"));
+        assert_eq!(imu_ts, samples);
+    }
+
+    #[test]
+    fn test_trim_zero_based_recording_with_start_at_data_end() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("telemetry");
+        let output_path = temp.path().join("trimmed");
+
+        let samples = [0, 1_000_000, 2_000_000, 3_000_000];
+        create_test_db(&db_path, &[("sim.pos", 0, &samples)]).unwrap();
+
+        // Degenerate db_state where time.start_timestamp equals the last sample.
+        let mut config = DbConfig::read(db_path.join("db_state")).unwrap();
+        config.set_time_start_timestamp_micros(3_000_000);
+        config.write(db_path.join("db_state")).unwrap();
+
+        let info = analyze_database(&db_path).unwrap();
+        let resolved = resolve_recording_start(&config, &info);
+        assert_eq!(resolved.start, 0);
+        assert_eq!(
+            resolved.warning,
+            Some(StartOriginWarning::AfterDataStart {
+                configured: 3_000_000,
+                data_start: 0,
+            })
+        );
+
+        run(
+            db_path,
+            Some(1_000_000),
+            None,
+            Some(output_path.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let comp_id = ComponentId::new("sim.pos");
+        let (_start_ts, timestamps) =
+            read_index_file(&output_path.join(comp_id.to_string()).join("index"));
+        assert_eq!(timestamps, vec![1_000_000, 2_000_000, 3_000_000]);
     }
 
     #[cfg(unix)]
