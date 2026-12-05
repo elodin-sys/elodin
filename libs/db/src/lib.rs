@@ -90,6 +90,7 @@ pub mod prune;
 pub mod query;
 pub mod time_align;
 pub(crate) mod time_series;
+pub mod time_shift;
 pub mod trim;
 pub mod truncate;
 pub mod utils;

@@ -51,6 +51,11 @@ enum Commands {
         about = "Align component timestamps to a target timestamp"
     )]
     TimeAlign(TimeAlignArgs),
+    #[command(
+        name = "time-shift",
+        about = "Add one timestamp offset to every selected component"
+    )]
+    TimeShift(TimeShiftArgs),
     #[command(about = "Drop (delete) components from a database")]
     Drop(DropArgs),
     #[command(about = "Display information about a database")]
@@ -223,6 +228,34 @@ struct TimeAlignArgs {
     all: bool,
     #[clap(long, help = "Specific component name to align")]
     component: Option<String>,
+    #[clap(long, help = "Show what would be changed without modifying")]
+    dry_run: bool,
+    #[clap(long, short, help = "Skip confirmation prompt")]
+    yes: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+struct TimeShiftArgs {
+    #[clap(help = "Path to the database directory. Stop the database first")]
+    path: PathBuf,
+    #[clap(
+        long,
+        value_name = "DURATION",
+        value_parser = clap::value_parser!(elodin_db::query::RowDescription),
+        allow_negative_numbers = true,
+        allow_hyphen_values = true,
+        help = "Offset added to every selected timestamp, e.g. -310454165us, -5s, 1500ms (a bare number is microseconds)"
+    )]
+    offset: elodin_db::query::RowDescription,
+    #[clap(
+        long,
+        help = "Glob pattern (* and ?) matched against component names (e.g., 'vehicle_19.*')"
+    )]
+    pattern: Option<String>,
+    #[clap(long, help = "Exact component name to shift")]
+    component: Option<String>,
+    #[clap(long, help = "Shift every component that has samples")]
+    all: bool,
     #[clap(long, help = "Show what would be changed without modifying")]
     dry_run: bool,
     #[clap(long, short, help = "Skip confirmation prompt")]
@@ -788,6 +821,35 @@ async fn main() -> miette::Result<()> {
             yes,
         }) => elodin_db::time_align::run(path, timestamp, all, component, dry_run, yes)
             .into_diagnostic(),
+        Commands::TimeShift(TimeShiftArgs {
+            path,
+            offset,
+            pattern,
+            component,
+            all,
+            dry_run,
+            yes,
+        }) => {
+            let mode_count = [pattern.is_some(), component.is_some(), all]
+                .into_iter()
+                .filter(|set| *set)
+                .count();
+            if mode_count != 1 {
+                return Err(miette::miette!(
+                    "Must specify exactly one of --pattern, --component, or --all"
+                ));
+            }
+            elodin_db::time_shift::run(
+                path,
+                elodin_db::utils::offset_micros(&offset),
+                pattern,
+                component,
+                all,
+                dry_run,
+                yes,
+            )
+            .into_diagnostic()
+        }
         Commands::Drop(DropArgs {
             path,
             component,
