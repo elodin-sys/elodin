@@ -687,9 +687,11 @@ fn do_trim(
 
     let effective_start = if trimmed_raw_min == i64::MAX {
         None
-    } else if keep_start == i64::MIN && recording_start <= trimmed_max {
+    } else if keep_start == i64::MIN && recording_start < trimmed_max {
         Some(recording_start)
-    } else if trimmed_nonzero_min != i64::MAX {
+    } else if trimmed_nonzero_min != i64::MAX
+        && (trimmed_nonzero_min < trimmed_max || trimmed_raw_min == trimmed_nonzero_min)
+    {
         Some(trimmed_nonzero_min)
     } else {
         Some(trimmed_raw_min)
@@ -2164,7 +2166,7 @@ mod tests {
         config.write(db_path.join("db_state")).unwrap();
 
         run(
-            db_path,
+            db_path.clone(),
             Some(0),
             None,
             Some(output_path.clone()),
@@ -2186,6 +2188,25 @@ mod tests {
 
         let opened = crate::DB::open(output_path).unwrap();
         assert_eq!(opened.earliest_timestamp.latest().0, 500_000_000);
+        drop(opened);
+
+        // End-trimming so the last kept sample equals the configured origin leaves
+        // a degenerate range for DB::open_with; db_state must match the recovered start (0).
+        let collapsed_end = temp.path().join("collapsed_end");
+        run(
+            db_path,
+            None,
+            Some(387_800_000),
+            Some(collapsed_end.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let collapsed_config = DbConfig::read(collapsed_end.join("db_state")).unwrap();
+        assert_eq!(collapsed_config.time_start_timestamp_micros(), Some(0));
+        let opened_collapsed = crate::DB::open(collapsed_end).unwrap();
+        assert_eq!(opened_collapsed.earliest_timestamp.latest().0, 0);
     }
 
     #[cfg(unix)]
