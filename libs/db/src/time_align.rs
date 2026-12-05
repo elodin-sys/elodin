@@ -4,9 +4,11 @@
 //! with a user-provided target timestamp. This solves the problem where components
 //! written at the same real-world moment have different timestamp offsets.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write as IoWrite};
+use std::io::{Read, Write as IoWrite};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::utils::component_label;
 use crate::{Error, MetadataExt};
@@ -282,29 +284,177 @@ fn analyze_component(index_path: &Path) -> Result<(i64, usize), std::io::Error> 
     Ok((first_timestamp, entry_count))
 }
 
+static STAGED_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A shifted index written to a sibling temp file, ready to swap into place.
+///
+/// Removes the temporary file on drop if not committed.
+pub(crate) struct StagedTimeShift {
+    target: PathBuf,
+    tmp: PathBuf,
+    backup: PathBuf,
+    committed: bool,
+}
+
+impl Drop for StagedTimeShift {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+impl StagedTimeShift {
+    fn commit(mut self) -> Result<(), Error> {
+        fs::rename(&self.tmp, &self.target)?;
+        self.committed = true;
+        if let Some(parent) = self.target.parent() {
+            crate::sync_dir(parent)?;
+        }
+        Ok(())
+    }
+}
+
+/// Write a shifted copy of `index_path` to a sibling temp file without modifying the original.
+pub(crate) fn stage_time_shift(
+    index_path: &Path,
+    offset: i64,
+    suffix: &str,
+) -> Result<StagedTimeShift, Error> {
+    let target = fs::canonicalize(index_path)?;
+    let orig_meta = fs::metadata(&target)?;
+    if orig_meta.permissions().readonly() {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("index file is read-only: {}", target.display()),
+        )));
+    }
+    // Check OS write access (ACLs, ownership, file locks) before staging.
+    drop(OpenOptions::new().write(true).open(&target)?);
+
+    let (header, data) = shifted_index(&target, offset)?;
+
+    let parent = target.parent().ok_or_else(|| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("index path has no parent directory: {}", target.display()),
+        ))
+    })?;
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("index");
+    let pid = std::process::id();
+
+    let (mut tmp_file, tmp, backup) = loop {
+        let seq = STAGED_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!("{file_name}.{suffix}.tmp.{pid}.{seq}"));
+        let backup = parent.join(format!("{file_name}.{suffix}.bak.{pid}.{seq}"));
+        if fs::symlink_metadata(&backup).is_ok() {
+            continue;
+        }
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (file, tmp, backup),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(Error::Io(err)),
+        }
+    };
+
+    let staged = StagedTimeShift {
+        target,
+        tmp,
+        backup,
+        committed: false,
+    };
+
+    let write_result = (|| -> Result<(), Error> {
+        tmp_file.write_all(&header)?;
+        tmp_file.write_all(&data)?;
+        let written_len = (header.len() + data.len()) as u64;
+        if orig_meta.len() > written_len {
+            // Preserve sparse AppendLog headroom so reopening read-write can still append.
+            tmp_file.set_len(orig_meta.len())?;
+        }
+        tmp_file.set_permissions(orig_meta.permissions())?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    write_result?;
+
+    Ok(staged)
+}
+
+/// Swap every staged index into place, rolling back earlier swaps if any rename fails.
+pub(crate) fn commit_time_shifts(staged: Vec<StagedTimeShift>) -> Result<(), Error> {
+    let mut committed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
+
+    let rollback = |committed: Vec<(PathBuf, PathBuf)>| {
+        for (target, backup) in committed.into_iter().rev() {
+            if let Err(err) = fs::rename(&backup, &target) {
+                eprintln!(
+                    "Warning: failed to roll back {} from {}: {err}",
+                    target.display(),
+                    backup.display()
+                );
+            } else if let Some(parent) = target.parent() {
+                let _ = crate::sync_dir(parent);
+            }
+        }
+    };
+
+    for mut item in staged {
+        if let Err(err) = fs::rename(&item.target, &item.backup) {
+            rollback(committed);
+            return Err(Error::Io(err));
+        }
+        if let Err(err) = fs::rename(&item.tmp, &item.target) {
+            if let Err(restore_err) = fs::rename(&item.backup, &item.target) {
+                eprintln!(
+                    "Warning: failed to restore {} from {}: {restore_err}",
+                    item.target.display(),
+                    item.backup.display()
+                );
+            }
+            rollback(committed);
+            return Err(Error::Io(err));
+        }
+        item.committed = true;
+        committed.push((item.target.clone(), item.backup.clone()));
+    }
+
+    let mut synced_dirs = HashSet::new();
+    for (target, backup) in committed {
+        if let Err(err) = fs::remove_file(&backup) {
+            eprintln!(
+                "Warning: failed to remove backup {}: {err}",
+                backup.display()
+            );
+        }
+        if let Some(parent) = target.parent()
+            && synced_dirs.insert(parent.to_path_buf())
+            && let Err(err) = crate::sync_dir(parent)
+        {
+            eprintln!(
+                "Warning: failed to sync directory {}: {err}",
+                parent.display()
+            );
+        }
+    }
+
+    Ok(())
+}
+
 /// Add `offset` to an index file's header timestamp and every sample timestamp.
 ///
-/// The shifted bytes are computed first. A timestamp that would overflow `i64`
-/// returns an error and leaves the file unchanged.
+/// The shifted bytes are written to a sibling temp file and renamed into place,
+/// so overflow or write failures leave the original file unchanged.
 pub(crate) fn apply_time_shift(index_path: &Path, offset: i64) -> Result<(), Error> {
     if offset == 0 {
         return Ok(());
     }
 
-    let (header, data) = shifted_index(index_path, offset)?;
-
-    let mut file = OpenOptions::new().write(true).open(index_path)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(&header)?;
-    file.write_all(&data)?;
-    file.sync_all()?;
-
-    // Sync parent directory
-    if let Some(parent) = index_path.parent() {
-        crate::sync_dir(parent)?;
-    }
-
-    Ok(())
+    stage_time_shift(index_path, offset, "time-align")?.commit()
 }
 
 /// Returns an error if adding `offset` to any timestamp in the index would overflow.
@@ -733,5 +883,62 @@ mod tests {
             read_index_file(&db_path.join(comp1_id.to_string()).join("index"));
         assert_eq!(start_ts, 10_000_000);
         assert_eq!(timestamps, vec![10_000_000, 20_000_000, 30_000_000]);
+    }
+
+    #[test]
+    fn test_apply_time_shift_preserves_sparse_len_and_cleans_temp_files() {
+        let temp = TempDir::new().unwrap();
+        let index_path = temp.path().join("index");
+
+        create_index_file(&index_path, 1_000, &[1_000, 2_000]);
+        let sparse_len = 1024 * 1024;
+        OpenOptions::new()
+            .write(true)
+            .open(&index_path)
+            .unwrap()
+            .set_len(sparse_len)
+            .unwrap();
+
+        apply_time_shift(&index_path, 500).unwrap();
+
+        let (start_ts, timestamps) = read_index_file(&index_path);
+        assert_eq!(start_ts, 1_500);
+        assert_eq!(timestamps, vec![1_500, 2_500]);
+        assert_eq!(fs::metadata(&index_path).unwrap().len(), sparse_len);
+
+        let entries: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["index"]);
+    }
+
+    #[test]
+    fn test_commit_time_shifts_rolls_back_earlier_files_on_failure() {
+        let temp = TempDir::new().unwrap();
+        let dir_a = temp.path().join("a");
+        let dir_b = temp.path().join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let index_a = dir_a.join("index");
+        let index_b = dir_b.join("index");
+        create_index_file(&index_a, 1_000, &[1_000, 2_000]);
+        create_index_file(&index_b, 3_000, &[3_000, 4_000]);
+
+        let orig_a = fs::read(&index_a).unwrap();
+        let orig_b = fs::read(&index_b).unwrap();
+
+        let staged_a = stage_time_shift(&index_a, 500, "time-shift").unwrap();
+        let staged_b = stage_time_shift(&index_b, 500, "time-shift").unwrap();
+        // Force the second rename (tmp -> target) to fail after `a` is swapped.
+        fs::remove_file(&staged_b.tmp).unwrap();
+
+        assert!(commit_time_shifts(vec![staged_a, staged_b]).is_err());
+
+        assert_eq!(fs::read(&index_a).unwrap(), orig_a);
+        assert_eq!(fs::read(&index_b).unwrap(), orig_b);
+        assert_eq!(fs::read_dir(&dir_a).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&dir_b).unwrap().count(), 1);
     }
 }

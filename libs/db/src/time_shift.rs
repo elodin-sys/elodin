@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use impeller_wkt::ComponentMetadata;
 
-use crate::time_align::{apply_time_shift, check_time_shift};
+use crate::time_align::{check_time_shift, commit_time_shifts, stage_time_shift};
 use crate::utils::component_label;
 use crate::{Error, MetadataExt};
 
@@ -73,12 +73,8 @@ pub fn run(
     }
 
     for component in &components {
-        check_time_shift(&component.path.join("index"), offset).map_err(|err| {
-            Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{}: {err}", component.name),
-            ))
-        })?;
+        check_time_shift(&component.path.join("index"), offset)
+            .map_err(|err| with_component_context(&component.name, err))?;
     }
 
     println!("Offset: {offset} us");
@@ -121,8 +117,17 @@ pub fn run(
     }
 
     println!("Shifting components...");
+    if offset != 0 {
+        let mut staged = Vec::with_capacity(components.len());
+        for component in &components {
+            staged.push(
+                stage_time_shift(&component.path.join("index"), offset, "time-shift")
+                    .map_err(|err| with_component_context(&component.name, err))?,
+            );
+        }
+        commit_time_shifts(staged)?;
+    }
     for component in &components {
-        apply_time_shift(&component.path.join("index"), offset)?;
         println!(
             "  Shifted: {} ({} samples)",
             component.name, component.count
@@ -152,11 +157,11 @@ fn collect_components(
             continue;
         }
         let dir_name = path.file_name().unwrap().to_string_lossy();
-        if dir_name == "msgs" || dir_name == "db_state" || dir_name == "schematic" {
+        if dir_name.parse::<u64>().is_err() {
             continue;
         }
         let index_path = path.join("index");
-        if !index_path.exists() {
+        if !index_path.is_file() {
             continue;
         }
 
@@ -237,6 +242,16 @@ fn invalid_input(message: &str) -> Error {
         std::io::ErrorKind::InvalidInput,
         message,
     ))
+}
+
+fn with_component_context(name: &str, err: Error) -> Error {
+    match err {
+        Error::Io(io_err) => Error::Io(std::io::Error::new(
+            io_err.kind(),
+            format!("{name}: {io_err}"),
+        )),
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -435,5 +450,180 @@ mod tests {
             fs::read(component_dir(&db, "vehicle_19.late").join("index")).unwrap(),
             late
         );
+    }
+
+    #[test]
+    fn partial_write_failure_leaves_all_components_unchanged_for_safe_retry() {
+        let temp = TempDir::new().unwrap();
+        let db = temp.path().join("db");
+        create_db(
+            &db,
+            &[
+                ("vehicle_19.a", 1_000, &[1_000, 1_500], &[1, 2]),
+                ("vehicle_19.b", 4_000, &[4_000, 4_500], &[3, 4]),
+            ],
+        )
+        .unwrap();
+
+        let dir_a = component_dir(&db, "vehicle_19.a");
+        let dir_b = component_dir(&db, "vehicle_19.b");
+        let index_a = dir_a.join("index");
+        let index_b = dir_b.join("index");
+        let orig_a = fs::read(&index_a).unwrap();
+        let orig_b = fs::read(&index_b).unwrap();
+
+        let orig_perms = fs::metadata(&index_b).unwrap().permissions();
+        let mut readonly = orig_perms.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&index_b, readonly).unwrap();
+
+        let offset = -310i64;
+        let err = run(
+            db.clone(),
+            offset,
+            Some("vehicle_19.*".into()),
+            None,
+            false,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("vehicle_19.b"));
+
+        // Neither component was shifted and no staging files were left behind.
+        assert_eq!(fs::read(&index_a).unwrap(), orig_a);
+        assert_eq!(fs::read(&index_b).unwrap(), orig_b);
+        for dir in [&dir_a, &dir_b] {
+            let leftover: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains("time-shift"))
+                .collect();
+            assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+        }
+
+        // Retrying after fixing permissions applies `offset` exactly once to both.
+        fs::set_permissions(&index_b, orig_perms).unwrap();
+        run(
+            db.clone(),
+            offset,
+            Some("vehicle_19.*".into()),
+            None,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_index(&index_a),
+            (1_000 + offset, vec![1_000 + offset, 1_500 + offset])
+        );
+        assert_eq!(
+            read_index(&index_b),
+            (4_000 + offset, vec![4_000 + offset, 4_500 + offset])
+        );
+    }
+
+    #[test]
+    fn compatible_with_trim_and_auxiliary_directories() {
+        let temp = TempDir::new().unwrap();
+        let db = temp.path().join("db");
+        let trimmed = temp.path().join("trimmed");
+
+        let payload_two_f64 = [0u8; 16];
+        create_db(
+            &db,
+            &[
+                (
+                    "vehicle_19.imu",
+                    1_000_000,
+                    &[1_000_000, 2_000_000],
+                    &payload_two_f64,
+                ),
+                (
+                    "vehicle_17.imu",
+                    1_000_000,
+                    &[1_000_000, 2_000_000],
+                    &payload_two_f64,
+                ),
+            ],
+        )
+        .unwrap();
+
+        let schema_f64 = [10u8, 0, 0, 0, 0, 0, 0, 0, 0];
+        for name in ["vehicle_19.imu", "vehicle_17.imu"] {
+            fs::write(component_dir(&db, name).join("schema"), schema_f64).unwrap();
+        }
+        let mut config = DbConfig::read(db.join("db_state")).unwrap();
+        config.set_time_start_timestamp_micros(1_000_000);
+        config.write(db.join("db_state")).unwrap();
+
+        // Populate auxiliary directories preserved by `trim` (including a non-component `index`).
+        fs::create_dir_all(db.join("assets/videos")).unwrap();
+        fs::write(db.join("assets/videos/flight.mp4"), b"mp4-bytes").unwrap();
+        fs::create_dir_all(db.join("simulation_source")).unwrap();
+        fs::write(db.join("simulation_source/index"), b"not-an-append-log").unwrap();
+        fs::create_dir_all(db.join("follow_messages")).unwrap();
+        fs::write(db.join("follow_messages/log.bin"), b"follow").unwrap();
+        let entity_dir = db.join(ComponentId::new("vehicle_19").to_string());
+        fs::create_dir_all(&entity_dir).unwrap();
+        ComponentMetadata {
+            component_id: ComponentId::new("vehicle_19"),
+            name: "vehicle_19".to_string(),
+            metadata: HashMap::new(),
+        }
+        .write(entity_dir.join("metadata"))
+        .unwrap();
+
+        // Shift vehicle_19 earlier than db_state's time.start_timestamp, then trim --from-start 0.
+        run(
+            db.clone(),
+            -500_000,
+            Some("vehicle_19.*".into()),
+            None,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+
+        crate::trim::run(db, Some(0), None, Some(trimmed.clone()), false, true).unwrap();
+
+        assert_eq!(
+            read_index(&component_dir(&trimmed, "vehicle_19.imu").join("index")),
+            (500_000, vec![500_000, 1_500_000])
+        );
+        assert_eq!(
+            read_index(&component_dir(&trimmed, "vehicle_17.imu").join("index")),
+            (1_000_000, vec![1_000_000, 2_000_000])
+        );
+        assert_eq!(
+            DbConfig::read(trimmed.join("db_state"))
+                .unwrap()
+                .time_start_timestamp_micros(),
+            Some(500_000)
+        );
+        assert_eq!(
+            fs::read(trimmed.join("assets/videos/flight.mp4")).unwrap(),
+            b"mp4-bytes"
+        );
+        assert_eq!(
+            fs::read(trimmed.join("simulation_source/index")).unwrap(),
+            b"not-an-append-log"
+        );
+
+        let opened = crate::DB::open(trimmed.clone()).unwrap();
+        assert_eq!(opened.earliest_timestamp.latest().0, 500_000);
+        drop(opened);
+
+        // Shift the trimmed database forward and verify it still reopens cleanly.
+        run(trimmed.clone(), 100_000, None, None, true, false, true).unwrap();
+        assert_eq!(
+            read_index(&component_dir(&trimmed, "vehicle_19.imu").join("index")),
+            (600_000, vec![600_000, 1_600_000])
+        );
+        let reopened = crate::DB::open(trimmed).unwrap();
+        assert_eq!(reopened.last_updated.latest().0, 2_100_000);
     }
 }
