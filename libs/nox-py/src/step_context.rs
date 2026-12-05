@@ -527,6 +527,7 @@ pub(crate) mod video_fixture {
             Some("cam".to_string()),
             None,
             None,
+            None,
         )
         .expect("import");
         ImportedClip {

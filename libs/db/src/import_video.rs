@@ -1,12 +1,14 @@
 //! Import an MP4 as a database asset plus a frame-index time series.
 //!
-//! The file is copied unchanged to `assets/videos/<name>.mp4`. Component
-//! `<name>` stores one `i64` sample index per frame, then a `-1` sample at the
-//! end of the last frame. `video.asset` metadata points at the asset key.
+//! The file is copied to `assets/videos/<name>.mp4`, optionally after
+//! re-encoding. Component `<name>` stores one `i64` sample index per frame,
+//! then a `-1` sample at the end of the last frame. `video.asset` metadata
+//! points at the asset key.
 
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use impeller::types::{ComponentId, PrimType, Timestamp};
 use impeller_wkt::{ComponentMetadata, SensorCameraConfig, VIDEO_ASSET_METADATA_KEY};
@@ -20,6 +22,69 @@ const FASTSTART: &str = "remux it with: ffmpeg -i in.mp4 -c copy -movflags +fast
 
 fn invalid_input(message: impl Into<String>) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidInput, message.into()))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReencodeOptions {
+    pub fps: Option<f64>,
+}
+
+struct TemporaryVideo(PathBuf);
+
+impl Drop for TemporaryVideo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn reencode(video: &Path, fps: Option<f64>) -> Result<TemporaryVideo, Error> {
+    if fps.is_some_and(|fps| !fps.is_finite() || fps <= 0.0) {
+        return Err(invalid_input("fps must be a positive finite number"));
+    }
+
+    let output = std::env::temp_dir().join(format!(
+        "elodin-import-video-{}-{}.mp4",
+        std::process::id(),
+        fastrand::u64(..)
+    ));
+    let temporary = TemporaryVideo(output);
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(video)
+        .args([
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-g",
+            "30",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            "-movflags",
+            "+faststart",
+        ]);
+    if let Some(fps) = fps {
+        command.args(["-vf", &format!("fps={fps}")]);
+    }
+    let result = command.arg(&temporary.0).output().map_err(|err| {
+        Error::Io(io::Error::new(
+            err.kind(),
+            format!("failed to run ffmpeg: {err}"),
+        ))
+    })?;
+    if !result.status.success() {
+        let details = String::from_utf8_lossy(&result.stderr);
+        return Err(invalid_input(format!(
+            "ffmpeg failed with {}: {}",
+            result.status,
+            details.trim()
+        )));
+    }
+    Ok(temporary)
 }
 
 /// Deletes what an unfinished import wrote so the same import can be retried.
@@ -55,6 +120,7 @@ pub fn run(
     name: Option<String>,
     offset: Option<i64>,
     start_timestamp: Option<i64>,
+    reencode_options: Option<ReencodeOptions>,
 ) -> Result<(), Error> {
     let source = video.display().to_string();
     let name = match name {
@@ -84,9 +150,15 @@ pub fn run(
         ));
     }
 
-    let file_len = std::fs::metadata(&video)?.len();
+    let reencoded = reencode_options
+        .map(|options| reencode(&video, options.fps))
+        .transpose()?;
+    let video_to_import = reencoded
+        .as_ref()
+        .map_or(video.as_path(), |video| video.0.as_path());
+    let file_len = std::fs::metadata(video_to_import)?.len();
     let mp4 = Mp4::read(
-        std::io::BufReader::new(std::fs::File::open(&video)?),
+        std::io::BufReader::new(std::fs::File::open(video_to_import)?),
         file_len,
     )
     .map_err(|err| invalid_input(format!("{source}: {err}")))?;
@@ -201,7 +273,7 @@ pub fn run(
         std::fs::create_dir_all(parent)?;
     }
     let temporary = asset_path.with_extension("elodin-upload");
-    copy_file_native(&video, &temporary)?;
+    copy_file_native(video_to_import, &temporary)?;
     if let Err(err) = std::fs::rename(&temporary, &asset_path) {
         let _ = std::fs::remove_file(&temporary);
         return Err(Error::Io(err));

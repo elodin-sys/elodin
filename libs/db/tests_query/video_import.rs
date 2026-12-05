@@ -124,8 +124,15 @@ fn imported_video_is_an_asset_indexed_by_frame() {
     let start = 50_000_000;
     let offset = 5_000_000;
     new_db(&db_path, start);
-    elodin_db::import_video::run(db_path.clone(), clip.clone(), None, Some(offset), None)
-        .expect("import_video");
+    elodin_db::import_video::run(
+        db_path.clone(),
+        clip.clone(),
+        None,
+        Some(offset),
+        None,
+        None,
+    )
+    .expect("import_video");
 
     let asset = db_path.join("assets/videos").join(format!("{NAME}.mp4"));
     assert_eq!(std::fs::read(&asset).expect("asset"), clip_bytes);
@@ -197,6 +204,69 @@ fn imported_video_is_an_asset_indexed_by_frame() {
 }
 
 #[test]
+fn fps_reencodes_at_the_requested_rate() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let clip = tempdir.path().join(format!("{NAME}.mp4"));
+    let db_path = tempdir.path().join("db");
+    write_clip(&clip);
+    new_db(&db_path, 1_000_000);
+
+    elodin_db::import_video::run(
+        db_path.clone(),
+        clip,
+        None,
+        None,
+        None,
+        Some(elodin_db::import_video::ReencodeOptions { fps: Some(16.0) }),
+    )
+    .expect("re-encode at 16 fps");
+
+    let db = DB::open(db_path).expect("DB::open");
+    let (timestamps, values) = index_rows(&db, NAME);
+    assert_eq!(values.last(), Some(&-1));
+    assert!(
+        values.len() < FRAMES + 1,
+        "16 fps should contain fewer frames than the 25 fps input"
+    );
+    assert!(
+        timestamps[..timestamps.len() - 1]
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] == 62_500),
+        "{timestamps:?}"
+    );
+}
+
+#[test]
+fn reencode_preserves_the_frame_rate() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let clip = tempdir.path().join(format!("{NAME}.mp4"));
+    let db_path = tempdir.path().join("db");
+    write_clip(&clip);
+    new_db(&db_path, 1_000_000);
+
+    elodin_db::import_video::run(
+        db_path.clone(),
+        clip,
+        None,
+        None,
+        None,
+        Some(elodin_db::import_video::ReencodeOptions { fps: None }),
+    )
+    .expect("re-encode");
+
+    let db = DB::open(db_path).expect("DB::open");
+    let (timestamps, values) = index_rows(&db, NAME);
+    assert_eq!(values.len(), FRAMES + 1);
+    assert_eq!(values.last(), Some(&-1));
+    assert!(
+        timestamps[..FRAMES]
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] == FRAME_US),
+        "{timestamps:?}"
+    );
+}
+
+#[test]
 fn start_timestamp_places_the_first_frame() {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let clip = tempdir.path().join(format!("{NAME}.mp4"));
@@ -205,7 +275,7 @@ fn start_timestamp_places_the_first_frame() {
     new_db(&db_path, 1_000_000);
 
     let start = 10_000_000;
-    elodin_db::import_video::run(db_path.clone(), clip, None, None, Some(start))
+    elodin_db::import_video::run(db_path.clone(), clip, None, None, Some(start), None)
         .expect("import_video");
     let db = DB::open(db_path).expect("DB::open");
     let (timestamps, values) = index_rows(&db, NAME);
@@ -238,7 +308,7 @@ fn reordered_frames_are_rejected() {
     muxer.finish().expect("finish");
 
     new_db(&db_path, 1_000_000);
-    let err = elodin_db::import_video::run(db_path.clone(), mp4_path, None, None, None)
+    let err = elodin_db::import_video::run(db_path.clone(), mp4_path, None, None, None, None)
         .expect_err("B-frames are rejected");
     assert!(err.to_string().contains("B-frames"), "{err}");
     assert_untouched(&db_path, "bframes");
@@ -275,8 +345,15 @@ fn fragmented_video_is_rejected() {
     std::fs::write(&mp4_path, mp4).expect("write mp4");
 
     new_db(&db_path, 1_000_000);
-    let err = elodin_db::import_video::run(db_path.clone(), mp4_path, None, None, Some(10_000_000))
-        .expect_err("fragmented video is rejected");
+    let err = elodin_db::import_video::run(
+        db_path.clone(),
+        mp4_path,
+        None,
+        None,
+        Some(10_000_000),
+        None,
+    )
+    .expect_err("fragmented video is rejected");
     assert!(err.to_string().contains("fragmented"), "{err}");
     assert_untouched(&db_path, NAME);
 }
@@ -305,9 +382,15 @@ fn sensor_camera_name_is_rejected() {
     db.save_db_state().expect("save_db_state");
     drop(db);
 
-    let err =
-        elodin_db::import_video::run(db_path.clone(), clip, Some(NAME.to_string()), None, None)
-            .expect_err("sensor camera name is rejected");
+    let err = elodin_db::import_video::run(
+        db_path.clone(),
+        clip,
+        Some(NAME.to_string()),
+        None,
+        None,
+        None,
+    )
+    .expect_err("sensor camera name is rejected");
     assert!(err.to_string().contains("sensor camera"), "{err}");
     assert_untouched(&db_path, NAME);
 }
@@ -337,7 +420,7 @@ fn sample_past_the_end_of_the_file_is_rejected() {
     std::fs::write(&clip, bytes).expect("write clip");
 
     new_db(&db_path, 1_000_000);
-    let err = elodin_db::import_video::run(db_path.clone(), clip, None, None, None)
+    let err = elodin_db::import_video::run(db_path.clone(), clip, None, None, None, None)
         .expect_err("a sample past the end fails the import");
     assert!(err.to_string().contains("truncated"), "{err}");
     assert_untouched(&db_path, NAME);
@@ -350,7 +433,7 @@ fn rejected_video_does_not_create_the_database() {
     let db_path = tempdir.path().join("db");
     std::fs::write(&clip, b"not an mp4").expect("write clip");
 
-    elodin_db::import_video::run(db_path.clone(), clip, None, None, Some(1_000_000))
+    elodin_db::import_video::run(db_path.clone(), clip, None, None, Some(1_000_000), None)
         .expect_err("garbage is rejected");
     assert!(!db_path.exists());
 }
@@ -366,12 +449,12 @@ fn failed_index_write_can_be_retried() {
     let blocker = db_path.join(ComponentId::new(NAME).to_string());
     std::fs::write(&blocker, b"").expect("blocker");
 
-    elodin_db::import_video::run(db_path.clone(), clip.clone(), None, None, None)
+    elodin_db::import_video::run(db_path.clone(), clip.clone(), None, None, None, None)
         .expect_err("index write fails");
     std::fs::remove_file(&blocker).expect("remove blocker");
     assert_untouched(&db_path, NAME);
 
-    elodin_db::import_video::run(db_path.clone(), clip, None, None, None).expect("retry");
+    elodin_db::import_video::run(db_path.clone(), clip, None, None, None, None).expect("retry");
     let db = DB::open(db_path).expect("DB::open");
     assert_eq!(index_rows(&db, NAME).1.len(), FRAMES + 1);
 }
@@ -474,7 +557,8 @@ fn imported_video_reads_like_a_raw_camera_message_log() {
             .expect("push frame");
         }
     }
-    elodin_db::import_video::run(db_path.clone(), clip, None, Some(offset), None).expect("import");
+    elodin_db::import_video::run(db_path.clone(), clip, None, Some(offset), None, None)
+        .expect("import");
 
     let db = DB::open(db_path).expect("DB::open");
     let (index_times, index_values) = index_rows(&db, NAME);

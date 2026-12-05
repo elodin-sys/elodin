@@ -6,6 +6,7 @@
 - **(fix)** Live message streams (Impeller, HTTP and gRPC) deliver a message pushed while they were sending the previous one. Before, about one burst in a hundred never delivered its last message until the next push.
 - **(fix)** Browser MP4 playback no longer resets the decoder for frames that WebCodecs has already buffered.
 - **(feat)** `elodin upload --fps` applies a strict video frame-rate cap (default 24) while preserving retained recording timestamps.
+- **(feat)** `elodin-db import-video --fps` re-encodes at a requested frame rate. `--reencode` normalizes the video to importable H.264 without changing its rate.
 
 ## v0.22.0
 - **(breaking)** `sensor_camera` removes `camera_model` and its Boson preset. Pass `width`, `height` and all parameters for the selected effect. LWIR also requires `ev100`. The default frame rate is 30 fps. See `examples/rc-jet/boson640p.py` for the replacement profile ([#1020](https://github.com/elodin-sys/elodin/pull/1020)).

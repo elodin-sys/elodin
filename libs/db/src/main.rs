@@ -425,6 +425,18 @@ struct ImportVideoArgs {
     video: PathBuf,
     #[clap(
         long,
+        value_name = "FPS",
+        value_parser = parse_fps,
+        help = "Re-encode the video at this frame rate before importing"
+    )]
+    fps: Option<f64>,
+    #[clap(
+        long,
+        help = "Re-encode as importable H.264 without changing the frame rate"
+    )]
+    reencode: bool,
+    #[clap(
+        long,
         help = "Component name for the video (defaults to the file stem)"
     )]
     name: Option<String>,
@@ -447,6 +459,16 @@ struct ImportVideoArgs {
         help = "Absolute timestamp of the first frame since the Unix epoch, e.g. 1764547200s or 1764547200000000us (a bare number is microseconds)"
     )]
     start_timestamp: Option<elodin_db::query::RowDescription>,
+}
+
+fn parse_fps(value: &str) -> Result<f64, String> {
+    let fps = value
+        .parse::<f64>()
+        .map_err(|_| "FPS must be a number".to_string())?;
+    if !fps.is_finite() || fps <= 0.0 {
+        return Err("FPS must be a positive finite number".to_string());
+    }
+    Ok(fps)
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -958,16 +980,21 @@ async fn main() -> miette::Result<()> {
             elodin_db::export_videos::run(args.path, args.output, args.pattern, args.fps)
                 .into_diagnostic()
         }
-        Commands::ImportVideo(args) => elodin_db::import_video::run(
-            args.path,
-            args.video,
-            args.name,
-            args.offset.as_ref().map(elodin_db::utils::offset_micros),
-            args.start_timestamp
-                .as_ref()
-                .map(elodin_db::utils::timestamp_micros),
-        )
-        .into_diagnostic(),
+        Commands::ImportVideo(args) => {
+            let reencode_options = (args.reencode || args.fps.is_some())
+                .then_some(elodin_db::import_video::ReencodeOptions { fps: args.fps });
+            elodin_db::import_video::run(
+                args.path,
+                args.video,
+                args.name,
+                args.offset.as_ref().map(elodin_db::utils::offset_micros),
+                args.start_timestamp
+                    .as_ref()
+                    .map(elodin_db::utils::timestamp_micros),
+                reencode_options,
+            )
+            .into_diagnostic()
+        }
     }
 }
 
@@ -1323,6 +1350,43 @@ mod read_only_cli_tests {
             parsed_import_timestamp("1764547200s"),
             1_764_547_200_000_000
         );
+    }
+
+    #[test]
+    fn import_video_reencode_options_parse() {
+        let cli = Cli::try_parse_from([
+            "elodin-db",
+            "import-video",
+            "/tmp/elodin-db-ts",
+            "clip.mp4",
+            "--fps",
+            "16",
+            "--reencode",
+        ])
+        .unwrap();
+        let Commands::ImportVideo(args) = cli.command else {
+            panic!("expected import-video command");
+        };
+        assert_eq!(args.fps, Some(16.0));
+        assert!(args.reencode);
+    }
+
+    #[test]
+    fn import_video_rejects_invalid_fps() {
+        for fps in ["0", "-1", "NaN", "inf"] {
+            assert!(
+                Cli::try_parse_from([
+                    "elodin-db",
+                    "import-video",
+                    "/tmp/elodin-db-ts",
+                    "clip.mp4",
+                    "--fps",
+                    fps,
+                ])
+                .is_err(),
+                "{fps}"
+            );
+        }
     }
 }
 
