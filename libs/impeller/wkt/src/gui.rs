@@ -693,7 +693,6 @@ pub enum Panel {
     SchematicTree(Option<String>),
     DataOverview(Option<String>),
     VideoStream(VideoStream),
-    SensorView(SensorView),
     LogStream(LogStream),
 }
 
@@ -719,7 +718,6 @@ impl Panel {
             Panel::SchematicTree(name) => name.as_deref().unwrap_or("Tree"),
             Panel::DataOverview(name) => name.as_deref().unwrap_or("Data Overview"),
             Panel::VideoStream(v) => v.name.as_deref().unwrap_or("Video Stream"),
-            Panel::SensorView(v) => v.name.as_deref().unwrap_or("Sensor View"),
             Panel::LogStream(l) => l.name.as_deref().unwrap_or("Log Stream"),
         }
     }
@@ -2147,15 +2145,8 @@ impl DisplayFrame {
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct VideoStream {
-    /// Message name containing H.264 video frames
-    pub msg_name: String,
-    /// Display name for the tile
-    pub name: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-pub struct SensorView {
-    /// Message name for the sensor camera frame data (e.g. "drone.scene_cam")
+    /// Message name of the frames: H.264 access units, or raw pixels when a
+    /// sensor camera with this name is registered (e.g. "drone.scene_cam")
     pub msg_name: String,
     /// Display name for the tile
     pub name: Option<String>,

@@ -45,7 +45,7 @@ fi
 
 cd "$BETAFLIGHT_DIR"
 
-# Apply the SITL lockstep event patch to the submodule (idempotent). In
+# Apply patches/ to the submodule (idempotent). sitl-lockstep-event.patch: in
 # ENABLE_SIMULATOR_GYROPID_SYNC mode it makes a fully published FDM packet the
 # trigger for one gyro/filter/PID/mixer iteration, instead of the virtual-clock
 # schedule:
@@ -59,17 +59,20 @@ cd "$BETAFLIGHT_DIR"
 #     gated at the boundary now).
 #   - platform.h: RUN_LOOP_DELAY_US becomes overridable so it can be set to 0.
 # Asynchronous SITL (lockstep disabled) is unchanged.
-LOCKSTEP_PATCH="$SCRIPT_DIR/patches/sitl-lockstep-event.patch"
-if git apply --check "$LOCKSTEP_PATCH" 2>/dev/null; then
-    git apply "$LOCKSTEP_PATCH"
-    echo "Applied SITL lockstep event patch to betaflight submodule"
-elif git apply -R --check "$LOCKSTEP_PATCH" 2>/dev/null; then
-    echo "SITL lockstep event patch already applied"
-else
-    echo "Error: $LOCKSTEP_PATCH does not apply cleanly."
-    echo "The betaflight submodule may have changed - the patch needs updating."
-    exit 1
-fi
+# sitl-uart-setup-race.patch sets TCP UARTs up under a lock, so the TCP thread's
+# dyad_update() cannot free a stream before it listens (a lost UART or crash at boot).
+for PATCH in "$SCRIPT_DIR"/patches/*.patch; do
+    if git apply --check "$PATCH" 2>/dev/null; then
+        git apply "$PATCH"
+        echo "Applied $(basename "$PATCH") to betaflight submodule"
+    elif git apply -R --check "$PATCH" 2>/dev/null; then
+        echo "$(basename "$PATCH") already applied"
+    else
+        echo "Error: $PATCH does not apply cleanly."
+        echo "The betaflight submodule may have changed - the patch needs updating."
+        exit 1
+    fi
+done
 
 # macOS compatibility: clang doesn't support -fuse-linker-plugin (GCC-specific LTO flag)
 # and some warnings need to be disabled due to compiler differences

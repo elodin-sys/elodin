@@ -126,23 +126,25 @@ pub fn msg_stream(
     msg_log: MsgLog,
     metadata: MsgMetadata,
 ) -> impl futures_lite::Stream<Item = Value> {
-    futures_lite::stream::unfold((msg_log, metadata), |(msg_log, metadata)| async move {
-        let waiter = msg_log.waiter();
-        let _ = waiter.wait().await;
-        let (_, buf) = msg_log.latest()?;
-        let json = match postcard_dyn::from_slice_dyn(&metadata.schema, &buf) {
-            Ok(v) => v,
+    let seen = msg_log.cursor();
+    futures_lite::stream::unfold(
+        (msg_log, metadata, seen),
+        |(msg_log, metadata, mut seen)| async move {
+            let (_, buf) = msg_log.next_latest(&mut seen).await;
+            let json = match postcard_dyn::from_slice_dyn(&metadata.schema, &buf) {
+                Ok(v) => v,
 
-            Err(err) => {
-                let err = ErrorResponse {
-                    description: format!("{:?}", err),
-                };
-                serde_json::to_value(&err).expect("failed to serialize error")
-            }
-        };
+                Err(err) => {
+                    let err = ErrorResponse {
+                        description: format!("{:?}", err),
+                    };
+                    serde_json::to_value(&err).expect("failed to serialize error")
+                }
+            };
 
-        Some((json, (msg_log, metadata)))
-    })
+            Some((json, (msg_log, metadata, seen)))
+        },
+    )
 }
 
 pub async fn stream(

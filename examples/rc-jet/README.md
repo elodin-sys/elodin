@@ -19,7 +19,7 @@ You fly it now, from a radio (or the keyboard), in a rotating WGS84 world
 anchored on the Mojave RC field (35.350664 N, 117.809027 W). Chase and the
 onboard views sit on the real DEM; the sibling render-server draws
 cinematic FPV (globe, atmosphere, daylight) and a Boson+ 640-style LWIR
-camera as `sensor_view` frames. The physics pad and the mesh meet at the
+camera as `video_stream` frames. The physics pad and the mesh meet at the
 same dirt.
 
 Today the model is **analysis-correlated**, not flight-validated. That is
@@ -65,7 +65,7 @@ The Python schematic (`bdx_schematic.py`) keeps editor 3D panes as normal viewpo
 (aircraft + static Mojave terrain, drone-like lighting). Cinematic Earth — globe,
 atmosphere, and the 100 klx sun — is owned by `world.sensor_camera(...,
 cinematic=True)` and rendered only in the sibling render-server. The
-`sensor_view` tile displays those DB frames; it does not load Earth in
+`video_stream` tile displays those DB frames; it does not load Earth in
 the editor.
 
 `bdx.ir_cam` emulates the customer's Boson+ 640 `22640A018-6IARX`: 640×512

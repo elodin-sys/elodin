@@ -1,10 +1,22 @@
 # Changelog
 
 ## unreleased
-- **(breaking)** Sensor-camera look values live in the simulation. `sensor_camera` drops `camera_model` and its `"boson640p"` preset, requires `width` and `height`, and defaults `fps` to `30.0`. `effect_params` must list every key of its effect: a missing, unknown, or out-of-range key raises `ValueError` naming each one. LWIR also takes the AGC readback, statistics range, span and ground-fraction settings that were built in, and requires `ev100`, now allowed without `cinematic=True`. The Boson+ 640 profile moved to `examples/rc-jet/boson640p.py`; the Falcon 9 infrared camera keeps its look.
-- **(feat)** LWIR `clutter_*` keys add world-anchored terrain temperature detail finer than the terrain texture, faded below the pixel footprint so distant ground does not shimmer. The rc-jet Boson profile is retuned with it to the reference flight's straight-down texture and tone.
-- **(fix)** LWIR cameras no longer render Bevy's deband dither, which auto AGC stretched into a fixed pattern on flat scenes.
-- **(fix)** `just install`, `run_visual_check.sh` and `run_maneuver_check.sh` use the binary cargo built when `CARGO_TARGET_DIR` is set, instead of a stale `target/release` one.
+- **(fix)** `elodin run` and `elodin editor` stop their recipes on SIGTERM and SIGHUP, as on Ctrl-C, and exit with 128 plus the signal number. Before, a SIGTERM (a canceled CI job, a closed terminal) left recipes in their own process group running.
+- **(fix)** The sensor-camera render server exits when the `elodin` process that started it dies. A render server orphaned by a killed `elodin` used to reconnect forever at full CPU.
+- **(fix)** Live message streams (Impeller, HTTP and gRPC) deliver a message pushed while they were sending the previous one. Before, about one burst in a hundred never delivered its last message until the next push.
+- **(fix)** Browser MP4 playback no longer resets the decoder for frames that WebCodecs has already buffered.
+- **(feat)** `elodin upload --fps` applies a strict video frame-rate cap (default 24) while preserving retained recording timestamps.
+
+## v0.22.0
+- **(breaking)** `sensor_camera` removes `camera_model` and its Boson preset. Pass `width`, `height` and all parameters for the selected effect. LWIR also requires `ev100`. The default frame rate is 30 fps. See `examples/rc-jet/boson640p.py` for the replacement profile ([#1020](https://github.com/elodin-sys/elodin/pull/1020)).
+- **(feat)** `video_stream` panels play live H.264, sensor-camera frames and imported MP4s. Existing `sensor_view` schematics still work. See the new `video-sources` example ([#1026](https://github.com/elodin-sys/elodin/pull/1026)).
+- **(feat)** Import H.264 MP4s with `elodin-db import-video`. `elodin upload` converts recorded camera streams to MP4, and the browser editor streams playback without a database read per frame ([#1026](https://github.com/elodin-sys/elodin/pull/1026), [#1029](https://github.com/elodin-sys/elodin/pull/1029), [#1031](https://github.com/elodin-sys/elodin/pull/1031)).
+- **(feat)** LWIR cameras render thruster plumes with a thermal profile and support finer terrain temperature detail. The RC-jet Boson profile was retuned and fixed-pattern dithering removed ([#1020](https://github.com/elodin-sys/elodin/pull/1020)).
+- **(feat)** Open or serve existing recordings with `elodin editor --read-only` or `elodin run --read-only` to prevent client writes and asset uploads ([#1021](https://github.com/elodin-sys/elodin/pull/1021)).
+- **(fix)** Fix native Falcon 9 replay and RC-jet sensor-camera timing. Correct filtering, yaw allocation and motor reaction torque in the drone example ([#1022](https://github.com/elodin-sys/elodin/pull/1022), [#1014](https://github.com/elodin-sys/elodin/pull/1014), [#1017](https://github.com/elodin-sys/elodin/pull/1017), [#1018](https://github.com/elodin-sys/elodin/pull/1018), [#1019](https://github.com/elodin-sys/elodin/pull/1019)).
+- **(feat:examples)** Add an offline gate navigator and evaluation script to the Betaflight SITL example ([#997](https://github.com/elodin-sys/elodin/pull/997)).
+- **(perf)** Reduce database log creation overhead on Linux, speeding up simulation builds on WSL2 ([#1025](https://github.com/elodin-sys/elodin/pull/1025)).
+- **(fix)** Install and visual-check scripts respect `CARGO_TARGET_DIR`. Opening a database no longer warns about empty component directories without schemas ([#1020](https://github.com/elodin-sys/elodin/pull/1020), [#1029](https://github.com/elodin-sys/elodin/pull/1029)).
 
 ## v0.21
 

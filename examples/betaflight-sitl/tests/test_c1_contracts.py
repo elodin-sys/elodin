@@ -49,7 +49,7 @@ def test_c1_schematic_has_twelve_distinct_static_bars_and_phase_rc_graphs():
     assert poses == [(*bar.quaternion_xyzw, *bar.center) for bar in course_bars(course)]
     assert kdl.count("drone.guidance_mode") == 1
     assert kdl.count("drone.rc_command") == 1
-    assert "sensor_view" not in kdl
+    assert "video_stream" not in kdl
 
 
 def test_c1_camera_plane_extends_past_last_gate_and_remains_camera_only():

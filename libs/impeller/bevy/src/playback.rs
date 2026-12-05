@@ -57,17 +57,34 @@ pub fn update(
 ) {
     cache.set_playback_budget(limits.telemetry_bytes, current);
     let center = block_start(current.0);
-    for id in series_store_backfill_candidates(&priority.high, schema) {
-        if !schema.0.contains_key(&id) {
+    let ids = series_store_backfill_candidates(&priority.high, schema);
+    // One sample at the playhead for every visible component before any
+    // component spends the in-flight budget on its neighboring blocks.
+    // Otherwise the first few series fill every slot and a video index never
+    // arrives.
+    for id in &ids {
+        if !schema.0.contains_key(id) {
             continue;
         }
-        prefetch::prefetch_hold_anchor(id, Timestamp(center), cache, prefetch, commands);
+        let at = Timestamp(center);
+        if prefetch::hold_anchor_decision(*id, at, cache, prefetch)
+            == prefetch::HoldAnchorDecision::Request
+            && !prefetch.has_capacity()
+        {
+            return;
+        }
+        prefetch::prefetch_hold_anchor(*id, at, cache, prefetch, commands);
+    }
+    for id in &ids {
+        if !schema.0.contains_key(id) {
+            continue;
+        }
         for offset in PLAYHEAD_OFFSETS {
             if !prefetch.has_capacity() {
                 return;
             }
             let start = center.saturating_add(offset.saturating_mul(BLOCK_US));
-            prefetch::request_block(id, start, cache, prefetch, commands);
+            prefetch::request_block(*id, start, cache, prefetch, commands);
         }
     }
 }

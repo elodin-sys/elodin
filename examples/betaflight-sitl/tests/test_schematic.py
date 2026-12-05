@@ -58,10 +58,10 @@ def test_camera_schematic_injects_only_the_fpv_fragments() -> None:
     disabled = _kdl("none", audit_enabled=False)
     enabled = _kdl("none", audit_enabled=False, camera_enabled=True)
 
-    assert "sensor_view drone.fpv" not in disabled
+    assert "video_stream drone.fpv" not in disabled
     assert "sensor_visible=#false" not in disabled
     assert "plane " not in disabled
-    assert "sensor_view drone.fpv" in enabled
+    assert "video_stream drone.fpv" in enabled
     assert 'name="FPV Camera"' in enabled
     assert "show_frustums" not in enabled
     assert "sensor_visible=#false" in enabled
@@ -75,7 +75,7 @@ def test_camera_schematic_injects_only_the_fpv_fragments() -> None:
 def test_camera_and_course_schematic_combine() -> None:
     schematic = _kdl("single", audit_enabled=False, camera_enabled=True)
 
-    assert "sensor_view drone.fpv" in schematic
+    assert "video_stream drone.fpv" in schematic
     assert schematic.count("box ") == 4
     assert "sensor_visible=#false" in schematic
     assert schematic.count("sensor_visible=#false") == 1
@@ -99,7 +99,7 @@ def test_b_fpv_and_e_guidance_graphs_coexist_without_duplicates(
     schematic = _kdl(course_name, audit_enabled=audit_enabled, camera_enabled=camera_enabled)
     for graph in ("drone.guidance_mode", "drone.rc_command", "drone.motor_command"):
         assert schematic.count(graph) == 1
-    assert schematic.count("sensor_view drone.fpv") == int(camera_enabled)
+    assert schematic.count("video_stream drone.fpv") == int(camera_enabled)
     assert schematic.count("sensor_visible=#false") == int(camera_enabled)
     assert schematic.count("plane ") == int(camera_enabled)
     assert schematic.count("box ") == (4 if course_name == "single" else 0)

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import betaflight_perf as perf
 
@@ -157,7 +157,7 @@ class ControlFlowTests(unittest.TestCase):
                 perf.confirmation(runner)
             self.assertEqual(runner.call_count, len(outcomes))
 
-    def test_process_failure_or_timeout_stops_without_retry_and_reaps_group(self):
+    def test_failed_or_hung_flight_is_reflown_twice_and_every_try_is_reaped(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "eeprom.bin").write_bytes(b"verified eeprom")
@@ -181,7 +181,7 @@ class ControlFlowTests(unittest.TestCase):
             }
             for index, outcome in enumerate((7, subprocess.TimeoutExpired("flight", 1))):
                 proc = Mock(pid=12345)
-                proc.wait.side_effect = [outcome, 0]
+                proc.wait.side_effect = [outcome, 0] * perf.FLIGHT_TRIES
                 with (
                     patch.object(perf.subprocess, "Popen", return_value=proc) as spawn,
                     patch.object(perf.os, "killpg") as kill,
@@ -193,7 +193,7 @@ class ControlFlowTests(unittest.TestCase):
                                 args, "candidate", attempt, index
                             )
                         )
-                    self.assertEqual(spawn.call_count, 1)
+                    self.assertEqual(spawn.call_count, 3)
                     child_env = spawn.call_args.kwargs["env"]
                     self.assertEqual(child_env["ELODIN_SIM_WARMUP_TICKS"], "100")
                     self.assertTrue(
@@ -203,7 +203,24 @@ class ControlFlowTests(unittest.TestCase):
                             if key != "ELODIN_SIM_WARMUP_TICKS"
                         )
                     )
-                    kill.assert_called_once_with(12345, signal.SIGKILL)
+                    self.assertEqual(kill.call_args_list, [call(12345, signal.SIGKILL)] * 3)
+                name = f"attempt-1-candidate-{index}"
+                for log in (name, f"{name}-try2", f"{name}-try3"):
+                    self.assertTrue((root / f"{log}.log").is_file())
+
+    def test_flight_valid_on_a_later_try_counts_and_schema_errors_are_not_reflown(self):
+        result = {"work_ns_per_cycle": 100, "achieved_rtf": 1.0}
+        outcomes = [ValueError("no C0"), subprocess.TimeoutExpired("flight", 1), result]
+        with patch.object(perf, "fly", side_effect=outcomes) as fly:
+            self.assertIs(perf.run_flight("args", "base", 2, 3), result)
+        self.assertEqual(
+            [c.args[2] for c in fly.call_args_list],
+            ["attempt-2-base-3", "attempt-2-base-3-try2", "attempt-2-base-3-try3"],
+        )
+        with patch.object(perf, "fly", side_effect=KeyError("post_step")) as fly:
+            with self.assertRaises(KeyError):
+                perf.run_flight("args", "base", 1, 1)
+        self.assertEqual(fly.call_count, 1)
 
 
 if __name__ == "__main__":

@@ -395,7 +395,6 @@ fn serialize_panel(panel: &Panel) -> KdlNode {
             node
         }
         Panel::VideoStream(video_stream) => serialize_video_stream(video_stream),
-        Panel::SensorView(sensor_view) => serialize_sensor_view(sensor_view),
         Panel::LogStream(log_stream) => serialize_log_stream(log_stream),
     }
 }
@@ -458,14 +457,6 @@ fn serialize_video_stream(video_stream: &VideoStream) -> KdlNode {
     node.entries_mut()
         .push(KdlEntry::new(video_stream.msg_name.as_str()));
     push_optional_name_prop(&mut node, video_stream.name.as_deref());
-    node
-}
-
-fn serialize_sensor_view(sensor_view: &SensorView) -> KdlNode {
-    let mut node = KdlNode::new("sensor_view");
-    node.entries_mut()
-        .push(KdlEntry::new(sensor_view.msg_name.as_str()));
-    push_optional_name_prop(&mut node, sensor_view.name.as_deref());
     node
 }
 

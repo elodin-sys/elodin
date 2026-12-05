@@ -54,7 +54,7 @@ tracy-client-sys = { version = "=0.28.0", optional = true, default-features = fa
 
 elodin-editor.path = "../../libs/elodin-editor"
 elodin-editor.default-features = false
-elodin-db = { path = "../../libs/db", default-features = false, features = ["grpc"] }
+elodin-db = { path = "../../libs/db", default-features = false, features = ["grpc", "video-export"] }
 impeller-bevy.path = "../../libs/impeller/bevy"
 impeller-kdl.path = "../../libs/impeller/kdl"
 
@@ -63,6 +63,10 @@ ring = "0.17"
 
 # machine id
 machine-uid = "0.5.1"
+
+[dev-dependencies]
+impeller = { path = "../../libs/impeller", features = ["std"] }
+impeller-wkt.path = "../../libs/impeller/wkt"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 bevy = { workspace = true, features = [

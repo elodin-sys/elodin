@@ -3,10 +3,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use elodin_db::DB;
+use elodin_db::video_frames::{VideoFormat, VideoFrames};
 use impeller::types::{ComponentId, PacketId, PrimType, Timestamp};
 use numpy::{PyArray1, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyAttributeError, PyKeyError, PyRuntimeError, PyValueError};
@@ -397,6 +398,10 @@ impl Pair {
 enum HistorySource {
     Component(Pair),
     Message(PacketId),
+    Video {
+        format: VideoFormat,
+        reader: Mutex<Option<Box<VideoFrames>>>,
+    },
 }
 
 /// The committed DB history of an entity's component or of a message log, resolved once, which
@@ -423,8 +428,54 @@ impl HistoryHandle {
         }
     }
 
+    pub fn video(name: &str, format: VideoFormat) -> Self {
+        Self {
+            name: name.to_string(),
+            source: HistorySource::Video {
+                format,
+                reader: Mutex::new(None),
+            },
+        }
+    }
+
     /// The committed sample `selection` picks at `timestamp`, with its own timestamp.
     fn select(
+        &self,
+        db: &DB,
+        timestamp: Timestamp,
+        selection: Selection,
+    ) -> PyResult<Option<(Timestamp, Vec<u8>)>> {
+        let HistorySource::Video { format, reader } = &self.source else {
+            return Ok(self.select_stored(db, timestamp, selection));
+        };
+        let mut reader = reader.lock().unwrap_or_else(|err| err.into_inner());
+        if reader.is_none() {
+            *reader = VideoFrames::open(db, &self.name)
+                .map_err(|err| {
+                    PyRuntimeError::new_err(format!("reading imported video {}: {err}", self.name))
+                })?
+                .map(Box::new);
+        }
+        let Some(frames) = reader.as_mut() else {
+            return Ok(None);
+        };
+        let Some((selected, index)) = frames.frame_at(db, timestamp) else {
+            return Ok(None);
+        };
+        if !selection.accepts(selected, timestamp) {
+            return Ok(None);
+        }
+        let bytes = match format {
+            VideoFormat::Rgba => frames.rgba(index),
+            VideoFormat::AnnexB => frames.annexb(index),
+        }
+        .map_err(|err| {
+            PyRuntimeError::new_err(format!("reading imported video {}: {err}", self.name))
+        })?;
+        Ok(Some((selected, bytes)))
+    }
+
+    fn select_stored(
         &self,
         db: &DB,
         timestamp: Timestamp,
@@ -446,6 +497,7 @@ impl HistoryHandle {
                     .accepts(selected, timestamp)
                     .then(|| (selected, value.into_owned()))
             }
+            HistorySource::Video { .. } => None,
         })
     }
 }
@@ -582,7 +634,7 @@ impl WorldStepContext {
         self.counters
             .history_queries
             .fetch_add(1, Ordering::Relaxed);
-        let Some((selected, value)) = history.select(db, Timestamp(timestamp), selection) else {
+        let Some((selected, value)) = history.select(db, Timestamp(timestamp), selection)? else {
             self.counters.history_misses.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
@@ -594,7 +646,7 @@ impl WorldStepContext {
             HistorySource::Component(pair) => array
                 .call_method1("view", (pair.dtype,))?
                 .call_method1("reshape", (pair.shape.clone(),))?,
-            HistorySource::Message(_) => array,
+            HistorySource::Message(_) | HistorySource::Video { .. } => array,
         };
         Ok(Some((selected.0, array.unbind())))
     }
@@ -894,7 +946,7 @@ mod tests {
             db.push_msg(Timestamp(at), id, &[value]).unwrap();
         }
         let history = HistoryHandle::message("camera.frame");
-        let select = |at, selection| history.select(&db, Timestamp(at), selection);
+        let select = |at, selection| history.select(&db, Timestamp(at), selection).unwrap();
 
         assert_eq!(select(48, Selection::Exact), Some((Timestamp(48), vec![2])));
         assert_eq!(select(40, Selection::Exact), None);
@@ -905,8 +957,25 @@ mod tests {
         assert_eq!(select(31, Selection::AtOrBefore), None);
         let missing = HistoryHandle::message("camera.depth");
         assert_eq!(
-            missing.select(&db, Timestamp(48), Selection::AtOrBefore),
+            missing
+                .select(&db, Timestamp(48), Selection::AtOrBefore)
+                .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn video_history_selects_exact_or_at_or_before() {
+        let clip = crate::step_context::video_fixture::import_clip();
+        let history = HistoryHandle::video(clip.name, elodin_db::video_frames::VideoFormat::AnnexB);
+        let select = |at, selection| history.select(&clip.db, Timestamp(at), selection).unwrap();
+
+        assert_eq!(select(clip.first - 1, Selection::AtOrBefore), None);
+        let exact = select(clip.first, Selection::Exact).unwrap();
+        assert_eq!(exact.0, Timestamp(clip.first));
+        assert_eq!(&exact.1[..4], &[0, 0, 0, 1]);
+        assert_eq!(select(clip.first + 1, Selection::Exact), None);
+        let held = select(clip.first + 1, Selection::AtOrBefore).unwrap();
+        assert_eq!(held.0, Timestamp(clip.first));
     }
 }

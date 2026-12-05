@@ -9,7 +9,7 @@ use crate::prepared::{
     BatchHandle, CallbackCounters, ComponentHandle, HistoryHandle, PreCommit, PythonPreCommit,
     TimestampedWriter,
 };
-use crate::step_context::StepContext;
+use crate::step_context::{StepContext, new_video_readers};
 use crate::system::{CompiledSystemExt, PySystem};
 use crate::tick_metrics::Timing;
 use crate::witness::{Channels, DeterminismTrace, Witness};
@@ -408,8 +408,9 @@ impl WorldBuilder {
                 let new_id = name
                     .without_boundaries(&convert_case::Boundary::digits())
                     .to_case(convert_case::Case::Snake);
-                eprintln!("convert name {:?} to ID {:?}", name, new_id);
-                info!("convert name {:?} to ID {:?}", &name, &new_id);
+                if name != &new_id {
+                    info!("convert name {:?} to ID {:?}", &name, &new_id);
+                }
                 Some(new_id)
             }
             (_, Some(id)) => Some(id),
@@ -525,6 +526,25 @@ impl WorldBuilder {
     fn prepare_message_history(&mut self, name: &str) -> HistoryHandle {
         self.uses_history = true;
         HistoryHandle::message(name)
+    }
+
+    /// The imported MP4 indexed by component `name`, for `WorldStepContext.read_at`.
+    ///
+    /// `format` is `"rgba"` (decoded pixels, the default) or `"annexb"`.
+    #[pyo3(signature = (name, format="rgba"))]
+    fn prepare_video_history(&mut self, name: &str, format: &str) -> PyResult<HistoryHandle> {
+        let format = match format {
+            "rgba" => elodin_db::video_frames::VideoFormat::Rgba,
+            "annexb" => elodin_db::video_frames::VideoFormat::AnnexB,
+            other => {
+                self.validation_failures += 1;
+                return Err(PyValueError::new_err(format!(
+                    "video format must be \"rgba\" or \"annexb\", got {other:?}"
+                )));
+            }
+        };
+        self.uses_history = true;
+        Ok(HistoryHandle::video(name, format))
     }
 
     /// Components that `WorldStepContext.defer_write` appends to: `fields` maps each value's key
@@ -1097,6 +1117,9 @@ impl WorldBuilder {
                     .store(self.validation_failures, atomic::Ordering::Relaxed);
                 let hooks = hook_list(py, pre_commit)?;
                 let (pre_step_counters, post_step_counters) = (counters.clone(), counters.clone());
+                let video_readers = new_video_readers();
+                let (pre_video_readers, post_video_readers) =
+                    (video_readers.clone(), video_readers);
                 let step_callbacks = pre_step.is_some() || post_step.is_some();
                 let synchronous_commits = synchronous_commits || self.uses_history;
                 let db_server = elodin_db::Server::new(&db_path, addr)
@@ -1211,6 +1234,7 @@ impl WorldBuilder {
                                                         start_timestamp,
                                                         pre_step_cancel_token.clone(),
                                                         pre_step_counters.clone(),
+                                                        pre_video_readers.clone(),
                                                     );
                                                     match Py::new(py, ctx) {
                                                         Ok(ctx_py) => {
@@ -1251,6 +1275,7 @@ impl WorldBuilder {
                                                         start_timestamp,
                                                         post_step_cancel_token.clone(),
                                                         post_step_counters.clone(),
+                                                        post_video_readers.clone(),
                                                     );
                                                     match Py::new(py, ctx) {
                                                         Ok(ctx_py) => {
