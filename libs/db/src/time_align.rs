@@ -111,6 +111,24 @@ pub fn run(
         return Ok(());
     }
 
+    let mut shifts = Vec::with_capacity(components_to_align.len());
+    for component in &components_to_align {
+        let offset_micros = target_timestamp_micros
+            .checked_sub(component.first_timestamp)
+            .ok_or_else(|| {
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{}: target {target_timestamp_micros} - {} overflows i64",
+                        component.name, component.first_timestamp
+                    ),
+                ))
+            })?;
+        check_time_shift(&component.path.join("index"), offset_micros)
+            .map_err(|err| with_component_context(&component.name, err))?;
+        shifts.push((component, offset_micros));
+    }
+
     // Display alignment plan
     println!(
         "Target timestamp: {:.3}s ({} us)",
@@ -119,9 +137,8 @@ pub fn run(
     println!();
     println!("Components to align:");
 
-    for component in &components_to_align {
-        let offset_micros = target_timestamp_micros - component.first_timestamp;
-        let offset_secs = offset_micros as f64 / 1_000_000.0;
+    for (component, offset_micros) in &shifts {
+        let offset_secs = *offset_micros as f64 / 1_000_000.0;
         let first_ts_secs = component.first_timestamp as f64 / 1_000_000.0;
         let new_first_ts_secs = first_ts_secs + offset_secs;
 
@@ -141,12 +158,8 @@ pub fn run(
     if !auto_confirm {
         print!(
             "Align {} component{}? [y/N] ",
-            components_to_align.len(),
-            if components_to_align.len() == 1 {
-                ""
-            } else {
-                "s"
-            }
+            shifts.len(),
+            if shifts.len() == 1 { "" } else { "s" }
         );
         std::io::stdout().flush()?;
         let mut input = String::new();
@@ -160,29 +173,29 @@ pub fn run(
 
     println!("Aligning components...");
 
-    let mut aligned_count = 0;
-    for component in &components_to_align {
-        let offset_micros = target_timestamp_micros - component.first_timestamp;
-
-        match apply_time_shift(&component.path.join("index"), offset_micros) {
-            Ok(()) => {
-                println!(
-                    "  Aligned: {} ({} entries)",
-                    component.name, component.entry_count
-                );
-                aligned_count += 1;
-            }
-            Err(e) => {
-                eprintln!("  Error aligning {}: {}", component.name, e);
-            }
+    let mut staged = Vec::new();
+    for (component, offset_micros) in &shifts {
+        if *offset_micros != 0 {
+            staged.push(
+                stage_time_shift(&component.path.join("index"), *offset_micros, "time-align")
+                    .map_err(|err| with_component_context(&component.name, err))?,
+            );
         }
+    }
+    commit_time_shifts(staged)?;
+
+    for (component, _) in &shifts {
+        println!(
+            "  Aligned: {} ({} entries)",
+            component.name, component.entry_count
+        );
     }
 
     println!();
     println!(
         "Done! Aligned {} component{}.",
-        aligned_count,
-        if aligned_count == 1 { "" } else { "s" }
+        shifts.len(),
+        if shifts.len() == 1 { "" } else { "s" }
     );
 
     Ok(())
@@ -304,14 +317,13 @@ impl Drop for StagedTimeShift {
     }
 }
 
-impl StagedTimeShift {
-    fn commit(mut self) -> Result<(), Error> {
-        fs::rename(&self.tmp, &self.target)?;
-        self.committed = true;
-        if let Some(parent) = self.target.parent() {
-            crate::sync_dir(parent)?;
-        }
-        Ok(())
+pub(crate) fn with_component_context(name: &str, err: Error) -> Error {
+    match err {
+        Error::Io(io_err) => Error::Io(std::io::Error::new(
+            io_err.kind(),
+            format!("{name}: {io_err}"),
+        )),
+        other => other,
     }
 }
 
@@ -449,12 +461,14 @@ pub(crate) fn commit_time_shifts(staged: Vec<StagedTimeShift>) -> Result<(), Err
 ///
 /// The shifted bytes are written to a sibling temp file and renamed into place,
 /// so overflow or write failures leave the original file unchanged.
-pub(crate) fn apply_time_shift(index_path: &Path, offset: i64) -> Result<(), Error> {
+#[cfg(test)]
+fn apply_time_shift(index_path: &Path, offset: i64) -> Result<(), Error> {
     if offset == 0 {
         return Ok(());
     }
 
-    stage_time_shift(index_path, offset, "time-align")?.commit()
+    let staged = stage_time_shift(index_path, offset, "time-align")?;
+    commit_time_shifts(vec![staged])
 }
 
 /// Returns an error if adding `offset` to any timestamp in the index would overflow.
@@ -940,5 +954,35 @@ mod tests {
         assert_eq!(fs::read(&index_b).unwrap(), orig_b);
         assert_eq!(fs::read_dir(&dir_a).unwrap().count(), 1);
         assert_eq!(fs::read_dir(&dir_b).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn test_run_align_all_overflow_returns_error_and_leaves_files_unchanged() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("db");
+
+        create_test_db(
+            &db_path,
+            &[
+                ("comp1", 10_000_000, &[10_000_000, 20_000_000]),
+                ("comp2", 0, &[0, i64::MAX]),
+            ],
+        )
+        .unwrap();
+
+        let comp1_index = db_path
+            .join(impeller::types::ComponentId::new("comp1").to_string())
+            .join("index");
+        let comp2_index = db_path
+            .join(impeller::types::ComponentId::new("comp2").to_string())
+            .join("index");
+        let orig1 = fs::read(&comp1_index).unwrap();
+        let orig2 = fs::read(&comp2_index).unwrap();
+
+        let err = run(db_path, 1.0, true, None, false, true).unwrap_err();
+        assert!(err.to_string().contains("comp2"));
+        assert!(err.to_string().contains("overflows i64"));
+        assert_eq!(fs::read(&comp1_index).unwrap(), orig1);
+        assert_eq!(fs::read(&comp2_index).unwrap(), orig2);
     }
 }

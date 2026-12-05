@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 
 use impeller_wkt::ComponentMetadata;
 
-use crate::time_align::{check_time_shift, commit_time_shifts, stage_time_shift};
+use crate::time_align::{
+    check_time_shift, commit_time_shifts, stage_time_shift, with_component_context,
+};
 use crate::utils::component_label;
 use crate::{Error, MetadataExt};
 
@@ -242,16 +244,6 @@ fn invalid_input(message: &str) -> Error {
         std::io::ErrorKind::InvalidInput,
         message,
     ))
-}
-
-fn with_component_context(name: &str, err: Error) -> Error {
-    match err {
-        Error::Io(io_err) => Error::Io(std::io::Error::new(
-            io_err.kind(),
-            format!("{name}: {io_err}"),
-        )),
-        other => other,
-    }
 }
 
 #[cfg(test)]
