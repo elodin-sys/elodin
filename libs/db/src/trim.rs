@@ -596,8 +596,8 @@ fn do_trim(
     keep_start: i64,
     keep_end: i64,
 ) -> Result<(), Error> {
-    let mut trimmed_raw_min = i64::MAX;
-    let mut trimmed_nonzero_min = i64::MAX;
+    let mut trimmed_start_ts = i64::MAX;
+    let mut actual_component_first = i64::MAX;
     let mut trimmed_max = i64::MIN;
     let mut components_trimmed = 0usize;
     let mut msg_logs_trimmed = 0usize;
@@ -650,9 +650,8 @@ fn do_trim(
                         trim_msg_log(&msg_path, &target_msg_dir, keep_start, keep_end)?;
 
                     if msg_min <= msg_max {
-                        trimmed_raw_min = trimmed_raw_min.min(msg_min);
                         if msg_min != 0 {
-                            trimmed_nonzero_min = trimmed_nonzero_min.min(msg_min);
+                            trimmed_start_ts = trimmed_start_ts.min(msg_min);
                         }
                         trimmed_max = trimmed_max.max(msg_max);
                         msg_logs_trimmed += 1;
@@ -665,15 +664,18 @@ fn do_trim(
 
         if dir_name.parse::<u64>().is_ok() && path.join("schema").exists() {
             let target_component = tmp_output.join(&file_name);
-            let (comp_min, comp_max) =
-                trim_component(&path, &target_component, keep_start, keep_end)?;
+            let trimmed = trim_component(&path, &target_component, keep_start, keep_end)?;
 
-            if comp_min <= comp_max && !is_timestamp_source_component(&path) {
-                trimmed_raw_min = trimmed_raw_min.min(comp_min);
-                if comp_min != 0 {
-                    trimmed_nonzero_min = trimmed_nonzero_min.min(comp_min);
+            if !is_timestamp_source_component(&path) {
+                if trimmed.start_ts != 0 && trimmed.start_ts != i64::MAX {
+                    trimmed_start_ts = trimmed_start_ts.min(trimmed.start_ts);
                 }
-                trimmed_max = trimmed_max.max(comp_max);
+                if trimmed.start_ts < i64::MAX {
+                    actual_component_first = actual_component_first.min(trimmed.start_ts);
+                }
+                if let Some((_, comp_max)) = trimmed.kept_range {
+                    trimmed_max = trimmed_max.max(comp_max);
+                }
             }
             components_trimmed += 1;
             continue;
@@ -685,16 +687,25 @@ fn do_trim(
     print!("Writing db_state... ");
     io::stdout().flush()?;
 
-    let effective_start = if trimmed_raw_min == i64::MAX {
+    // Mirror DB::open_with's earliest_timestamp computation so db_state agrees with reopening.
+    let effective_start = if trimmed_max == i64::MIN {
         None
-    } else if keep_start == i64::MIN && recording_start < trimmed_max {
-        Some(recording_start)
-    } else if trimmed_nonzero_min != i64::MAX
-        && (trimmed_nonzero_min < trimmed_max || trimmed_raw_min == trimmed_nonzero_min)
-    {
-        Some(trimmed_nonzero_min)
     } else {
-        Some(trimmed_raw_min)
+        let configured =
+            (keep_start == i64::MIN && recording_start != 0).then_some(recording_start);
+        let fallback = if trimmed_start_ts != i64::MAX {
+            trimmed_start_ts
+        } else {
+            trimmed_max
+        };
+        let mut candidate = configured.unwrap_or(fallback);
+        if trimmed_start_ts != i64::MAX {
+            candidate = candidate.min(trimmed_start_ts);
+        }
+        if candidate >= trimmed_max && actual_component_first != i64::MAX {
+            candidate = actual_component_first;
+        }
+        Some(candidate)
     };
     write_trimmed_db_state(db_path, tmp_output, effective_start)?;
     println!("done");
@@ -707,16 +718,18 @@ fn do_trim(
     Ok(())
 }
 
+struct TrimmedComponent {
+    start_ts: i64,
+    kept_range: Option<(i64, i64)>,
+}
+
 /// Trim a single component directory, keeping only data in [keep_start, keep_end].
-///
-/// Returns (min_kept_timestamp, max_kept_timestamp). If no data is kept,
-/// returns (i64::MAX, i64::MIN).
 fn trim_component(
     src_dir: &Path,
     dst_dir: &Path,
     keep_start: i64,
     keep_end: i64,
-) -> Result<(i64, i64), Error> {
+) -> Result<TrimmedComponent, Error> {
     fs::create_dir_all(dst_dir)?;
 
     let schema_src = src_dir.join("schema");
@@ -736,7 +749,10 @@ fn trim_component(
         write_empty_index(&dst_dir.join("index"), 0)?;
         write_empty_data(&dst_dir.join("data"), 8)?;
         sync_dir(dst_dir)?;
-        return Ok((i64::MAX, i64::MIN));
+        return Ok(TrimmedComponent {
+            start_ts: 0,
+            kept_range: None,
+        });
     }
 
     let (src_header, timestamps) = read_index_timestamps(&index_src)?;
@@ -746,7 +762,10 @@ fn trim_component(
         write_empty_index(&dst_dir.join("index"), src_header.start_ts)?;
         write_empty_data(&dst_dir.join("data"), element_size)?;
         sync_dir(dst_dir)?;
-        return Ok((i64::MAX, i64::MIN));
+        return Ok(TrimmedComponent {
+            start_ts: src_header.start_ts,
+            kept_range: None,
+        });
     }
 
     let start_idx = timestamps.partition_point(|&ts| ts < keep_start);
@@ -756,7 +775,10 @@ fn trim_component(
         write_empty_index(&dst_dir.join("index"), src_header.start_ts)?;
         write_empty_data(&dst_dir.join("data"), element_size)?;
         sync_dir(dst_dir)?;
-        return Ok((i64::MAX, i64::MIN));
+        return Ok(TrimmedComponent {
+            start_ts: src_header.start_ts,
+            kept_range: None,
+        });
     }
 
     let kept_timestamps = &timestamps[start_idx..end_idx];
@@ -775,7 +797,10 @@ fn trim_component(
     )?;
 
     sync_dir(dst_dir)?;
-    Ok((min_kept, max_kept))
+    Ok(TrimmedComponent {
+        start_ts: new_start_ts,
+        kept_range: Some((min_kept, max_kept)),
+    })
 }
 
 /// Trim a single message log directory, keeping only messages in [keep_start, keep_end].
@@ -2207,6 +2232,42 @@ mod tests {
         assert_eq!(collapsed_config.time_start_timestamp_micros(), Some(0));
         let opened_collapsed = crate::DB::open(collapsed_end).unwrap();
         assert_eq!(opened_collapsed.earliest_timestamp.latest().0, 0);
+    }
+
+    #[test]
+    fn test_trim_single_kept_sample_with_zero_msg_keeps_component_origin() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("telemetry");
+        let output_path = temp.path().join("trimmed");
+
+        let base = 500_000_000i64;
+        create_test_db_with_msgs(
+            &db_path,
+            &[("sensor.imu", base, &[base, base + 60_000_000])],
+            &[("7", &[0], &[b"init"])],
+        )
+        .unwrap();
+
+        let mut config = DbConfig::read(db_path.join("db_state")).unwrap();
+        config.set_time_start_timestamp_micros(base);
+        config.write(db_path.join("db_state")).unwrap();
+
+        // Trimming to a single non-zero component sample alongside a kept timestamp-0 message
+        // must keep `base` in db_state, matching DB::open_with.
+        run(
+            db_path,
+            None,
+            Some(60_000_000),
+            Some(output_path.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let trimmed_config = DbConfig::read(output_path.join("db_state")).unwrap();
+        assert_eq!(trimmed_config.time_start_timestamp_micros(), Some(base));
+        let opened = crate::DB::open(output_path).unwrap();
+        assert_eq!(opened.earliest_timestamp.latest().0, base);
     }
 
     #[cfg(unix)]
