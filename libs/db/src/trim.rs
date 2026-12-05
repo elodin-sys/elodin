@@ -182,7 +182,7 @@ pub fn run(
     let keep_start = abs_start.unwrap_or(i64::MIN);
     let keep_end = abs_end.unwrap_or(i64::MAX);
 
-    let result = do_trim(&db_path, &tmp_output, keep_start, keep_end);
+    let result = do_trim(&db_path, &tmp_output, recording_start, keep_start, keep_end);
 
     if result.is_err() {
         eprintln!("Trim failed, cleaning up temporary directory...");
@@ -589,7 +589,13 @@ fn print_trim_plan(
     }
 }
 
-fn do_trim(db_path: &Path, tmp_output: &Path, keep_start: i64, keep_end: i64) -> Result<(), Error> {
+fn do_trim(
+    db_path: &Path,
+    tmp_output: &Path,
+    recording_start: i64,
+    keep_start: i64,
+    keep_end: i64,
+) -> Result<(), Error> {
     let mut trimmed_raw_min = i64::MAX;
     let mut trimmed_nonzero_min = i64::MAX;
     let mut trimmed_max = i64::MIN;
@@ -679,12 +685,14 @@ fn do_trim(db_path: &Path, tmp_output: &Path, keep_start: i64, keep_end: i64) ->
     print!("Writing db_state... ");
     io::stdout().flush()?;
 
-    let effective_start = if trimmed_nonzero_min != i64::MAX {
-        Some(trimmed_nonzero_min)
-    } else if trimmed_raw_min != i64::MAX {
-        Some(trimmed_raw_min)
-    } else {
+    let effective_start = if trimmed_raw_min == i64::MAX {
         None
+    } else if keep_start == i64::MIN && recording_start <= trimmed_max {
+        Some(recording_start)
+    } else if trimmed_nonzero_min != i64::MAX {
+        Some(trimmed_nonzero_min)
+    } else {
+        Some(trimmed_raw_min)
     };
     write_trimmed_db_state(db_path, tmp_output, effective_start)?;
     println!("done");
@@ -2140,6 +2148,44 @@ mod tests {
         let (_start_ts, timestamps) =
             read_index_file(&output_path.join(comp_id.to_string()).join("index"));
         assert_eq!(timestamps, vec![1_000_000, 2_000_000, 3_000_000]);
+    }
+
+    #[test]
+    fn test_trim_from_start_zero_preserves_configured_origin_with_leading_zero_sample() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("telemetry");
+        let output_path = temp.path().join("trimmed");
+
+        let samples = [0, 500_000_000, 700_000_000, 887_800_000];
+        create_test_db(&db_path, &[("sensor.data", 0, &samples)]).unwrap();
+
+        let mut config = DbConfig::read(db_path.join("db_state")).unwrap();
+        config.set_time_start_timestamp_micros(500_000_000);
+        config.write(db_path.join("db_state")).unwrap();
+
+        run(
+            db_path,
+            Some(0),
+            None,
+            Some(output_path.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let comp_id = ComponentId::new("sensor.data");
+        let (_start_ts, timestamps) =
+            read_index_file(&output_path.join(comp_id.to_string()).join("index"));
+        assert_eq!(timestamps, samples);
+
+        let trimmed_config = DbConfig::read(output_path.join("db_state")).unwrap();
+        assert_eq!(
+            trimmed_config.time_start_timestamp_micros(),
+            Some(500_000_000)
+        );
+
+        let opened = crate::DB::open(output_path).unwrap();
+        assert_eq!(opened.earliest_timestamp.latest().0, 500_000_000);
     }
 
     #[cfg(unix)]
