@@ -235,18 +235,22 @@
             "animations": [
               {
                 "eql_expr": "(0, drone.propeller_angle[0], 0)",
+                "interpolation": "linear",
                 "joint_name": "Root.Propeller_0"
               },
               {
                 "eql_expr": "(0, drone.propeller_angle[1], 0)",
+                "interpolation": "linear",
                 "joint_name": "Root.Propeller_1"
               },
               {
                 "eql_expr": "(0, drone.propeller_angle[2], 0)",
+                "interpolation": "linear",
                 "joint_name": "Root.Propeller_2"
               },
               {
                 "eql_expr": "(0, drone.propeller_angle[3], 0)",
+                "interpolation": "linear",
                 "joint_name": "Root.Propeller_3"
               }
             ],
