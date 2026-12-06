@@ -35,5 +35,5 @@ world.run(
     telemetry_rate=Config.GLOBAL.simulation_rate / 3.0,
     generate_real_time=True,
     max_ticks=1500,
-    interactive=False,
+    interactive=env.get("ELODIN_INTERACTIVE") == "1",
 )

@@ -314,4 +314,4 @@ Nothing here has run on hardware. Before it can:
 | [bench.py](bench.py) | Env rollout and world step timing |
 | [tests/](tests) | pytest suite; `--runslow` adds the slow tests |
 | [docs/](docs) | The figures in this README |
-| [../drone/vehicles.py](../drone/vehicles.py) | The examples/drone vehicle configs, moved out of its main.py so this example can import them |
+| [vehicles.py](vehicles.py) | The Talon quadrotor vehicle config used by this example |

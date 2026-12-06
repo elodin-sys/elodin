@@ -1,45 +1,8 @@
+import _drone_path  # noqa: F401  (examples/drone on sys.path)
 import elodin as el
 import jax.numpy as jnp
 import numpy as np
-import util
 from config import Config, Control, Frame
-
-EDU_450_CONFIG = Config(
-    control=Control(
-        rate_pid_gains=np.array(
-            [
-                [0.40, 0.40, 2.50],  # P
-                [0.02, 0.02, 0.02],  # I
-                [0.05, 0.05, 0.01],  # D
-            ]
-        ),
-        angle_p_gains=np.array([4.0, 4.0, 1.0]),
-        motor_thrust_exponent=0.65,
-        motor_thrust_hover=0.35,
-        attitude_control_input_tc=0.1,
-        pilot_yaw_rate_tc=0.1,
-    ),
-    drone_glb="edu-450-v2-drone.glb",
-    mass=1.0,
-    inertia_diagonal=np.array([0.1, 0.1, 0.2]),
-    start_pos=np.array([0.0, 0.0, 2.0]),
-    start_euler_angles=np.array([0.0, 0.0, 0.0]),
-    motor_positions=util.motor_positions(np.pi * np.array([0.25, -0.75, 0.75, -0.25]), 0.24),
-    motor_thrust_directions=np.array(
-        [
-            [0.0, 0.0, 1.0],
-            [0.0, 0.0, 1.0],
-            [0.0, 0.0, 1.0],
-            [0.0, 0.0, 1.0],
-        ]
-    ),
-    motor_thrust_curve_path="./motor_thrust_curve.csv",
-    simulation_rate=300.0,
-    frame=Frame.QUAD_X,
-    fast_loop_time_step=(1.0 / 900.0),
-    simulation_time=30.0,
-    sensor_noise=True,
-)
 
 # Motor configuration: Quad-X
 # Motor 1: Front right motor, counter-clockwise
@@ -88,7 +51,6 @@ TALON_QUAD_CONFIG = Config(
         attitude_control_input_tc=0.2,  # soft
         pilot_yaw_rate_tc=0.25,  # soft
     ),
-    drone_glb="talon-quad-v2.glb",
     mass=2.586,
     inertia_diagonal=np.array([0.0854, 0.1149, 0.1604]),
     start_pos=np.array([0.0, 0.0, 2.0]),

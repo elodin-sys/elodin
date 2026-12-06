@@ -77,15 +77,23 @@ def test_shipped_policy():
     fn, _ = PS.forward(policy)
     a = np.asarray(jax.vmap(fn, in_axes=(0, None))(jnp.asarray(_obs()), None))
     assert np.all(np.isfinite(a)) and np.all(np.abs(a) <= 1.0) and np.ptp(a) > 0.01
-    names = ["drone.world_pos", "drone.policy_action"]
+    names = ["drone.world_pos", "drone.policy_action", "drone.motor_rotation"]
     h = {}
     for backend in ("cranelift", "jax-cpu"):
         w, system = PS.build_world(PS.SHIPPED, 1, keys=KEYS[:1])
         h[backend] = history(w, system, backend, 300, names)
     pos = h["cranelift"]["drone.world_pos"]
     assert np.ptp(pos[:, 4:], axis=0).max() > 0.05  # the throw moves the drone
-    for name in names:
+    rot = h["cranelift"]["drone.motor_rotation"][-1]
+    assert rot[0] > 0 and rot[1] > 0 and rot[2] < 0 and rot[3] < 0
+    for name in ("drone.world_pos", "drone.policy_action"):
         np.testing.assert_allclose(h["cranelift"][name], h["jax-cpu"][name], rtol=0, atol=1e-9)
+    np.testing.assert_allclose(
+        h["cranelift"]["drone.motor_rotation"],
+        h["jax-cpu"]["drone.motor_rotation"],
+        rtol=1e-9,
+        atol=1e-6,
+    )
 
 
 def test_world_starts_as_env_reset(runs, env_mekf6):
@@ -160,4 +168,9 @@ def test_main_bench_runs():
 
 def test_schematic_has_every_drone():
     kdl = PS.build_schematic(3).emit_kdl()
-    assert all(f"drone_{i}.world_pos" in kdl for i in range(3))
+    assert "edu-450-v2-drone.glb" in kdl
+    for i in range(3):
+        assert f"drone_{i}.world_pos" in kdl
+        for rotor in range(4):
+            assert f"Rotor_{rotor + 1}" in kdl
+            assert f"drone_{i}.motor_rotation[{rotor}]" in kdl

@@ -611,7 +611,7 @@ def test_hover_trim_is_torque_free():
     kt, kq = plant_dr.motor_constants()
     d = np.asarray(cfg.motor_thrust_directions)
     thrust = kt * trim.rpm**2
-    yaw = (kq / kt) * cfg.frame.motor_matrix[2] * thrust
+    yaw = (kq / kt) * np.sign(cfg.frame.motor_matrix[2]) * thrust
     torque = np.cross(cfg.motor_positions, d).T @ thrust + d.T @ yaw
     force = d.T @ thrust
     np.testing.assert_allclose(torque, 0.0, atol=1e-12)

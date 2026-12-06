@@ -146,7 +146,6 @@ def build_world(
 
 
 def build_schematic(n: int):
-    from config import Config
     from elodin import ui
 
     names = entity_names(n)
@@ -169,6 +168,15 @@ def build_schematic(n: int):
                 name="Viewport",
             ),
         ),
-        *[ui.object_3d(f"{e}.world_pos", mesh=ui.glb(Config.GLOBAL.drone_glb)) for e in names],
+        *[
+            ui.object_3d(
+                f"{e}.world_pos",
+                mesh=ui.glb("edu-450-v2-drone.glb"),
+                animate=[
+                    ui.joint(f"Rotor_{i + 1}", f"(0, {e}.motor_rotation[{i}], 0)") for i in range(4)
+                ],
+            )
+            for e in names
+        ],
         theme=ui.theme(mode="dark", scheme="default"),
     )

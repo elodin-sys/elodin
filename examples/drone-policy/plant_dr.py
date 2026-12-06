@@ -74,7 +74,7 @@ def hover_trim() -> HoverTrim:
     kt, kq = motor_constants()
     d = np.asarray(cfg.motor_thrust_directions)
     yaw_factor = cfg.frame.motor_matrix[2]
-    moments = np.cross(cfg.motor_positions, d) + (kq / kt) * yaw_factor[:, None] * d
+    moments = np.cross(cfg.motor_positions, d) + (kq / kt) * np.sign(yaw_factor)[:, None] * d
     share = np.linalg.svd(moments.T)[2][-1]
     share = share / share.sum()
     f = share @ d
@@ -102,7 +102,7 @@ def motor_response_dr(
     rpm = prev_rpm + alpha * (rpm - prev_rpm)
 
     thrust = rpm**2 * thrust_constant * scale
-    torque = rpm**2 * torque_constant * yaw_factor * (scale * params[KQ_SCALE])
+    torque = rpm**2 * torque_constant * jnp.sign(yaw_factor) * (scale * params[KQ_SCALE])
     return thrust, torque, rpm
 
 
@@ -122,6 +122,7 @@ effectors = (
     sim.gravity
     | drag_wind
     | motor_response_dr
+    | motors.update_rotation
     | sim.body_thrust
     | disturbance
     | sim.apply_body_forces
