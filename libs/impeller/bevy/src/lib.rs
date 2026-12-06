@@ -48,6 +48,7 @@ pub use impeller_wkt::{ComponentPart, ComponentPath};
 
 pub use address;
 pub use url;
+pub mod interpolation;
 pub mod playback;
 pub mod prefetch;
 pub mod replay;
@@ -105,6 +106,9 @@ pub struct TelemetryCache {
     components: HashMap<ComponentId, BTreeMap<Timestamp, ComponentValue>>,
     /// Merged half-open coverage intervals `[start, end)` per component (micros).
     coverage: HashMap<ComponentId, Vec<(i64, i64)>>,
+    /// Intervals certified to hold every DB-recorded sample (never extended into
+    /// future time by empty/short prefetch tails), used for sample adjacency.
+    recorded_coverage: HashMap<ComponentId, Vec<(i64, i64)>>,
     /// Per component, bumped by every change a live consumer appending at the
     /// tip has not seen: backfill, live samples older than the newest, removal.
     revisions: HashMap<ComponentId, SeriesRevisions>,
@@ -179,8 +183,28 @@ impl TelemetryCache {
             .get(&component_id)
             .and_then(|series| series.last_key_value())
             .is_some_and(|(&newest, _)| ts < newest);
-        if self.insert_value(component_id, ts, value) && behind_tip {
-            self.bump_revision(component_id, ts);
+        if self.insert_value(component_id, ts, value) {
+            // Live delivery is latest-only and can skip intermediate samples;
+            // revoke recorded adjacency across the interval around a new live insert.
+            if let Some(series) = self.components.get(&component_id) {
+                let clear_start = series
+                    .range(..ts)
+                    .next_back()
+                    .map_or(i64::MIN, |(&prev, _)| prev.0.saturating_add(1));
+                let clear_end = series
+                    .range((Bound::Excluded(ts), Bound::Unbounded))
+                    .next()
+                    .map_or(i64::MAX, |(&next, _)| next.0);
+                subtract_coverage(
+                    &mut self.recorded_coverage,
+                    component_id,
+                    clear_start,
+                    clear_end,
+                );
+            }
+            if behind_tip {
+                self.bump_revision(component_id, ts);
+            }
         }
     }
 
@@ -530,22 +554,8 @@ impl TelemetryCache {
     }
 
     fn drop_coverage(&mut self, id: ComponentId, start: i64, end: i64) {
-        if let Some(coverage) = self.coverage.get_mut(&id) {
-            let mut kept = Vec::new();
-            for &(a, b) in coverage.iter() {
-                if b <= start || a >= end {
-                    kept.push((a, b));
-                } else {
-                    if a < start {
-                        kept.push((a, start));
-                    }
-                    if b > end {
-                        kept.push((end, b));
-                    }
-                }
-            }
-            *coverage = kept;
-        }
+        subtract_coverage(&mut self.coverage, id, start, end);
+        subtract_coverage(&mut self.recorded_coverage, id, start, end);
     }
 
     fn bump_revision(&mut self, component_id: ComponentId, from: Timestamp) {
@@ -713,7 +723,8 @@ impl TelemetryCache {
                 .saturating_sub(series.values().map(Self::value_bytes).sum::<usize>());
         }
         let removed_components = removed.is_some();
-        let removed_coverage = self.coverage.remove(component_id).is_some();
+        let removed_coverage = self.coverage.remove(component_id).is_some()
+            | self.recorded_coverage.remove(component_id).is_some();
         if removed_components || removed_coverage {
             self.generation = self.generation.wrapping_add(1);
             self.bump_revision(*component_id, Timestamp(i64::MIN));
@@ -722,22 +733,17 @@ impl TelemetryCache {
 
     /// Record that historical fetch has covered `[start, end)` (micros half-open).
     pub fn mark_covered(&mut self, component_id: ComponentId, start: Timestamp, end: Timestamp) {
-        if end.0 <= start.0 {
-            return;
-        }
-        // Refuse bogus "cover everything" marks.
-        if end.0 == i64::MAX {
-            bevy::log::warn!(
-                target: "elodin_series_store",
-                component = %component_id,
-                start = start.0,
-                "refusing mark_covered to i64::MAX"
-            );
-            return;
-        }
-        let intervals = self.coverage.entry(component_id).or_default();
-        intervals.push((start.0, end.0));
-        merge_intervals(intervals);
+        insert_coverage(&mut self.coverage, component_id, start, end);
+        insert_coverage(&mut self.recorded_coverage, component_id, start, end);
+    }
+
+    pub(crate) fn mark_prefetch_covered(
+        &mut self,
+        component_id: ComponentId,
+        start: Timestamp,
+        end: Timestamp,
+    ) {
+        insert_coverage(&mut self.coverage, component_id, start, end);
     }
 
     pub fn mark_page_covered(
@@ -747,12 +753,53 @@ impl TelemetryCache {
         end: Timestamp,
         timestamps: &[Timestamp],
     ) {
+        self.mark_page_covered_inner(id, start, end, timestamps, false);
+    }
+
+    pub(crate) fn mark_page_covered_closed(
+        &mut self,
+        id: ComponentId,
+        start: Timestamp,
+        end: Timestamp,
+        timestamps: &[Timestamp],
+    ) {
+        self.mark_page_covered_inner(id, start, end, timestamps, true);
+    }
+
+    fn mark_page_covered_inner(
+        &mut self,
+        id: ComponentId,
+        start: Timestamp,
+        end: Timestamp,
+        timestamps: &[Timestamp],
+        certify_empty_tail: bool,
+    ) {
         let retained = self.components.get(&id);
         let missing = timestamps
             .iter()
             .any(|time| retained.is_none_or(|series| !series.contains_key(time)));
         if !missing {
-            self.mark_covered(id, start, end);
+            let has_unreturned_tail = certify_empty_tail
+                && retained.is_some_and(|series| {
+                    let tail_start = timestamps
+                        .last()
+                        .map_or(start, |last| Timestamp(last.0.saturating_add(1)));
+                    tail_start < end && series.range(tail_start..end).next().is_some()
+                });
+            self.mark_prefetch_covered(id, start, end);
+            if certify_empty_tail && !has_unreturned_tail {
+                let recorded_end = timestamps
+                    .last()
+                    .map_or(end, |last| end.max(Timestamp(last.0.saturating_add(1))));
+                insert_coverage(&mut self.recorded_coverage, id, start, recorded_end);
+            } else if let Some(&last) = timestamps.last() {
+                insert_coverage(
+                    &mut self.recorded_coverage,
+                    id,
+                    start,
+                    Timestamp(last.0.saturating_add(1)),
+                );
+            }
         } else if let Some(series) = retained {
             let mut present = timestamps
                 .iter()
@@ -760,12 +807,12 @@ impl TelemetryCache {
                 .filter(|time| series.contains_key(time));
             if let Some(first) = present.next() {
                 let last = present.next_back().unwrap_or(first);
-                self.mark_covered(id, first, Timestamp(last.0.saturating_add(1)));
+                self.mark_prefetch_covered(id, first, Timestamp(last.0.saturating_add(1)));
             }
         }
     }
 
-    /// True when `range` is fully contained in recorded coverage for this component.
+    /// True when `range` is fully contained in fetch coverage for this component.
     pub fn is_covered(
         &self,
         component_id: &ComponentId,
@@ -774,33 +821,22 @@ impl TelemetryCache {
         self.first_uncovered(component_id, range).is_none()
     }
 
-    /// The start of the first gap in recorded coverage inside `range`.
+    /// True when `range` is certified to contain every DB-recorded sample.
+    pub fn is_recorded_covered(
+        &self,
+        component_id: &ComponentId,
+        range: &std::ops::Range<Timestamp>,
+    ) -> bool {
+        first_uncovered_in(self.recorded_coverage.get(component_id), range).is_none()
+    }
+
+    /// The start of the first gap in fetch coverage inside `range`.
     pub fn first_uncovered(
         &self,
         component_id: &ComponentId,
         range: &std::ops::Range<Timestamp>,
     ) -> Option<Timestamp> {
-        if range.end.0 <= range.start.0 {
-            return None;
-        }
-        let Some(intervals) = self.coverage.get(component_id) else {
-            return Some(range.start);
-        };
-        let mut cursor = range.start.0;
-        let end = range.end.0;
-        for &(a, b) in intervals {
-            if b <= cursor {
-                continue;
-            }
-            if a > cursor {
-                return Some(Timestamp(cursor));
-            }
-            cursor = cursor.max(b);
-            if cursor >= end {
-                return None;
-            }
-        }
-        (cursor < end).then_some(Timestamp(cursor))
+        first_uncovered_in(self.coverage.get(component_id), range)
     }
 
     /// Sample count in `[range.start, range.end)`.
@@ -827,8 +863,8 @@ impl TelemetryCache {
             .is_some_and(|s| s.range(range.start..range.end).next().is_some())
     }
 
-    /// First cached sample strictly after `after`. `None` unless coverage
-    /// vouches for the whole gap: outside a covered span the next cached sample
+    /// First cached sample strictly after `after`. `None` unless recorded coverage
+    /// vouches for the whole gap: outside a recorded span the next cached sample
     /// is not necessarily the next recorded one.
     pub fn next_sample_after(
         &self,
@@ -840,8 +876,8 @@ impl TelemetryCache {
             .range((Bound::Excluded(after), Bound::Unbounded))
             .next()?
             .0;
-        // `[after, next)` covered ⇒ nothing recorded hides in between.
-        self.is_covered(component_id, &(after..next))
+        // `[after, next)` certified recorded ⇒ nothing recorded hides in between.
+        self.is_recorded_covered(component_id, &(after..next))
             .then_some(next)
     }
 
@@ -857,7 +893,7 @@ impl TelemetryCache {
             .range((Bound::Unbounded, Bound::Excluded(before)))
             .next_back()?
             .0;
-        self.is_covered(component_id, &(prev..before))
+        self.is_recorded_covered(component_id, &(prev..before))
             .then_some(prev)
     }
 
@@ -873,6 +909,84 @@ impl TelemetryCache {
         let (last, _) = series.range(range.start..range.end).next_back()?;
         Some((*first, *last))
     }
+}
+
+fn insert_coverage(
+    map: &mut HashMap<ComponentId, Vec<(i64, i64)>>,
+    component_id: ComponentId,
+    start: Timestamp,
+    end: Timestamp,
+) {
+    if end.0 <= start.0 {
+        return;
+    }
+    // Refuse bogus "cover everything" marks.
+    if end.0 == i64::MAX {
+        bevy::log::warn!(
+            target: "elodin_series_store",
+            component = %component_id,
+            start = start.0,
+            "refusing mark_covered to i64::MAX"
+        );
+        return;
+    }
+    let intervals = map.entry(component_id).or_default();
+    intervals.push((start.0, end.0));
+    merge_intervals(intervals);
+}
+
+fn subtract_coverage(
+    map: &mut HashMap<ComponentId, Vec<(i64, i64)>>,
+    id: ComponentId,
+    start: i64,
+    end: i64,
+) {
+    if end <= start {
+        return;
+    }
+    if let Some(coverage) = map.get_mut(&id) {
+        let mut kept = Vec::new();
+        for &(a, b) in coverage.iter() {
+            if b <= start || a >= end {
+                kept.push((a, b));
+            } else {
+                if a < start {
+                    kept.push((a, start));
+                }
+                if b > end {
+                    kept.push((end, b));
+                }
+            }
+        }
+        *coverage = kept;
+    }
+}
+
+fn first_uncovered_in(
+    intervals: Option<&Vec<(i64, i64)>>,
+    range: &std::ops::Range<Timestamp>,
+) -> Option<Timestamp> {
+    if range.end.0 <= range.start.0 {
+        return None;
+    }
+    let Some(intervals) = intervals else {
+        return Some(range.start);
+    };
+    let mut cursor = range.start.0;
+    let end = range.end.0;
+    for &(a, b) in intervals {
+        if b <= cursor {
+            continue;
+        }
+        if a > cursor {
+            return Some(Timestamp(cursor));
+        }
+        cursor = cursor.max(b);
+        if cursor >= end {
+            return None;
+        }
+    }
+    (cursor < end).then_some(Timestamp(cursor))
 }
 
 fn merge_intervals(intervals: &mut Vec<(i64, i64)>) {

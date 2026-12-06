@@ -67,9 +67,6 @@ class Config:
     # Cascade PID controller gains
     control: Control
 
-    # drone GLB asset
-    drone_glb: str
-
     # Mass in kg
     mass: float
     # Moment of inertia diagonal in kg*m^2

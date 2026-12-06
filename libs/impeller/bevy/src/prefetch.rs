@@ -5,12 +5,13 @@ use std::time::Duration;
 
 use bevy::prelude::{Commands, InRef, Res, ResMut, Resource};
 use impeller::types::{ComponentId, ComponentView, OwnedPacket, PacketId, Timestamp};
-use impeller_wkt::{ComponentValue, GetTimeSeries, GetTimeSeriesPredecessor};
+use impeller_wkt::{ComponentValue, GetTimeSeries, GetTimeSeriesPredecessor, LastUpdated};
 use web_time::Instant;
 
 use super::playback::{self, block_query_range};
 use super::{
-    CommandsExt, ComponentSchemaRegistry, PacketGrantR, SeriesFetchPriority, TelemetryCache,
+    CommandsExt, ComponentSchemaRegistry, PacketGrantR, ReplayCachePolicy, SeriesFetchPriority,
+    TelemetryCache,
 };
 
 #[cfg(target_family = "wasm")]
@@ -195,7 +196,7 @@ pub fn apply_hold_anchor_payload(
             return false;
         };
         let range = Timestamp(i64::MIN)..Timestamp(end);
-        series_store.mark_covered(component_id, range.start, range.end);
+        series_store.mark_prefetch_covered(component_id, range.start, range.end);
         return series_store.is_covered(&component_id, &range);
     }
     let (Some(&timestamp), Some(schema)) = (timestamps.first(), schema_reg.0.get(&component_id))
@@ -443,12 +444,14 @@ pub enum VisiblePageOutcome {
     Invalid,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_visible_prefetch_page(
     pkt: &OwnedPacket<PacketGrantR>,
     component_id: ComponentId,
     req_start: Timestamp,
     req_end: Timestamp,
     limit: usize,
+    certify_empty_tail: bool,
     series_store: &mut TelemetryCache,
     schema_reg: &ComponentSchemaRegistry,
 ) -> VisiblePageOutcome {
@@ -458,13 +461,14 @@ fn apply_visible_prefetch_page(
     let (Ok(timestamps), Ok(buf)) = (time_series.timestamps(), time_series.data()) else {
         return VisiblePageOutcome::Invalid;
     };
-    apply_visible_prefetch_payload(
+    apply_visible_prefetch_payload_inner(
         timestamps,
         buf,
         component_id,
         req_start,
         req_end,
         limit,
+        certify_empty_tail,
         series_store,
         schema_reg,
     )
@@ -478,6 +482,31 @@ pub fn apply_visible_prefetch_payload(
     req_start: Timestamp,
     req_end: Timestamp,
     limit: usize,
+    series_store: &mut TelemetryCache,
+    schema_reg: &ComponentSchemaRegistry,
+) -> VisiblePageOutcome {
+    apply_visible_prefetch_payload_inner(
+        timestamps,
+        buf,
+        component_id,
+        req_start,
+        req_end,
+        limit,
+        false,
+        series_store,
+        schema_reg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_visible_prefetch_payload_inner(
+    timestamps: &[Timestamp],
+    buf: &[u8],
+    component_id: ComponentId,
+    req_start: Timestamp,
+    req_end: Timestamp,
+    limit: usize,
+    certify_empty_tail: bool,
     series_store: &mut TelemetryCache,
     schema_reg: &ComponentSchemaRegistry,
 ) -> VisiblePageOutcome {
@@ -507,12 +536,19 @@ pub fn apply_visible_prefetch_payload(
         };
         series_store.insert(component_id, timestamp, ComponentValue::from_view(view));
     }
+    let mark_final = |store: &mut TelemetryCache| {
+        if certify_empty_tail {
+            store.mark_page_covered_closed(component_id, req_start, req_end, timestamps);
+        } else {
+            store.mark_page_covered(component_id, req_start, req_end, timestamps);
+        }
+    };
     if timestamps.len() < limit {
-        series_store.mark_page_covered(component_id, req_start, req_end, timestamps);
+        mark_final(series_store);
         return VisiblePageOutcome::Complete;
     }
     let Some(last_ts) = timestamps.last().copied() else {
-        series_store.mark_page_covered(component_id, req_start, req_end, timestamps);
+        mark_final(series_store);
         return VisiblePageOutcome::Complete;
     };
     let next_start = Timestamp(last_ts.0.saturating_add(1));
@@ -580,6 +616,15 @@ fn send_series_page(
                 return;
             }
         }
+        // Only certify empty trailing intervals on confirmed closed recordings
+        // within the DB tip; live sessions may still record into future tails.
+        let closed_recording = world
+            .get_resource::<ReplayCachePolicy>()
+            .is_some_and(|policy| policy.enabled);
+        let certify_empty_tail = closed_recording
+            && world.get_resource::<LastUpdated>().is_some_and(|tip| {
+                tip.0 != Timestamp(i64::MIN) && cover_end.0 <= tip.0.0.saturating_add(1)
+            });
         send_admitted_page(
             key,
             attempt,
@@ -587,11 +632,13 @@ fn send_series_page(
             query,
             cover_end,
             limit,
+            certify_empty_tail,
             &mut world.commands(),
         );
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_admitted_page(
     key: PrefetchKey,
     attempt: u64,
@@ -599,6 +646,7 @@ fn send_admitted_page(
     query: Range<Timestamp>,
     cover_end: Timestamp,
     limit: usize,
+    certify_empty_tail: bool,
     commands: &mut Commands,
 ) {
     commands.send_req_reply_raw(
@@ -628,6 +676,7 @@ fn send_admitted_page(
                 query.start,
                 cover_end,
                 limit,
+                certify_empty_tail,
                 &mut series_store,
                 &schema_reg,
             ) {

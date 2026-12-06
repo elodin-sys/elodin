@@ -130,7 +130,7 @@ def world() -> tuple[el.World, el.EntityId]:
     )
 
     world.schematic(
-        build_schematic(drone_glb=Config.GLOBAL.drone_glb),
+        build_schematic(),
         "drone.kdl",
     )
     return world, drone
@@ -156,7 +156,14 @@ def system(only_rate_control: bool = False) -> el.System:
         non_effectors = (
             control.rate_flight_plan | control.rate_pid_state | control.rate_control | motors.output
         )
-    effectors = gravity | drag | motor_thrust_response | body_thrust | apply_body_forces
+    effectors = (
+        gravity
+        | drag
+        | motor_thrust_response
+        | motors.update_rotation
+        | body_thrust
+        | apply_body_forces
+    )
 
     INNER_RUN_COUNT = round(Config.GLOBAL.dt / Config.GLOBAL.fast_loop_time_step)
     assert INNER_RUN_COUNT == 3

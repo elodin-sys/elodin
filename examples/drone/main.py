@@ -2,14 +2,49 @@
 
 import sys
 
+import numpy as np
 import polars as pl
-import vehicles
-from config import Config
+import util
+from config import Config, Control, Frame
 from sim import system, world
 
-vehicles.TALON_QUAD_CONFIG.set_as_global()
-# vehicles.EDU_450_CONFIG.set_as_global()
+EDU_450_CONFIG = Config(
+    control=Control(
+        rate_pid_gains=np.array(
+            [
+                [0.40, 0.40, 2.50],  # P
+                [0.02, 0.02, 0.02],  # I
+                [0.05, 0.05, 0.01],  # D
+            ]
+        ),
+        angle_p_gains=np.array([4.0, 4.0, 1.0]),
+        motor_thrust_exponent=0.65,
+        motor_thrust_hover=0.35,
+        attitude_control_input_tc=0.1,
+        pilot_yaw_rate_tc=0.1,
+    ),
+    mass=1.0,
+    inertia_diagonal=np.array([0.1, 0.1, 0.2]),
+    start_pos=np.array([0.0, 0.0, 2.0]),
+    start_euler_angles=np.array([0.0, 0.0, 0.0]),
+    motor_positions=util.motor_positions(np.pi * np.array([0.25, -0.75, 0.75, -0.25]), 0.24),
+    motor_thrust_directions=np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ]
+    ),
+    motor_thrust_curve_path="./motor_thrust_curve.csv",
+    simulation_rate=300.0,
+    frame=Frame.QUAD_X,
+    fast_loop_time_step=(1.0 / 900.0),
+    simulation_time=30.0,
+    sensor_noise=True,
+)
 
+EDU_450_CONFIG.set_as_global()
 args = sys.argv[1:]
 world, drone = world()
 if "--telemetry" in args:

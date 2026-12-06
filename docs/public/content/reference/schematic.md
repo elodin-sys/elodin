@@ -181,7 +181,7 @@ viewport hdr=#true {
   - `glb`: `path` (required), `scale` (default 1.0), `translate` `(x,y,z)` (default 0s), `rotate` `(deg_x,deg_y,deg_z)` in degrees (default 0s). On DB record, local paths are stored as `db:…` and served over HTTP on replay; see [DB Asset Server](/reference/db-asset-server). Material overrides (both open-ended strengths, default 0.0 = use the GLB's own materials):
     - `emissivity`: brightens the surface — boosts the model's emissive by `4 × emissivity`, modulated by its base-color texture so the pattern still shows.
     - `glow` + `glow_color` (named color or tuple string, default white): view-dependent fresnel rim, in multiples of white — lights the silhouette so bloom can halo it. Only reads as a glow on an `hdr=#true` viewport; pair with [viewport bloom](#viewport-bloom) and keep `glow` above the bloom `threshold`.
-    - `animate` child nodes (optional, multiple): For rigged GLB models, animate specific joints/bones.
+    - `animate` child nodes (optional, multiple): Animate named GLB nodes, including joints/bones.
       - `joint`: required string; the exact name of the joint/bone in the GLB file.
       - `rotation_vector`: required EQL expression; must evaluate to a 3-element vector `(x, y, z)` where:
         - The vector direction is the rotation axis.
@@ -748,6 +748,38 @@ vector_arrow
   color 64 128 255
 }
 ```
+
+**Continuous rotation during playback**
+
+Each `animate` binding defaults to `interpolation="linear"`. The editor samples
+its F32/F64 inputs at the playhead **before** evaluating `rotation_vector` and
+constructing the quaternion. Record unwrapped degrees for spinning rotors so
+complete revolutions between samples are preserved. With samples 0° and 936°
+10 ms apart, the default joint is at 234° at 2.5 ms, including on backward seeks.
+
+Use `interpolation="step"` to hold recorded values instead:
+
+```kdl
+animate joint="Rotor" rotation_vector="(0, drone.phase[0], 0)" interpolation="step"
+```
+
+The Python equivalent is `ui.joint("Rotor", "(0, drone.phase[0], 0)",
+interpolation="step")`. KDL and Python use the same linear default. Existing
+schematics without the option now interpolate. **Wrapped-angle bindings must
+opt into step**: linear interpolation from +179° to −179° would pass through 0°.
+The Crazyflie and DB-client examples explicitly use step for their wrapped rotors.
+
+Interpolation is local to the binding: the same component can drive a smooth
+joint and a stepped joint while inspectors and raw plots retain recorded values.
+Matching floating-point shapes and a covered neighboring pair are required.
+Without a valid pair (including the live edge or a cache gap), the preceding
+recorded value is held; the editor does not extrapolate. Integer inputs hold their
+recorded values, even if the expression later casts them to floating point.
+
+For sparse telemetry, also include `"record_every_tick": "true"` in the metadata of
+the interpolated component when repeated values represent a stopped interval.
+The drone rotor phase does this so a later restart does not interpolate motion
+through an earlier stationary interval.
 
 Rigged GLB model with animated joints:
 

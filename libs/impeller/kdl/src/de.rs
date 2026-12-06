@@ -1824,7 +1824,24 @@ fn parse_object_3d(node: &KdlNode, src: &str) -> Result<Object3D, KdlSchematicEr
                     })?
                     .to_string();
 
+                let interpolation = match child.get("interpolation") {
+                    None => JointInterpolation::Linear,
+                    Some(value) => match value.as_string() {
+                        Some("linear") => JointInterpolation::Linear,
+                        Some("step") => JointInterpolation::Step,
+                        _ => {
+                            return Err(KdlSchematicError::InvalidValue {
+                                property: "interpolation".into(),
+                                node: "animate".into(),
+                                expected: "linear or step".into(),
+                                src: src.to_string(),
+                                span: child.span(),
+                            });
+                        }
+                    },
+                };
                 animations.push(JointAnimation {
+                    interpolation,
                     joint_name,
                     eql_expr,
                 });
