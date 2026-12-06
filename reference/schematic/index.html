@@ -780,7 +780,7 @@ When <code>near</code> is omitted, the camera controller derives it from the cur
 <ul>
 <li><code>emissivity</code>: brightens the surface — boosts the model's emissive by <code>4 × emissivity</code>, modulated by its base-color texture so the pattern still shows.</li>
 <li><code>glow</code> + <code>glow_color</code> (named color or tuple string, default white): view-dependent fresnel rim, in multiples of white — lights the silhouette so bloom can halo it. Only reads as a glow on an <code>hdr=#true</code> viewport; pair with <a href="/reference/schematic/#viewport-bloom">viewport bloom</a> and keep <code>glow</code> above the bloom <code>threshold</code>.</li>
-<li><code>animate</code> child nodes (optional, multiple): For rigged GLB models, animate specific joints/bones.
+<li><code>animate</code> child nodes (optional, multiple): Animate named GLB nodes, including joints/bones.
 <ul>
 <li><code>joint</code>: required string; the exact name of the joint/bone in the GLB file.</li>
 <li><code>rotation_vector</code>: required EQL expression; must evaluate to a 3-element vector <code>(x, y, z)</code> where:
@@ -1325,6 +1325,28 @@ suffix, .e.g., "0.3m" for 0.3 meters from origin (default "0.1m").</li>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">  label_position</span><span>=</span><span style="color: light-dark(#D33682, #D33682);">0.9</span><span> {</span></span>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">  color</span><span style="color: light-dark(#D33682, #D33682);"> 64</span><span style="color: light-dark(#D33682, #D33682);"> 128</span><span style="color: light-dark(#D33682, #D33682);"> 255</span></span>
 <span class="giallo-l"><span>}</span></span></code></pre>
+<p><strong>Continuous rotation during playback</strong></p>
+<p>Each <code>animate</code> binding defaults to <code>interpolation="linear"</code>. The editor samples
+its F32/F64 inputs at the playhead <strong>before</strong> evaluating <code>rotation_vector</code> and
+constructing the quaternion. Record unwrapped degrees for spinning rotors so
+complete revolutions between samples are preserved. With samples 0° and 936°
+10 ms apart, the default joint is at 234° at 2.5 ms, including on backward seeks.</p>
+<p>Use <code>interpolation="step"</code> to hold recorded values instead:</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="kdl"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">animate</span><span style="color: light-dark(#93A1A1, #93A1A1);"> joint</span><span style="color: light-dark(#93A1A1, #93A1A1);">=</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);">Rotor</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#93A1A1, #93A1A1);"> rotation_vector</span><span style="color: light-dark(#93A1A1, #93A1A1);">=</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);">(0, drone.phase[0], 0)</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#93A1A1, #93A1A1);"> interpolation</span><span style="color: light-dark(#93A1A1, #93A1A1);">=</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);">step</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span></span></code></pre>
+<p>The Python equivalent is <code>ui.joint("Rotor", "(0, drone.phase[0], 0)", interpolation="step")</code>. KDL and Python use the same linear default. Existing
+schematics without the option now interpolate. <strong>Wrapped-angle bindings must
+opt into step</strong>: linear interpolation from +179° to −179° would pass through 0°.
+The Crazyflie and DB-client examples explicitly use step for their wrapped rotors.</p>
+<p>Interpolation is local to the binding: the same component can drive a smooth
+joint and a stepped joint while inspectors and raw plots retain recorded values.
+Matching floating-point shapes and a covered neighboring pair are required.
+Without a valid pair (including the live edge or a cache gap), the preceding
+recorded value is held; the editor does not extrapolate. Integer inputs hold their
+recorded values, even if the expression later casts them to floating point.</p>
+<p>For sparse telemetry, also include <code>"record_every_tick": "true"</code> in the metadata of
+the interpolated component when repeated values represent a stopped interval.
+The drone rotor phase does this so a later restart does not interpolate motion
+through an earlier stationary interval.</p>
 <p>Rigged GLB model with animated joints:</p>
 <p>The <code>rotation_vector</code> is an angle-axis: the direction encodes the axis, and the
 magnitude encodes the angle in degrees.</p>
