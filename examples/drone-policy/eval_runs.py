@@ -803,7 +803,7 @@ def plot(curves, rows, baselines, names, seeds, pairs, path):
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
 
-    names = [n for n in names if any(f"{n}_s{s}" in curves for s in seeds)] or names
+    names = [n for n in names if any(curves.get(f"{n}_s{s}") for s in seeds)] or names
     width = 5.5 if len(names) <= 3 else 4.6
     fig, axes = plt.subplots(
         2, len(names), figsize=(width * len(names), 8), squeeze=False, sharex="col"
@@ -815,9 +815,9 @@ def plot(curves, rows, baselines, names, seeds, pairs, path):
         top, bottom = axes[0, j], axes[1, j]
         for seed in seeds:
             run = f"{name}_s{seed}"
-            if run not in curves:
+            c = curves.get(run)
+            if not c:
                 continue
-            c = curves[run]
             it = [p["iter"] + 1 for p in c]
             (line,) = top.plot(
                 it,

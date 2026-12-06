@@ -309,3 +309,14 @@ def test_seed_statistics_and_constants():
     assert [round(x, 4) for x in ci] == [0.7712, 0.8861]
     assert EV.seed_mean_ci([0.5])[1:] == (None, None)
     assert EV.VIO_LONG_LEN == VIO_LONG_LEN
+
+
+def test_eval_runs_plot_skips_empty_eval_curves(tmp_path):
+    pytest.importorskip("matplotlib")
+    import eval_runs
+
+    out = tmp_path / "curves.png"
+    rows = [{"run": "A_s0", "final_eval": [{"success_rate": 0.8, "mean_return": 100.0}]}]
+    baselines = [{"label": "B0", "final_eval": [{"success_rate": 0.7, "mean_return": 90.0}]}]
+    eval_runs.plot({"A_s0": []}, rows, baselines, ["A"], [0], [(1.0, 1.0)], str(out))
+    assert out.exists()
