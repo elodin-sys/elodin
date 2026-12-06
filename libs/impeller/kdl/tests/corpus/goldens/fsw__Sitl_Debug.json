@@ -956,18 +956,22 @@
             "animations": [
               {
                 "eql_expr": "(0, CONTROLMESSAGE.FIN_DEFLECTION_DEG[0], 0)",
+                "interpolation": "linear",
                 "joint_name": "Root.Fin_0"
               },
               {
                 "eql_expr": "(0, CONTROLMESSAGE.FIN_DEFLECTION_DEG[1], 0)",
+                "interpolation": "linear",
                 "joint_name": "Root.Fin_1"
               },
               {
                 "eql_expr": "(0, CONTROLMESSAGE.FIN_DEFLECTION_DEG[2], 0)",
+                "interpolation": "linear",
                 "joint_name": "Root.Fin_2"
               },
               {
                 "eql_expr": "(0, CONTROLMESSAGE.FIN_DEFLECTION_DEG[3], 0)",
+                "interpolation": "linear",
                 "joint_name": "Root.Fin_3"
               }
             ],
