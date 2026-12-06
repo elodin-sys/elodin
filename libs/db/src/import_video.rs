@@ -16,8 +16,9 @@ use re_mp4::{Mp4, StsdBoxContent, TrackKind};
 
 use crate::{AtomicTimestampExt, ComponentSchema, DB, Error, copy_file_native, utils};
 
-const REENCODE: &str =
-    "re-encode it with: ffmpeg -i in.mp4 -c:v libx264 -bf 0 -g 30 -pix_fmt yuv420p -an out.mp4";
+const REENCODE: &str = "re-encode it with: ffmpeg -i in.mp4 -fps_mode passthrough -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -c:v libx264 -bf 0 -g 30 -pix_fmt yuv420p -an out.mp4";
+/// yuv420p needs an even width and height. Padding keeps every source pixel.
+const EVEN_DIMENSIONS: &str = "pad=ceil(iw/2)*2:ceil(ih/2)*2";
 const FASTSTART: &str = "remux it with: ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4";
 
 fn invalid_input(message: impl Into<String>) -> Error {
@@ -67,9 +68,16 @@ fn reencode(video: &Path, fps: Option<f64>) -> Result<TemporaryVideo, Error> {
             "-movflags",
             "+faststart",
         ]);
-    if let Some(fps) = fps {
-        command.args(["-vf", &format!("fps={fps}")]);
-    }
+    // Without an explicit rate, pass each source timestamp through. The MP4
+    // muxer otherwise duplicates and drops frames to the container's nominal rate.
+    let filter = match fps {
+        Some(fps) => format!("fps={fps},{EVEN_DIMENSIONS}"),
+        None => {
+            command.args(["-fps_mode", "passthrough"]);
+            EVEN_DIMENSIONS.to_string()
+        }
+    };
+    command.args(["-vf", &filter]);
     let result = command.arg(&temporary.0).output().map_err(|err| {
         Error::Io(io::Error::new(
             err.kind(),

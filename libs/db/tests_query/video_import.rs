@@ -1,6 +1,7 @@
 //! `import-video` copies an MP4 into the asset tree and writes a frame index.
 
 use std::path::Path;
+use std::process::Command;
 
 use elodin_db::DB;
 use elodin_db::video_frames::{VideoFormat, VideoFrames};
@@ -264,6 +265,172 @@ fn reencode_preserves_the_frame_rate() {
             .all(|pair| pair[1] - pair[0] == FRAME_US),
         "{timestamps:?}"
     );
+}
+
+#[test]
+fn reencode_keeps_variable_frame_spacing() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let clip = tempdir.path().join("vfr.mp4");
+    let db_path = tempdir.path().join("db");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=64x48:rate=10:duration=1",
+        "-vf",
+        r"setpts=if(eq(mod(N\,2)\,0)\,N*0.15/TB\,(N*0.15+0.05)/TB)",
+        "-fps_mode",
+        "vfr",
+        "-c:v",
+        "libx264",
+        "-bf",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+        clip.to_str().unwrap(),
+    ]);
+    let source_pts = frame_pts_us(&clip);
+    assert!(
+        source_pts
+            .windows(2)
+            .any(|pair| pair[1] - pair[0] != 100_000),
+        "fixture should not already be constant 10 fps: {source_pts:?}"
+    );
+    new_db(&db_path, 0);
+
+    elodin_db::import_video::run(
+        db_path.clone(),
+        clip,
+        Some("vfr".into()),
+        None,
+        None,
+        Some(elodin_db::import_video::ReencodeOptions { fps: None }),
+    )
+    .expect("re-encode variable-rate video");
+
+    let db = DB::open(db_path).expect("DB::open");
+    let (timestamps, values) = index_rows(&db, "vfr");
+    let frames = &timestamps[..timestamps.len() - 1];
+    assert_eq!(values.len(), source_pts.len() + 1);
+    assert_eq!(values.last(), Some(&-1));
+    assert_eq!(frames.len(), source_pts.len());
+    for (stored, source) in frames.iter().zip(&source_pts) {
+        assert!(
+            (stored - source).abs() <= 1,
+            "stored {stored} source {source} in {frames:?}"
+        );
+    }
+}
+
+#[test]
+fn reencode_pads_odd_dimensions() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let raw = tempdir.path().join("odd.rgb");
+    let clip = tempdir.path().join("odd.mp4");
+    let db_path = tempdir.path().join("db");
+    std::fs::write(&raw, vec![0u8; 321 * 241 * 3]).expect("raw frame");
+    ffmpeg(&[
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        "321x241",
+        "-r",
+        "10",
+        "-i",
+        raw.to_str().unwrap(),
+        "-frames:v",
+        "1",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv444p",
+        "-bf",
+        "0",
+        clip.to_str().unwrap(),
+    ]);
+    new_db(&db_path, 0);
+
+    elodin_db::import_video::run(
+        db_path.clone(),
+        clip,
+        Some("odd".into()),
+        None,
+        None,
+        Some(elodin_db::import_video::ReencodeOptions { fps: None }),
+    )
+    .expect("re-encode odd dimensions");
+
+    let db = DB::open(db_path.clone()).expect("DB::open");
+    let (_timestamps, values) = index_rows(&db, "odd");
+    assert_eq!(values, vec![0, -1]);
+    let stored = db_path.join("assets/videos/odd.mp4");
+    let probed = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+            stored.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ffprobe");
+    assert!(probed.status.success(), "{probed:?}");
+    assert_eq!(String::from_utf8_lossy(&probed.stdout).trim(), "322,242");
+}
+
+fn ffmpeg(args: &[&str]) {
+    let output = Command::new("ffmpeg")
+        .arg("-nostdin")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-y")
+        .args(args)
+        .output()
+        .expect("ffmpeg");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn frame_pts_us(path: &Path) -> Vec<i64> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "frame=pts_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffprobe");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let pts = line
+                .split(',')
+                .next()
+                .unwrap_or(line)
+                .trim()
+                .parse::<f64>()
+                .unwrap_or_else(|err| panic!("pts {line:?}: {err}"));
+            (pts * 1_000_000.0).round() as i64
+        })
+        .collect()
 }
 
 #[test]

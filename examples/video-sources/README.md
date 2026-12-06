@@ -90,7 +90,7 @@ the clip's counter reads 0, and at 8 s it reads 3.
 - Without conversion flags, the video must be non-fragmented H.264 without
   B-frames. `import-video` copies that file unchanged and writes one `i64`
   sample index per frame. `--fps 16` converts it to 16 fps; `--reencode`
-  converts it without changing the source rate. For a rejected file it prints
+  converts it without changing frame timestamps. For a rejected file it prints
   the equivalent `ffmpeg` command. Keyframes a second or two apart keep
   scrubbing responsive.
 - Import while the database is stopped. A name can hold one clip, and it
