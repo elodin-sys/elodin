@@ -6,7 +6,7 @@ Estimators (attitude_estimate is what the actor observes):
   MEKF6 bias and covariance state; reset to mekf6.reset_values(q_hat).
 - "truth": attitude_estimate copied from world_pos at the head of the chain (oracle). The
   observation systems run at the end of the tick, so the actor sees the attitude one tick
-  (1/300 s) late, the same staleness as the MEKFs' sensor inputs.
+  (1/300 s) late, the same staleness as the MEKF sensor inputs.
 - "mekf18": the stock 18-state mekf.update_filter | mekf.att_est_error (equivalence tests).
 """
 

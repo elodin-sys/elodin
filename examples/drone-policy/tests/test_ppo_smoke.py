@@ -413,9 +413,9 @@ def check_devices(devices: int):
         ev = ppo.make_evaluate(env, 32, deterministic=False, devices=d)
         ev = jax.device_get(ev(ts.params["actor"], ts.obs_rms, jax.random.PRNGKey(5), 1.0))
         results.append((jax.device_get(ts), records, {k: float(v) for k, v in ev.items()}))
-    (ts1, rec1, ev1), (tsn, recn, evn) = results
+    (ts1, rec1, ev1), (tsn, recn, ev_n) = results
     assert rec1 == recn, (rec1, recn)
-    assert ev1 == evn, (ev1, evn)
+    assert ev1 == ev_n, (ev1, ev_n)
     for a, b in zip(jax.tree.leaves(ts1), jax.tree.leaves(tsn)):
         np.testing.assert_array_equal(a, b)
 
