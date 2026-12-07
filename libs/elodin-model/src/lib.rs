@@ -4,6 +4,7 @@
 #![cfg_attr(not(any(elodin_model = "aot", elodin_model = "jit")), allow(dead_code))]
 
 mod hook_adapter;
+mod witness;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

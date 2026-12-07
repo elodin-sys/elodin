@@ -165,8 +165,8 @@ metadata = json.loads(
     ).stdout
 )
 packages = {package["id"]: package for package in metadata["packages"]}
-revision = command_output("git", "rev-parse", "HEAD")
-if revision != "unknown" and command_output("git", "status", "--porcelain"):
+revision = os.environ.get("ELODIN_REVISION") or command_output("git", "rev-parse", "HEAD")
+if not os.environ.get("ELODIN_REVISION") and revision != "unknown" and command_output("git", "status", "--porcelain"):
     revision += "-dirty"
 package_build = {
     "backend": args.backend,
@@ -231,7 +231,13 @@ shutil.rmtree(args.package, ignore_errors=True)
 (args.package / "lib").mkdir()
 shutil.copy2(shared, args.package / "lib" / shared.name)
 shutil.copy2(static, args.package / "lib" / static.name)
-for header in ("elodin_model.h", "elodin_model.hpp", "elodin_step_hook.h"):
+for header in (
+    "elodin_model.h",
+    "elodin_model.hpp",
+    "elodin_step_hook.h",
+    "elodin_witness.h",
+    "elodin_witness.hpp",
+):
     shutil.copy2(CRATE / "include" / header, args.package / "include")
 shutil.copy2(CRATE / "ElodinModelConfig.cmake", args.package)
 for name in model_manifest["files"]:

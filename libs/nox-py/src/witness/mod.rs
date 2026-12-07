@@ -3,7 +3,7 @@
 //! through the `pre_commit` hooks without the systems or the DB.
 
 mod compare;
-mod format;
+use elodin_witness as format;
 mod record;
 mod replay;
 
@@ -22,40 +22,14 @@ use crate::native_hook::{Field, NativeStepHook};
 use crate::prepared::{BatchHandle, DeferredWrite, PreCommit};
 
 pub use compare::Mismatch;
+pub use elodin_witness::Block;
 pub use format::{HookLabel, Reader};
 pub use record::{Plan, Recorder, WitnessReport};
 
-use format::{BatchSchema, ChannelSchema, Digest, FieldSchema, Kind, RecordSchema, Schema};
+use format::{BatchSchema, ChannelSchema, FieldSchema, Kind, RecordSchema, Schema};
 
 /// Ticks kept exact before and after the first mismatch with a reference.
 const WINDOW: u64 = 16;
-
-/// Bytes of one tick's records, back to back, and their digests once hashed.
-#[derive(Default)]
-pub struct Block {
-    pub tick: u64,
-    pub timestamp: i64,
-    pub bytes: Vec<u8>,
-    /// Where each record ends in `bytes`, in schema order.
-    pub ends: Vec<usize>,
-    pub digests: Vec<Digest>,
-}
-
-impl Block {
-    pub fn record(&self, index: usize) -> &[u8] {
-        let start = index.checked_sub(1).map_or(0, |i| self.ends[i]);
-        &self.bytes[start..self.ends[index]]
-    }
-
-    fn clear(&mut self) {
-        self.bytes.clear();
-        self.ends.clear();
-    }
-
-    fn end_record(&mut self) {
-        self.ends.push(self.bytes.len());
-    }
-}
 
 /// Where a batch field's rows are in the world.
 pub struct FieldSource {
@@ -238,20 +212,7 @@ impl Layout {
 
     /// Hashes every hashed record of `block`; a channel no hook filled hashes to zeros.
     pub fn digest(&self, block: &mut Block) {
-        block.digests.clear();
-        for (index, record) in self.schema.records.iter().enumerate() {
-            if !record.hashed() {
-                continue;
-            }
-            let bytes = block.record(index);
-            block
-                .digests
-                .push(if record.kind == Kind::Channel && bytes.is_empty() {
-                    [0; 32]
-                } else {
-                    *blake3::hash(bytes).as_bytes()
-                });
-        }
+        self.schema.digest_block(block);
     }
 
     fn load_systems(&self, world: &mut World, block: &Block) {
