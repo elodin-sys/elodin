@@ -323,6 +323,77 @@ fn reencode_keeps_variable_frame_spacing() {
 }
 
 #[test]
+fn reencode_handles_duplicate_timestamps() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let clip = tempdir.path().join("dup.mp4");
+    let db_path = tempdir.path().join("db");
+    let frames = encode_frames();
+    // 90 kHz ticks: frames 0 and 1 share PTS 1; later frames use irregular VFR
+    // spacing whose total duration is coprime to 90_000 * 15 (1_350_000).
+    let pts_ticks: [u64; 15] = [
+        1, 1, 1_350, 7_200, 8_600, 14_000, 15_500, 20_450, 21_800, 27_200, 29_900, 33_500, 35_000,
+        39_503, 44_903,
+    ];
+    let mut muxer = MuxerBuilder::new(std::fs::File::create(&clip).expect("create mp4"))
+        .video(VideoCodec::H264, WIDTH as u32, HEIGHT as u32, 25.0)
+        .build()
+        .expect("muxer");
+    for (index, (frame, &ticks)) in frames.iter().zip(&pts_ticks).enumerate() {
+        let dts_ticks = if index == 0 { 0 } else { ticks };
+        muxer
+            .write_video_with_dts(
+                ticks as f64 / 90_000.0,
+                dts_ticks as f64 / 90_000.0,
+                frame,
+                annexb_contains_idr(frame),
+            )
+            .expect("write_video_with_dts");
+    }
+    muxer.finish().expect("finish");
+    new_db(&db_path, 0);
+
+    // Without --reencode, the duplicate timestamp at frame 1 is rejected.
+    elodin_db::import_video::run(
+        db_path.clone(),
+        clip.clone(),
+        Some("dup".into()),
+        None,
+        None,
+        None,
+    )
+    .expect_err("duplicate timestamps without reencode are rejected");
+    assert_untouched(&db_path, "dup");
+
+    elodin_db::import_video::run(
+        db_path.clone(),
+        clip,
+        Some("dup".into()),
+        None,
+        None,
+        Some(elodin_db::import_video::ReencodeOptions { fps: None }),
+    )
+    .expect("re-encode video with duplicate timestamps");
+
+    let db = DB::open(db_path).expect("DB::open");
+    let (timestamps, values) = index_rows(&db, "dup");
+    assert_eq!(values.last(), Some(&-1));
+    let stored = &timestamps[..timestamps.len() - 1];
+    assert_eq!(stored.len(), pts_ticks.len());
+    assert!(
+        stored.windows(2).all(|pair| pair[1] > pair[0]),
+        "timestamps must be strictly increasing: {stored:?}"
+    );
+    // Non-duplicate frames retain their source timestamps to within 1 µs.
+    for (&actual, &ticks) in stored[2..].iter().zip(&pts_ticks[2..]) {
+        let expected = ((i128::from(ticks - pts_ticks[0]) * 1_000_000) / 90_000) as i64;
+        assert!(
+            (actual - expected).abs() <= 1,
+            "stored {actual} expected {expected} in {stored:?}"
+        );
+    }
+}
+
+#[test]
 fn reencode_pads_odd_dimensions() {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let raw = tempdir.path().join("odd.rgb");

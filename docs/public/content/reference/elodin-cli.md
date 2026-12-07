@@ -1342,7 +1342,7 @@ Later frames keep their spacing from the imported file, so frame `i` lands at th
   Any other rejected file includes:
 
   ```bash
-  ffmpeg -i in.mp4 -fps_mode passthrough -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -c:v libx264 -bf 0 -g 30 -pix_fmt yuv420p -an out.mp4
+  ffmpeg -i in.mp4 -fps_mode vfr -enc_time_base 1/1000000 -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -c:v libx264 -bf 0 -g 30 -pix_fmt yuv420p -an out.mp4
   ```
 
   Keyframes a second or two apart (`-g` frames) keep scrubbing in the editor responsive. The file's own keyframe table is what the editor seeks with.
