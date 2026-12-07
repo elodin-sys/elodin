@@ -75,6 +75,7 @@ C++ programs.
 | Example | Description |
 | --- | --- |
 | [drone](./drone) | Quadcopter / quadplane, motor mixing, cascaded PID, MEKF |
+| [drone-policy](./drone-policy) | PPO throw-recovery policy trained via `World.to_jax` and deployed in-graph on Cranelift |
 | [rc-jet](./rc-jet) | Turbine RC jet: polynomial aero, ADI gauge, FPV camera, Death Valley terrain |
 | [betaflight-sitl](./betaflight-sitl) | Real Betaflight PID loop in lockstep over UDP |
 | [crazyflie-edu](./crazyflie-edu) | Crazyflie labs — same C controller in SITL and HITL |

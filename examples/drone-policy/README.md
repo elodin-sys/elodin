@@ -79,6 +79,30 @@ This example builds on the rigid-body plant, mixer, rate PID and IMU models in
     (`3.0, 3.0, 1.5` rad/s in body FLU) and collective
     `clip(HOVER_COLLECTIVE + COLLECTIVE_SCALE * a[3], 0.1, 1.0)`.
 
+### Reusable Elodin RL pattern
+
+The same train-in-JAX / deploy-in-graph architecture applies to other Elodin vehicles and control
+tasks (fixed-wing, rocket TVC, rovers, manipulators) without changing the trainer:
+
+- **Compile once with `World.to_jax` ([env.py](env.py)):** Build a 1-entity Elodin `World`, lower
+  its system once via `w.to_jax(system, simulation_rate=...)`, and index component slots from
+  `jax_sim.map`. `reset()` overwrites slot arrays in `state.sim` without rebuilding the world, and
+  `step()` runs `TICKS_PER_STEP` inside `jax.lax.scan`, so `jit`, `vmap`, and `pmap` scale to
+  thousands of parallel environments.
+- **Per-entity domain randomization without re-tracing ([plant_dr.py](plant_dr.py)):** Store
+  randomized physical parameters in a `transient: true` component (`DroneParams`) read inside
+  `@el.map` effectors rather than baking Python constants at trace time. Mark training-only state
+  `transient: true` to keep `elodin-db` logs lean during deployment.
+- **In-graph multi-rate deployment ([policy_system.py](policy_system.py)):** Load exported `.npz`
+  weights as `jnp` constants inside an `@el.map_seq` system and gate the forward pass behind
+  `jax.lax.cond` on a phase counter so hold ticks skip inference. Using `el.map_seq` avoids
+  per-entity unrolling in Cranelift (faster and avoids stack overflow at high entity counts).
+- **Task vs. trainer boundary:** [ppo.py](ppo.py) and [nn.py](nn.py) are task-agnostic — they only
+  require `obs_dim`, `critic_dim`, `act_dim`, `reset`, and `step`. To port to another task, replace
+  the observation/action seam ([policy_io.py](policy_io.py)), reward and termination
+  ([env.py](env.py)), and initial-state / DR samplers ([dr.py](dr.py)), then verify Cranelift vs.
+  JAX training-env parity as in [tests/test_deploy.py](tests/test_deploy.py) (`evaluate.py e6`).
+
 ### Files
 
 | Path | Role |
@@ -154,7 +178,7 @@ EDU_450_QUAD_CONFIG = Config(
         ),
         angle_p_gains=np.array([4.0, 4.0, 1.0]),
         motor_thrust_exponent=0.65,
-        motor_thrust_hover=0.286,
+        motor_thrust_hover=0.279,
         attitude_control_input_tc=0.1,
         pilot_yaw_rate_tc=0.1,
     ),
@@ -224,7 +248,8 @@ trim = plant_dr.hover_trim()
 pwm_ref, _, _, rpm_ref = cfg.thrust_curve()
 max_rpm = float(np.interp(params.MOT_PWM_THST_MAX, pwm_ref, rpm_ref))
 tw = 4.0 * kt * max_rpm**2 / (cfg.mass * 9.81)
-hover_pwm = float(np.interp(trim.rpm.mean(), rpm_ref, pwm_ref))
+order = np.argsort(rpm_ref)
+hover_pwm = float(np.interp(trim.rpm.mean(), rpm_ref[order], pwm_ref[order]))
 act = (hover_pwm - params.MOT_PWM_THST_MIN) / (params.MOT_PWM_THST_MAX - params.MOT_PWM_THST_MIN)
 a = cfg.control.motor_thrust_exponent
 hover_col = a * act**2 + (1.0 - a) * act
@@ -235,15 +260,15 @@ print(f"trim_rpm={trim.rpm.round(1)}, T/W={tw:.2f}, HOVER_COLLECTIVE={hover_col:
 For `EDU_450_QUAD_CONFIG` with the stock thrust curve, this prints:
 
 ```text
-trim_rpm=[15733.9 15733.9 15733.9 15733.9], T/W=3.45, HOVER_COLLECTIVE=0.285946
+trim_rpm=[15733.9 15733.9 15733.9 15733.9], T/W=3.45, HOVER_COLLECTIVE=0.278774
 ```
 
 Update the action and hover constants at the top of [policy_io.py](policy_io.py):
 
-- `HOVER_COLLECTIVE`: set to the computed hover collective (`0.285946` for `EDU_450_QUAD_CONFIG`, vs
-  `0.689509` for Talon). Set `control.motor_thrust_hover` in `vehicles.py` to match (`0.286`).
+- `HOVER_COLLECTIVE`: set to the computed hover collective (`0.278774` for `EDU_450_QUAD_CONFIG`, vs
+  `0.689509` for Talon). Set `control.motor_thrust_hover` in `vehicles.py` to match (`0.279`).
 - `COLLECTIVE_SCALE`: controls collective authority per unit `a[3]`, clipped to `[0.1, 1.0]`. Set
-  `1.0 - HOVER_COLLECTIVE` (`0.714`) for full throttle at `a[3] = +1`, or a smaller value (for
+  `1.0 - HOVER_COLLECTIVE` (`0.721`) for full throttle at `a[3] = +1`, or a smaller value (for
   example `0.35`) if a high-T/W quad is too sensitive near hover.
 - `HOVER_RATE_I`: rate-PID integrator seeded at reset. Set `np.array([0.0, 0.0, 0.0])` for flat
   uncanted motors (Talon uses `[0.0, 0.1067, 0.0]` because its rear motors are canted 3.75 deg
@@ -256,10 +281,12 @@ Update the action and hover constants at the top of [policy_io.py](policy_io.py)
 - **Domain randomization ([dr.py](dr.py)):** Check two ranges for your vehicle:
   1. *Thrust margin:* Talon's full-throttle T/W is 1.33, so `dr_sample()` uses `mass_scale` in
      `U(0.9, 1.1)` and `thrust_scale` in `U(0.95, 1.05)` to keep worst-case T/W near 1.15. Higher
-     T/W frames (such as `EDU_450_QUAD_CONFIG` at 3.45) support wider ranges.
+     T/W frames (such as `EDU_450_QUAD_CONFIG` at 3.45) support wider ranges; if you widen them,
+     also update the matching `/ 0.1` (`mass_scale`) and `/ 0.05` (`thrust_scale`) divisors in
+     `policy_io.dr_features()`.
   2. *Absolute disturbances:* `force` (`U(-1.0, 1.0)` N), `torque` (`U(-0.05, 0.05)` N m) and
      `drag_coeff` (`U(0.05, 0.2)`) are in absolute SI units. Scale them down for a sub-500 g micro
-     quad or up for a heavy-lift frame, and update the matching normalization divisors in
+     quad or up for a heavy-lift frame, and update their matching normalization divisors in
      `policy_io.dr_features()`.
 - **3D visual mesh ([policy_system.py](policy_system.py)):** `build_schematic()` renders
   `assets/edu-450-v2-drone.glb` with animated `Rotor_1`..`Rotor_4` joints. To use a custom `.glb`
@@ -429,7 +456,7 @@ Environment variables read by [main.py](main.py):
 | `DRONE_THROW` | `1` | Initial throw scale (`0` = hover trim at target, `1` = full throws) |
 | `DRONE_ESTIMATOR` | policy's `config.json` (`mekf6` fallback) | Override estimator (`mekf6`, `truth`, `mekf18`) |
 | `ELODIN_BACKEND` | `cranelift` | Simulation backend (`cranelift` or `jax-cpu`) |
-| `ELODIN_INTERACTIVE` | unset (`0`) | Set to `1` to enable interactive mode in `world.run(...)` |
+| `ELODIN_INTERACTIVE` | unset (`0`) | Set automatically to `1` by `elodin editor` (keeps the editor open at tick 1500) and `0` by `elodin run` |
 
 In the editor, [policy_system.py](policy_system.py) opens a 3D viewport aimed at the hover target
 `(0, 0, 2)` m alongside live `world_pos` and `policy_action` plots, with each drone rendered using
@@ -440,6 +467,10 @@ In the editor, [policy_system.py](policy_system.py) opens a 3D viewport aimed at
 To run a trained `policy.npz` without JAX or Elodin (for example in an external Python harness):
 
 ```python
+import sys
+
+sys.path.insert(0, "examples/drone-policy")
+
 import numpy as np
 from evaluate import NumpyPolicy
 
@@ -502,7 +533,10 @@ pytest examples/drone-policy/tests --runslow  # adds eval-suite harness and long
 ## Shipped Talon benchmark
 
 Reference evaluation of the shipped Talon policy ([policy/](policy), S-main8k seed 2) against the
-tuned B0/B1 cascade baselines.
+tuned B0/B1 cascade baselines. The tables and figures below were recorded on the pre-`#1027` Talon
+plant (`7bfa4493` / `f2c307d0`, before `plant_dr.py` matched `examples/drone/sim.py`'s
+`sign(yaw_factor)` reaction-torque scaling), so re-running [Reproduce](#reproduce) on current `main`
+gives slightly different numbers.
 
 ### Results
 
