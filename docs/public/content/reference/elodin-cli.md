@@ -1310,7 +1310,7 @@ elodin-db export-videos ./my-database -o ./videos --fps 60
 
 ## `elodin-db import-video`
 
-Copy an MP4 into the database unchanged and write a frame-index time series, so a `video_stream` panel with the same name plays it in sync with the recording. The file lands at `assets/videos/<name>.mp4`. Component `<name>` stores one `i64` sample index per frame, at that frame's display time, and a final `-1` at the end of the last frame. Its `video.asset` metadata is the asset key. The editor reads the file's `moov` box and the samples near the playhead over HTTP `Range`.
+Copy an MP4 into the database and write a frame-index time series, so a `video_stream` panel with the same name plays it in sync with the recording. The file lands at `assets/videos/<name>.mp4`. Component `<name>` stores one `i64` sample index per frame, at that frame's display time, and a final `-1` at the end of the last frame. Its `video.asset` metadata is the asset key. The editor reads the file's `moov` box and the samples near the playhead over HTTP `Range`.
 
 Import while the database is stopped.
 
@@ -1323,15 +1323,17 @@ Import while the database is stopped.
 
 ###### **Options**
 
+* `--fps <FPS>` — Re-encode the video at this frame rate before importing. This also converts it to importable H.264 without B-frames.
+* `--reencode` — Re-encode the video as importable H.264 without changing frame timestamps, including a variable frame rate. An odd width or height is padded to the next even size.
 * `--name <NAME>` — Component name for the video, and the name the panel uses. Defaults to the file name without its extension. Must be a single path segment.
 * `--offset <DURATION>` — Time from the database's playback start to the first frame, for example `5s`, `1500ms`, or `5000000us` (`µs` is the same as `us`, and `ns` is nanoseconds). A bare number is microseconds and prints a warning. The playback start is the recorded start time, or the first sample when none was recorded. Default: `0`.
 * `--start-timestamp <TIMESTAMP>` — Absolute timestamp of the first frame since the Unix epoch, for example `1764547200s` or `1764547200000000us` (`µs` is the same as `us`, and `ms` and `ns` are accepted). A bare number is microseconds, for example a value copied with the editor TIME field's **µs** button. Conflicts with `--offset`.
 
-Later frames keep their spacing from the file, so frame `i` lands at the first frame's timestamp plus its presentation time. The stored value is the sample index, not the frame bytes.
+Later frames keep their spacing from the imported file, so frame `i` lands at the first frame's timestamp plus its presentation time. The stored value is the sample index, not the frame bytes. Without `--fps` or `--reencode`, the source file is copied unchanged.
 
 ###### **Requirements**
 
-- The video must be H.264, non-fragmented, and stored in display order (no B-frames). A fragmented file is rejected with:
+- Without `--fps` or `--reencode`, the video must be H.264, non-fragmented, and stored in display order (no B-frames). A fragmented file is rejected with:
 
   ```bash
   ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4
@@ -1340,7 +1342,7 @@ Later frames keep their spacing from the file, so frame `i` lands at the first f
   Any other rejected file includes:
 
   ```bash
-  ffmpeg -i in.mp4 -c:v libx264 -bf 0 -g 30 -pix_fmt yuv420p -an out.mp4
+  ffmpeg -i in.mp4 -fps_mode vfr -enc_time_base 1/1000000 -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -c:v libx264 -bf 0 -g 30 -pix_fmt yuv420p -an out.mp4
   ```
 
   Keyframes a second or two apart (`-g` frames) keep scrubbing in the editor responsive. The file's own keyframe table is what the editor seeks with.
@@ -1355,4 +1357,10 @@ elodin-db import-video ./flight-db flight.mp4 --name drone.fpv --offset 5s
 
 # First frame at an absolute timestamp copied from the editor
 elodin-db import-video ./flight-db flight.mp4 --name drone.fpv --start-timestamp 1764547200s
+
+# Convert to 16 fps and import
+elodin-db import-video ./flight-db flight.mov --name drone.fpv --fps 16
+
+# Normalize the codec and container while preserving each frame's timestamp
+elodin-db import-video ./flight-db flight.mov --name drone.fpv --reencode
 ```
