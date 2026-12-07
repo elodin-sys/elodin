@@ -660,7 +660,7 @@ A mismatch names the `tick`, the `stage`, the `hook`, the record by its `kind` (
 
 A file is the magic `ELWITNES`, the format version (`1`) and a JSON header with the schema, its digest and the labels; then one frame per tick, with the tick, its timestamp, a digest per hashed record and, when kept, every record's bytes; then a JSON trailer with the tick count, the root and the run's failure, if any. A version other than `1` is refused. Comparison never looks at the labels.
 
-Any program can write one; [many-agents-cpp](https://github.com/elodin-sys/elodin/blob/main/examples/many-agents-cpp/cpp/witness.cpp) does from C++. All integers are little-endian:
+Any program can write one; C and C++ programs can use `libelodin_model`'s [`elodin_witness.h`](https://github.com/elodin-sys/elodin/blob/main/libs/elodin-model/include/elodin_witness.h), as [many-agents-cpp](https://github.com/elodin-sys/elodin/tree/main/examples/many-agents-cpp) does. All integers are little-endian:
 
 ```text
 file    := "ELWITNES" version:u32 header_len:u32 header_json frame* trailer
