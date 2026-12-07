@@ -214,8 +214,8 @@ mv logstream-db /tmp/qa-db/logstream
 #### - [ ] DB-102 — Generate: video-stream H.264 DB
 
 - **Priority:** P1 | **Mode:** agent | **Requires:** SDK-001
-- **Description:** Runs the video-stream example headlessly: GStreamer `videotestsrc → x264enc → elodinsink` ingests real H.264 NALs into the `test-video` message log alongside the rolling-ball sim. Optional receivers (`rtsp-receiver` without `RTSP_URL`, OBS SRT) may exit 0 immediately — s10 leaves the sim and GStreamer pipeline running (sidecar Ok exits do not cancel the group). Its `db_path="./video-stream-db"` is repo-root-relative; move it afterwards. No display needed — the pipeline is software-only.
-- **Expected duration:** ~2.5 min (first run builds `libgstelodin.so`)
+- **Description:** Runs the video-stream example headlessly: GStreamer `videotestsrc → x264enc → elodinsink` ingests real H.264 NALs into the `test-video` message log alongside the rolling-ball sim. Optional receivers (`rtsp-receiver` without `RTSP_URL`, OBS SRT) may exit 0 immediately — s10 leaves the sim and GStreamer pipeline running (sidecar Ok exits do not cancel the group). Its `db_path="./video-stream-db"` is repo-root-relative; move it afterwards. No display needed — the pipeline is software-only. Requires `elodinsink` from `SDK-001`'s `just install` in the same shell (`ELODIN_SHELL_ID`), or `nix develop .#run`.
+- **Expected duration:** ~1.5 min (uses `elodinsink` installed by `SDK-001`)
 
 **Steps**
 

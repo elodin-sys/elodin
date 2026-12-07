@@ -8,6 +8,7 @@
 - **(feat)** `elodin upload --fps` applies a strict video frame-rate cap (default 24) while preserving retained recording timestamps.
 - **(feat)** `elodin-db import-video --fps` re-encodes at a requested frame rate. `--reencode` normalizes the video to importable H.264 without changing frame timestamps.
 - **(feat)** `libelodin_model` writes deterministic witnesses from C and C++ (`elodin_witness.h`, `elodin::WitnessWriter`) that `elodin determinism compare` checks against Elodin's; many-agents-cpp now uses it. Nix adds `elodin-model-packager`, an offline `package.py`, and `elodin-step-hook-headers` ([#1049](https://github.com/elodin-sys/elodin/pull/1049)).
+- **(chore)** Remove the Nix-built `elodinsink` package from the default `nix develop` shell so source edits no longer trigger full Nix rebuilds on shell entry. `just install` (and `just install elodinsink`) now builds `elodinsink` with Cargo into the shell's isolated `lib/gstreamer-1.0` directory on `GST_PLUGIN_PATH`; `nix develop .#run`, `nix build .#elodinsink`, and Aleph keep the Nix package.
 
 ## v0.22.0
 - **(breaking)** `sensor_camera` removes `camera_model` and its Boson preset. Pass `width`, `height` and all parameters for the selected effect. LWIR also requires `ev100`. The default frame rate is 30 fps. See `examples/rc-jet/boson640p.py` for the replacement profile ([#1020](https://github.com/elodin-sys/elodin/pull/1020)).

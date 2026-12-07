@@ -82,9 +82,7 @@
           ];
         };
 
-        config.packages = pkgs.elodin;
-
-        shells = pkgs.callPackage ./nix/shell.nix {inherit config rustToolchain;};
+        shells = pkgs.callPackage ./nix/shell.nix {inherit rustToolchain;};
       in {
         packages = with pkgs.elodin; {
           inherit elodin-cli elodin-db elodin-db-protos elodin-step-hook-headers elodin-model-packager elodin-web elodinsink rtsp-streamer;
