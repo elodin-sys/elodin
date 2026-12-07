@@ -61,7 +61,7 @@ pub struct QueryPlotData {
     pub x_offset: f64,
     pub y_offset: f64,
     pub last_refresh: Option<Instant>,
-    pub(crate) last_response_request: Option<Instant>,
+    pub(crate) pending_request: Option<Instant>,
     pub earliest_timestamp: Option<impeller::types::Timestamp>,
 }
 
@@ -87,7 +87,7 @@ impl Default for QueryPlotData {
             x_offset: Default::default(),
             y_offset: Default::default(),
             last_refresh: Some(Instant::now()),
-            last_response_request: None,
+            pending_request: None,
             earliest_timestamp: None,
         }
     }
@@ -115,7 +115,19 @@ impl QueryPlotData {
         }
     }
 
+    fn should_refresh(&self, now: Instant) -> bool {
+        match self.last_refresh {
+            None => !self.data.query.is_empty(),
+            Some(last) => {
+                self.pending_request.is_none()
+                    && self.data.auto_refresh
+                    && now.duration_since(last) >= self.refresh_delay()
+            }
+        }
+    }
+
     fn record_error(&mut self, response: ErrorResponse, now: Instant) {
+        self.pending_request = None;
         let base = self.data.refresh_interval;
         let retry_delay = self
             .refresh_delay()
@@ -130,9 +142,7 @@ impl QueryPlotData {
     }
 
     fn begin_refresh(&mut self, now: Instant) {
-        if self.last_refresh.is_none() {
-            self.last_response_request = Some(now);
-        }
+        self.pending_request = Some(now);
         if !matches!(self.state, QueryPlotState::Error { .. }) {
             self.state = QueryPlotState::Requested(now);
         }
@@ -261,13 +271,8 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
         }
 
         ui.vertical(|ui| {
-            let should_refresh = if let Some(last_refresh) = plot.last_refresh {
-                plot.data.auto_refresh && last_refresh.elapsed() >= plot.refresh_delay()
-            } else {
-                !plot.data.query.is_empty()
-            };
-            if should_refresh {
-                let started = Instant::now();
+            let started = Instant::now();
+            if plot.should_refresh(started) {
                 plot.begin_refresh(started);
                 let query = match plot.data.query_type {
                     QueryType::SQL => Ok(plot.data.query.to_string()),
@@ -275,7 +280,6 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
                 };
                 match query {
                     Err(description) => {
-                        plot.last_response_request = Some(started);
                         plot.record_error(ErrorResponse { description }, started);
                     }
                     Ok(query) => state.commands.send_req_reply(
@@ -287,14 +291,10 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
                             let Ok(mut plot) = states.get_mut(entity) else {
                                 return true;
                             };
-                            // A slow older response must not undo a newer success or failure.
-                            if plot
-                                .last_response_request
-                                .is_some_and(|last| started < last)
-                            {
+                            // A manual refresh can supersede an unfinished stream.
+                            if plot.pending_request != Some(started) {
                                 return true;
                             }
-                            plot.last_response_request = Some(started);
                             match res {
                                 Ok(ipc) => {
                                     if let Some(batch) = ipc.batch {
@@ -320,6 +320,7 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
                                     plot.record_error(err, Instant::now());
                                 }
                             }
+                            plot.pending_request = None;
                             true
                         },
                     ),
@@ -582,6 +583,26 @@ mod tests {
             columns.push(Arc::new(Float64Array::from(vec![i as f64, i as f64 + 1.0])));
         }
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    }
+
+    #[test]
+    fn slow_request_blocks_automatic_retries_until_its_reply() {
+        let mut plot = QueryPlotData::default();
+        plot.data.auto_refresh = true;
+        let start = Instant::now();
+        plot.begin_refresh(start);
+        let reply = start + Duration::from_secs(5);
+        assert!(!plot.should_refresh(reply));
+        plot.record_error(
+            ErrorResponse {
+                description: "denied".into(),
+            },
+            reply,
+        );
+        assert!(!plot.should_refresh(reply + Duration::from_millis(999)));
+        assert!(plot.should_refresh(reply + Duration::from_secs(1)));
+        plot.begin_refresh(reply + Duration::from_secs(1));
+        assert!(!plot.should_refresh(reply + Duration::from_secs(10)));
     }
 
     #[test]
