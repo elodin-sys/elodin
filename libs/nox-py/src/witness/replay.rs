@@ -5,10 +5,10 @@ use impeller::types::Timestamp;
 use serde::Serialize;
 
 use super::compare::{Mismatch, locate};
-use super::format::{Reader, Tick};
 use super::{Block, Channels, Layout};
 use crate::World;
 use crate::prepared::PreCommit;
+use elodin_witness::{Reader, Tick};
 
 #[derive(Debug, Serialize)]
 pub struct ReplayReport {

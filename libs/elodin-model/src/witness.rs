@@ -31,20 +31,10 @@ pub struct ElodinWitnessRecord {
     pub hashed: u32,
 }
 
-struct RecordMeta {
-    stage: usize,
-    kind: u32,
-    name: CString,
-    batch: i64,
-    index: usize,
-    row_bytes: usize,
-    hashed: bool,
-}
-
 pub struct ElodinWitness {
     schema: Schema,
     stages: Vec<CString>,
-    records: Vec<RecordMeta>,
+    record_names: Vec<CString>,
     writer: Option<Writer>,
     block: Block,
     in_tick: bool,
@@ -95,21 +85,11 @@ fn open_witness(
         .iter()
         .map(|s| CString::new(s.as_str()).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
-    let records = schema
+    let record_names = schema
         .records
         .iter()
-        .map(|r| {
-            Ok(RecordMeta {
-                stage: r.stage,
-                kind: kind_code(r.kind),
-                name: CString::new(r.name.as_str()).map_err(|e| e.to_string())?,
-                batch: r.batch.map_or(-1, |b| b as i64),
-                index: r.index,
-                row_bytes: r.row_bytes as usize,
-                hashed: r.hashed(),
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+        .map(|r| CString::new(r.name.as_str()).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let header = Header::new(schema.clone(), labels);
     let file = File::create(path).map_err(|e| format!("cannot create witness {path}: {e}"))?;
@@ -118,7 +98,7 @@ fn open_witness(
     Ok(ElodinWitness {
         schema,
         stages,
-        records,
+        record_names,
         writer: Some(writer),
         block: Block::default(),
         in_tick: false,
@@ -184,7 +164,7 @@ pub unsafe extern "C" fn elodin_witness_stage_name(
 /// `witness` is null or from `elodin_witness_open`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn elodin_witness_record_count(witness: *const ElodinWitness) -> usize {
-    unsafe { witness.as_ref() }.map_or(0, |w| w.records.len())
+    unsafe { witness.as_ref() }.map_or(0, |w| w.record_names.len())
 }
 
 /// # Safety
@@ -205,19 +185,20 @@ pub unsafe extern "C" fn elodin_witness_record_info(
                 size_of::<ElodinWitnessRecord>()
             ));
         }
-        let meta = witness
+        let entry = witness
+            .schema
             .records
             .get(record)
             .ok_or_else(|| format!("no witness record {record}"))?;
         *output = ElodinWitnessRecord {
             struct_size: size_of::<ElodinWitnessRecord>(),
-            stage: meta.stage,
-            kind: meta.kind,
-            name: meta.name.as_ptr(),
-            batch: meta.batch,
-            index: meta.index,
-            row_bytes: meta.row_bytes,
-            hashed: u32::from(meta.hashed),
+            stage: entry.stage,
+            kind: kind_code(entry.kind),
+            name: witness.record_names[record].as_ptr(),
+            batch: entry.batch.map_or(-1, |b| b as i64),
+            index: entry.index,
+            row_bytes: entry.row_bytes as usize,
+            hashed: u32::from(entry.hashed()),
         };
         Ok(())
     })

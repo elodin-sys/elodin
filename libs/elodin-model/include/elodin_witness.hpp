@@ -1,4 +1,13 @@
-// C++17 RAII wrapper over elodin_witness.h.
+// C++17 wrapper over elodin_witness.h, which writes Elodin's deterministic witness.
+//
+//     auto witness = elodin::WitnessWriter::from_schema_file("run.witness", "witness-schema.json");
+//     witness.begin(tick, timestamp);
+//     witness.add(position.data(), position.size() * sizeof(double));   // one per records()
+//     witness.end();
+//     const std::string root = witness.finish();
+//
+// A failure throws std::runtime_error with the library's message. Use a writer from one thread
+// at a time; code built without exceptions uses elodin_witness.h.
 #ifndef ELODIN_WITNESS_HPP
 #define ELODIN_WITNESS_HPP
 
