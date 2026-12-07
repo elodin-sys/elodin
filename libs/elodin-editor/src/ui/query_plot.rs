@@ -115,6 +115,22 @@ impl QueryPlotData {
         }
     }
 
+    /// Treat a stream with no reply or batch for 30 seconds as a failed attempt.
+    fn expire_stalled_request(&mut self, now: Instant) {
+        if self.pending_request.is_some()
+            && self
+                .last_refresh
+                .is_some_and(|activity| now.duration_since(activity) >= Duration::from_secs(30))
+        {
+            self.record_error(
+                ErrorResponse {
+                    description: "Query timed out waiting for a response".into(),
+                },
+                now,
+            );
+        }
+    }
+
     fn should_refresh(&self, now: Instant) -> bool {
         match self.last_refresh {
             None => !self.data.query.is_empty(),
@@ -272,6 +288,7 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
 
         ui.vertical(|ui| {
             let started = Instant::now();
+            plot.expire_stalled_request(started);
             if plot.should_refresh(started) {
                 plot.begin_refresh(started);
                 let query = match plot.data.query_type {
@@ -310,6 +327,8 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
                                                 commands.entity(line_entity).despawn();
                                             }
                                             plot.state = QueryPlotState::Results;
+                                            plot.last_refresh =
+                                                plot.last_refresh.map(|_| Instant::now());
                                             return false;
                                         }
                                     } else {
@@ -583,6 +602,23 @@ mod tests {
             columns.push(Arc::new(Float64Array::from(vec![i as f64, i as f64 + 1.0])));
         }
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    }
+
+    #[test]
+    fn stalled_stream_expires_after_its_last_batch_and_retries() {
+        let mut plot = QueryPlotData::default();
+        plot.data.auto_refresh = true;
+        let start = Instant::now();
+        plot.begin_refresh(start);
+        let batch = start + Duration::from_secs(20);
+        plot.last_refresh = Some(batch);
+        plot.expire_stalled_request(start + Duration::from_secs(31));
+        assert_eq!(plot.pending_request, Some(start));
+        let deadline = batch + Duration::from_secs(30);
+        plot.expire_stalled_request(deadline);
+        assert!(plot.pending_request.is_none());
+        assert!(!plot.should_refresh(deadline));
+        assert!(plot.should_refresh(deadline + Duration::from_secs(1)));
     }
 
     #[test]
