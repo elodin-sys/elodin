@@ -10,6 +10,7 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 cranelift-mlir.path = "../cranelift-mlir"
+elodin-witness.path = "../elodin-witness"
 libloading = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

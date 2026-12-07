@@ -98,7 +98,8 @@ produces:
 
 - `ElodinModel::shared`, the relocatable shared library;
 - `ElodinModel::static`, the static library;
-- `elodin_model.h`, `elodin_model.hpp`, and `elodin_step_hook.h`;
+- `elodin_model.h`, `elodin_model.hpp`, `elodin_step_hook.h`, `elodin_witness.h`, and
+  `elodin_witness.hpp`;
 - the schema, state, StableHLO, AOT object, model and build manifests, and runtime SBOM.
 
 A program that does not use CMake links either library directly:
@@ -124,7 +125,9 @@ python3.11 libs/elodin-model/package.py model/ ElodinModel/ --cpu generic
 Build there, outside the Nix shell, for a library that needs only the system's glibc.
 
 The embedded build information, `elodin_model_build_info()`, is the JSON a run manifest needs:
-compile time, Elodin revision, toolchain, target, and the hashes of the model's files. The SBOM
+compile time, Elodin revision, toolchain, target, and the hashes of the model's files. The
+revision is the checkout's `git rev-parse HEAD`, or `ELODIN_REVISION` where there is no git
+checkout, as in the Nix `elodin-model-packager`. The SBOM
 lists the library's normal dependencies for the packaging platform, with the license files
 their sources ship. The compiler crates the `jit` backend uses are listed for `aot` too, although
 the linker leaves them out of an `aot` shared library.
@@ -133,8 +136,8 @@ the linker leaves them out of an `aot` shared library.
 
 `tests/fixtures/rooms` is a model small enough to check in: two rooms whose temperatures move
 toward a commanded ambient temperature. The unit tests open it, and `tests/cpp` packages it
-and checks the C interface, the C++ wrapper, the hook loader and concurrent instances against
-known answers, with the compiler warnings a strict consumer enables:
+and checks the C interface, the C++ wrapper, the hook loader, the witness writer and concurrent
+instances against known answers, with the compiler warnings a strict consumer enables:
 
 ```sh
 bash scripts/ci/elodin_model_abi.sh                  # this machine, in nix develop
@@ -166,7 +169,8 @@ The caller decides where that call belongs. `elodin_model_step` never invokes it
 
 `elodin determinism inspect --json TRACE` validates a witness and prints its schema, labels,
 trailer, and exact-byte inventory; `--schema PATH` extracts the validated schema for an outside
-runtime.
+runtime. That runtime writes its own witness with `elodin_witness.h`, or `elodin::WitnessWriter`
+in `elodin_witness.hpp`, for `elodin determinism compare` to check against Elodin's.
 
 ## Constraints
 
