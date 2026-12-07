@@ -22,7 +22,7 @@
     python313
     pkgs.coreutils
   ];
-  # Rust's std links -liconv on Darwin; outside a Nix build the wrapped cc does not find it.
+  # Rust links -liconv on Darwin, and outside a Nix build the wrapped cc cannot find it.
   libraryPath = lib.makeLibraryPath [pkgs.libiconv];
 in
   pkgs.stdenvNoCC.mkDerivation {
@@ -49,7 +49,8 @@ in
       export PATH="@runtimePath@''${PATH:+:$PATH}"
       export LIBRARY_PATH="@libraryPath@''${LIBRARY_PATH:+:$LIBRARY_PATH}"
       export ELODIN_REVISION="''${ELODIN_REVISION:-@elodinRevision@}"
-      export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-''${TMPDIR:-/tmp}/elodin-model-cargo}"
+      # Store files all have mtime 1, so cargo cannot tell this source from another packager's.
+      export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-''${TMPDIR:-/tmp}/elodin-model-cargo}/@outName@"
       export CARGO_HOME="''${CARGO_TARGET_DIR}/cargo-home"
       mkdir -p "$CARGO_HOME"
       cp -f "@out@/share/cargo-config.toml" "$CARGO_HOME/config.toml"
@@ -59,6 +60,7 @@ in
       EOF
       substituteInPlace "$out/bin/elodin-model-packager" \
         --replace-fail "@out@" "$out" \
+        --replace-fail "@outName@" "$(basename "$out")" \
         --replace-fail "@runtimePath@" "${runtimePath}" \
         --replace-fail "@libraryPath@" "${libraryPath}" \
         --replace-fail "@elodinRevision@" "${elodinRevision}" \
