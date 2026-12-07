@@ -1004,8 +1004,7 @@ fn parse_panel(node: &KdlNode, kdl_src: &str) -> Result<Panel, KdlSchematicError
         "hierarchy" => Ok(Panel::Hierarchy),
         "schematic_tree" => Ok(Panel::SchematicTree(parse_name(node))),
         "data_overview" => Ok(Panel::DataOverview(parse_name(node))),
-        "video_stream" => parse_video_stream(node),
-        "sensor_view" => parse_sensor_view(node),
+        "video_stream" | "sensor_view" => parse_video_stream(node),
         "log_stream" => parse_log_stream(node),
         _ => Err(KdlSchematicError::UnknownNode {
             node_type: node.name().to_string(),
@@ -1642,20 +1641,6 @@ fn parse_video_stream(node: &KdlNode) -> Result<Panel, KdlSchematicError> {
     Ok(Panel::VideoStream(VideoStream { msg_name, name }))
 }
 
-fn parse_sensor_view(node: &KdlNode) -> Result<Panel, KdlSchematicError> {
-    let msg_name = node
-        .entries()
-        .iter()
-        .find(|e| e.name().is_none())
-        .and_then(|e| e.value().as_string())
-        .unwrap_or_default()
-        .to_string();
-
-    let name = parse_name(node);
-
-    Ok(Panel::SensorView(SensorView { msg_name, name }))
-}
-
 fn parse_log_stream(node: &KdlNode) -> Result<Panel, KdlSchematicError> {
     let msg_name = node
         .entries()
@@ -1839,7 +1824,24 @@ fn parse_object_3d(node: &KdlNode, src: &str) -> Result<Object3D, KdlSchematicEr
                     })?
                     .to_string();
 
+                let interpolation = match child.get("interpolation") {
+                    None => JointInterpolation::Linear,
+                    Some(value) => match value.as_string() {
+                        Some("linear") => JointInterpolation::Linear,
+                        Some("step") => JointInterpolation::Step,
+                        _ => {
+                            return Err(KdlSchematicError::InvalidValue {
+                                property: "interpolation".into(),
+                                node: "animate".into(),
+                                expected: "linear or step".into(),
+                                src: src.to_string(),
+                                span: child.span(),
+                            });
+                        }
+                    },
+                };
                 animations.push(JointAnimation {
+                    interpolation,
                     joint_name,
                     eql_expr,
                 });

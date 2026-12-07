@@ -10,8 +10,10 @@ use bevy_geo_frames::{GeoContext, GeoFrame, GeoPosition, GeoRotation};
 use bevy_mat3_material::{Mat3Material, Mat3Params, Mat3TransformExt, uv_sphere_grid_line_mesh};
 use bitvec::prelude::*;
 use eql::Expr;
-use impeller_bevy::EntityMap;
-use impeller_wkt::{ComponentValue, Object3D, Object3DIconSource};
+use impeller_bevy::{EntityMap, TelemetryCache};
+use impeller_wkt::{
+    ComponentValue, CurrentTimestamp, JointInterpolation, Object3D, Object3DIconSource,
+};
 use nox::Array;
 use smallvec::smallvec;
 
@@ -142,7 +144,7 @@ pub struct Object3DState {
     pub error_covariance_expr: Option<CompiledExpr>,
     pub last_pose_kernel_input: Option<Vec<u8>>,
     pub last_cov_kernel_input: Option<Vec<u8>>,
-    pub joint_animations: Vec<(String, String)>, // (joint_name, eql_expr) - compiled in attach_joint_animations
+    pub joint_animations: Vec<(String, String, JointInterpolation)>, // Compiled when the scene loads.
     pub data: Object3D,
 }
 
@@ -160,6 +162,7 @@ pub struct JointAnimationComponent {
     // pub eql_expr: String,
     pub compiled_expr: CompiledExpr,
     pub original_transform: Transform,
+    pub interpolation: JointInterpolation,
 }
 
 #[derive(Default)]
@@ -245,9 +248,29 @@ pub struct Object3DMeshChild;
 #[derive(Component)]
 pub struct WorldPosReceived;
 
+#[derive(Clone, Copy)]
+pub struct JointSample<'a> {
+    cache: &'a TelemetryCache,
+    time: impeller::types::Timestamp,
+    interpolation: JointInterpolation,
+}
+
+impl JointSample<'_> {
+    fn get(self, id: &impeller::types::ComponentId) -> Option<ComponentValue> {
+        if self.interpolation == JointInterpolation::Linear
+            && let Some(value) =
+                impeller_bevy::interpolation::sample_linear(self.cache, id, self.time)
+        {
+            return Some(value);
+        }
+        self.cache.get_at_or_before(id, self.time).cloned()
+    }
+}
+
 type ExprFn = dyn for<'a, 'b> Fn(
         &'a EntityMap,
         &'a Query<'b, 'b, &'static ComponentValue>,
+        Option<JointSample<'a>>,
     ) -> Result<ComponentValue, ComponentError>
     + Send
     + Sync;
@@ -320,11 +343,12 @@ pub enum ComponentError {
 }
 
 impl CompiledExpr {
-    pub fn closure<F>(closure: F) -> Self
+    fn closure<F>(closure: F) -> Self
     where
         F: for<'a, 'b> Fn(
                 &'a EntityMap,
                 &'a Query<'b, 'b, &'static ComponentValue>,
+                Option<JointSample<'a>>,
             ) -> Result<ComponentValue, ComponentError>
             + Send
             + Sync
@@ -339,8 +363,17 @@ impl CompiledExpr {
         entity_map: &'a EntityMap,
         values: &'a Query<'b, 'b, &'static ComponentValue>,
     ) -> Result<ComponentValue, ComponentError> {
+        self.execute_sampled(entity_map, values, None)
+    }
+
+    fn execute_sampled<'a, 'b>(
+        &'a self,
+        entity_map: &'a EntityMap,
+        values: &'a Query<'b, 'b, &'static ComponentValue>,
+        sample: Option<JointSample<'a>>,
+    ) -> Result<ComponentValue, ComponentError> {
         match self {
-            Self::Closure(c) => (c)(entity_map, values),
+            Self::Closure(c) => (c)(entity_map, values, sample),
             Self::Value(value) => Ok(value.clone()),
         }
     }
@@ -664,8 +697,8 @@ fn compile_formula(
     if let Some(target) = formula.editor_cast_target() {
         let inner_compiled = compile_eql_expr_with_ctx(inner_expr, ctx)?;
         return Ok(CompiledExpr::closure(
-            move |entity_map, component_values| {
-                let v = inner_compiled.execute(entity_map, component_values)?;
+            move |entity_map, component_values, sample| {
+                let v = inner_compiled.execute_sampled(entity_map, component_values, sample)?;
                 cast_component_value(v, target)
             },
         ));
@@ -700,10 +733,12 @@ fn compile_formula(
             let receiver_compiled = compile_eql_expr_with_ctx(elements[0].clone(), ctx)?;
             let angle_compiled = compile_eql_expr_with_ctx(elements[1].clone(), ctx)?;
 
-            CompiledExpr::closure(move |entity_map, component_values| {
-                let spatial = receiver_compiled.execute(entity_map, component_values)?;
+            CompiledExpr::closure(move |entity_map, component_values, sample| {
+                let spatial =
+                    receiver_compiled.execute_sampled(entity_map, component_values, sample)?;
                 let data = extract_spatial(spatial)?;
-                let angle_val = angle_compiled.execute(entity_map, component_values)?;
+                let angle_val =
+                    angle_compiled.execute_sampled(entity_map, component_values, sample)?;
                 let angle_deg = extract_scalar(angle_val)?;
 
                 let q_input = (data[0], data[1], data[2], data[3]);
@@ -739,16 +774,26 @@ fn compile_formula(
             let y_angle_compiled = compile_eql_expr_with_ctx(elements[2].clone(), ctx)?;
             let z_angle_compiled = compile_eql_expr_with_ctx(elements[3].clone(), ctx)?;
 
-            CompiledExpr::closure(move |entity_map, component_values| {
-                let spatial = receiver_compiled.execute(entity_map, component_values)?;
+            CompiledExpr::closure(move |entity_map, component_values, sample| {
+                let spatial =
+                    receiver_compiled.execute_sampled(entity_map, component_values, sample)?;
                 let data = extract_spatial(spatial)?;
 
-                let x_deg =
-                    extract_scalar(x_angle_compiled.execute(entity_map, component_values)?)?;
-                let y_deg =
-                    extract_scalar(y_angle_compiled.execute(entity_map, component_values)?)?;
-                let z_deg =
-                    extract_scalar(z_angle_compiled.execute(entity_map, component_values)?)?;
+                let x_deg = extract_scalar(x_angle_compiled.execute_sampled(
+                    entity_map,
+                    component_values,
+                    sample,
+                )?)?;
+                let y_deg = extract_scalar(y_angle_compiled.execute_sampled(
+                    entity_map,
+                    component_values,
+                    sample,
+                )?)?;
+                let z_deg = extract_scalar(z_angle_compiled.execute_sampled(
+                    entity_map,
+                    component_values,
+                    sample,
+                )?)?;
 
                 let mut q = (data[0], data[1], data[2], data[3]);
 
@@ -795,10 +840,12 @@ fn compile_formula(
                 Frame::World => DMat3::IDENTITY,
             };
 
-            CompiledExpr::closure(move |entity_map, component_values| {
-                let spatial = receiver_compiled.execute(entity_map, component_values)?;
+            CompiledExpr::closure(move |entity_map, component_values, sample| {
+                let spatial =
+                    receiver_compiled.execute_sampled(entity_map, component_values, sample)?;
                 let data = extract_spatial(spatial)?;
-                let dist_val = distance_compiled.execute(entity_map, component_values)?;
+                let dist_val =
+                    distance_compiled.execute_sampled(entity_map, component_values, sample)?;
                 let dist = extract_scalar(dist_val)?;
 
                 let q = (data[0], data[1], data[2], data[3]);
@@ -848,13 +895,26 @@ fn compile_formula(
                 Frame::World => DMat3::IDENTITY,
             };
 
-            CompiledExpr::closure(move |entity_map, component_values| {
-                let spatial = receiver_compiled.execute(entity_map, component_values)?;
+            CompiledExpr::closure(move |entity_map, component_values, sample| {
+                let spatial =
+                    receiver_compiled.execute_sampled(entity_map, component_values, sample)?;
                 let data = extract_spatial(spatial)?;
 
-                let dx = extract_scalar(x_dist_compiled.execute(entity_map, component_values)?)?;
-                let dy = extract_scalar(y_dist_compiled.execute(entity_map, component_values)?)?;
-                let dz = extract_scalar(z_dist_compiled.execute(entity_map, component_values)?)?;
+                let dx = extract_scalar(x_dist_compiled.execute_sampled(
+                    entity_map,
+                    component_values,
+                    sample,
+                )?)?;
+                let dy = extract_scalar(y_dist_compiled.execute_sampled(
+                    entity_map,
+                    component_values,
+                    sample,
+                )?)?;
+                let dz = extract_scalar(z_dist_compiled.execute_sampled(
+                    entity_map,
+                    component_values,
+                    sample,
+                )?)?;
 
                 let q = (data[0], data[1], data[2], data[3]);
                 let offset = apply_mat3(correction, (dx, dy, dz));
@@ -888,12 +948,25 @@ fn compile_formula(
             let z_compiled = compile_eql_expr_with_ctx(elements[3].clone(), ctx)?;
             let correction = body_offset_correction(ctx, absolute);
 
-            CompiledExpr::closure(move |entity_map, component_values| {
-                let spatial = receiver_compiled.execute(entity_map, component_values)?;
+            CompiledExpr::closure(move |entity_map, component_values, sample| {
+                let spatial =
+                    receiver_compiled.execute_sampled(entity_map, component_values, sample)?;
                 let data = extract_spatial(spatial)?;
-                let dx = extract_scalar(x_compiled.execute(entity_map, component_values)?)?;
-                let dy = extract_scalar(y_compiled.execute(entity_map, component_values)?)?;
-                let dz = extract_scalar(z_compiled.execute(entity_map, component_values)?)?;
+                let dx = extract_scalar(x_compiled.execute_sampled(
+                    entity_map,
+                    component_values,
+                    sample,
+                )?)?;
+                let dy = extract_scalar(y_compiled.execute_sampled(
+                    entity_map,
+                    component_values,
+                    sample,
+                )?)?;
+                let dz = extract_scalar(z_compiled.execute_sampled(
+                    entity_map,
+                    component_values,
+                    sample,
+                )?)?;
                 let q = (data[0], data[1], data[2], data[3]);
                 let offset = apply_mat3(correction, (dx, dy, dz));
                 let world = rotate_vector_by_quat(q, offset);
@@ -919,11 +992,16 @@ fn compile_formula(
 /// Evaluates `expr` with the graph evaluator on the current component values.
 fn compile_sample_formula(expr: Expr) -> CompiledExpr {
     use eql::eval::{EvalError, EvalValue};
-    CompiledExpr::closure(move |entity_map, component_values| {
+    CompiledExpr::closure(move |entity_map, component_values, sample| {
         let value = eql::eval::evaluate(&expr, &|part| {
             let missing = || EvalError::MissingComponent(part.name.clone());
-            let entity = entity_map.get(&part.id).ok_or_else(missing)?;
-            let value = component_values.get(*entity).map_err(|_| missing())?;
+            let sampled = sample.and_then(|s| s.get(&part.id));
+            let value = if let Some(value) = sampled.as_ref() {
+                value
+            } else {
+                let entity = entity_map.get(&part.id).ok_or_else(missing)?;
+                component_values.get(*entity).map_err(|_| missing())?
+            };
             let data = component_buf_as_f64_vec(value).map_err(|_| missing())?;
             Ok(if value.shape().is_empty() && data.len() == 1 {
                 EvalValue::Scalar(data[0])
@@ -958,8 +1036,8 @@ fn compile_frame_conversion(
     let receiver_compiled = compile_eql_expr_with_ctx(inner_expr, ctx)?;
 
     Ok(CompiledExpr::closure(
-        move |entity_map, component_values| {
-            let val = receiver_compiled.execute(entity_map, component_values)?;
+        move |entity_map, component_values, sample| {
+            let val = receiver_compiled.execute_sampled(entity_map, component_values, sample)?;
             let ComponentValue::F64(array) = val else {
                 return Err(ComponentError::Message(
                     "frame conversion expects an f64 array".into(),
@@ -1023,7 +1101,10 @@ pub fn compile_eql_expr_with_ctx(
     Ok(match expression {
         Expr::ComponentPart(component) => {
             let component_id = component.id;
-            CompiledExpr::closure(move |entity_map, component_value| {
+            CompiledExpr::closure(move |entity_map, component_value, sample| {
+                if let Some(value) = sample.and_then(|s| s.get(&component_id)) {
+                    return Ok(value);
+                }
                 let entity_id = entity_map
                     .get(&component_id)
                     .ok_or(ComponentError::NoComponent(component.name.clone()))?;
@@ -1035,8 +1116,9 @@ pub fn compile_eql_expr_with_ctx(
         }
         Expr::ArrayAccess(expr, index) => {
             let compiled_expr = compile_eql_expr_with_ctx(*expr, ctx)?;
-            CompiledExpr::closure(move |entity_map, component_value_maps| {
-                let resolved_expr = compiled_expr.execute(entity_map, component_value_maps)?;
+            CompiledExpr::closure(move |entity_map, component_value_maps, sample| {
+                let resolved_expr =
+                    compiled_expr.execute_sampled(entity_map, component_value_maps, sample)?;
                 match resolved_expr {
                     ComponentValue::F64(array) => {
                         use nox::ArrayBuf;
@@ -1083,11 +1165,12 @@ pub fn compile_eql_expr_with_ctx(
                 .map(|e| compile_eql_expr_with_ctx(e, ctx))
                 .collect();
             let compiled_exprs = compiled_exprs?;
-            CompiledExpr::closure(move |entity_map, component_value_maps| {
+            CompiledExpr::closure(move |entity_map, component_value_maps, sample| {
                 use nox::ArrayBuf;
                 let mut values = Vec::new();
                 for compiled_expr in &compiled_exprs {
-                    let resolved = compiled_expr.execute(entity_map, component_value_maps)?;
+                    let resolved =
+                        compiled_expr.execute_sampled(entity_map, component_value_maps, sample)?;
                     match resolved {
                         ComponentValue::F64(array) => {
                             values.extend_from_slice(array.buf.as_buf());
@@ -1102,9 +1185,11 @@ pub fn compile_eql_expr_with_ctx(
         Expr::BinaryOp(left, right, op) => {
             let left_compiled = compile_eql_expr_with_ctx(*left, ctx)?;
             let right_compiled = compile_eql_expr_with_ctx(*right, ctx)?;
-            CompiledExpr::closure(move |entity_map, component_value_maps| {
-                let left_val = left_compiled.execute(entity_map, component_value_maps)?;
-                let right_val = right_compiled.execute(entity_map, component_value_maps)?;
+            CompiledExpr::closure(move |entity_map, component_value_maps, sample| {
+                let left_val =
+                    left_compiled.execute_sampled(entity_map, component_value_maps, sample)?;
+                let right_val =
+                    right_compiled.execute_sampled(entity_map, component_value_maps, sample)?;
 
                 let left = promote_component_to_f64(left_val)?;
                 let right = promote_component_to_f64(right_val)?;
@@ -1567,13 +1652,16 @@ pub fn attach_joint_animations(
         let entity_compiled_expr = find_entities(object_3d_entity, &children, |id| {
             names.get(id).ok().and_then(|name| {
                 object_3d.joint_animations.iter().enumerate().find_map(
-                    |(i, (joint_name, eql_expr))| {
+                    |(i, (joint_name, eql_expr, interpolation))| {
                         if name.as_str() == joint_name {
                             found_animations.set(i, true);
                             // Compile the EQL expression here.
                             ctx.0
                                 .parse_str(eql_expr)
-                                .map(compile_eql_expr)
+                                .map(|expr| {
+                                    compile_eql_expr(expr)
+                                        .map(|compiled| (compiled, *interpolation))
+                                })
                                 .inspect_err(|err| {
                                     warn!(
                                         joint = %joint_name,
@@ -1597,7 +1685,7 @@ pub fn attach_joint_animations(
             if existing_components.contains(joint_entity) {
                 continue;
             }
-            let Ok(compiled_expr) = compiled_expr else {
+            let Ok((compiled_expr, interpolation)) = compiled_expr else {
                 continue;
             };
 
@@ -1613,6 +1701,7 @@ pub fn attach_joint_animations(
                 .insert(JointAnimationComponent {
                     compiled_expr,
                     original_transform,
+                    interpolation,
                 });
         }
 
@@ -1647,15 +1736,22 @@ pub fn update_joint_animations(
     mut joint_query: Query<(&mut Transform, &JointAnimationComponent)>,
     entity_map: Res<EntityMap>,
     component_value_maps: Query<&'static ComponentValue>,
+    cache: Res<TelemetryCache>,
+    current_ts: Res<CurrentTimestamp>,
     mut errors: Local<HashSet<u64>>,
 ) {
     let hasher = FixedHasher;
     for (mut joint_transform, joint_anim) in joint_query.iter_mut() {
         // Evaluate the EQL expression
-        let component_value = match joint_anim
-            .compiled_expr
-            .execute(&entity_map, &component_value_maps)
-        {
+        let component_value = match joint_anim.compiled_expr.execute_sampled(
+            &entity_map,
+            &component_value_maps,
+            Some(JointSample {
+                cache: &cache,
+                time: current_ts.0,
+                interpolation: joint_anim.interpolation,
+            }),
+        ) {
             Ok(value) => value,
             Err(err) => {
                 if errors.insert(hasher.hash_one(&err)) {
@@ -2050,7 +2146,13 @@ pub fn create_object_3d_entity(
             }
             animations
                 .iter()
-                .map(|anim| (anim.joint_name.clone(), anim.eql_expr.clone()))
+                .map(|anim| {
+                    (
+                        anim.joint_name.clone(),
+                        anim.eql_expr.clone(),
+                        anim.interpolation,
+                    )
+                })
                 .collect()
         }
         _ => Vec::new(),
@@ -3114,12 +3216,128 @@ mod joint_eql_cast_tests {
     use bevy::prelude::{Query, World};
     use impeller::schema::Schema;
     use impeller::types::{ComponentId, PrimType, Timestamp};
-    use impeller_bevy::EntityMap;
+    use impeller_bevy::{EntityMap, TelemetryCache};
     use impeller_wkt::ComponentValue;
     use nox::{Array, ArrayBuf};
 
     use super::compile_eql_expr;
     use crate::ui::widgets::SystemStateExt;
+
+    #[test]
+    fn joint_bindings_sample_independently_before_rotation_and_on_backward_seek() {
+        use bevy::prelude::{Quat, Transform};
+        use impeller_bevy::{ComponentAdapters, ComponentMetadataRegistry, ComponentPathRegistry};
+        use impeller_wkt::{CurrentTimestamp, JointInterpolation};
+        let id = ComponentId::new("drone.phase");
+        let ctx = eql::Context::from_leaves(
+            [Arc::new(eql::Component::new(
+                "drone.phase".into(),
+                id,
+                Schema::new(PrimType::F64, [1usize]).unwrap(),
+            ))],
+            Timestamp(0),
+            Timestamp(10_000),
+        );
+        let mut world = World::new();
+        let held = ComponentValue::F64(nox::array![0.0f64].to_dyn());
+        let telemetry = world.spawn(held.clone()).id();
+        world.insert_resource(EntityMap(HashMap::from([(id, telemetry)])));
+        world.init_resource::<ComponentAdapters>();
+        world.init_resource::<ComponentMetadataRegistry>();
+        world.init_resource::<ComponentPathRegistry>();
+        let mut cache = TelemetryCache::default();
+        cache.insert(id, Timestamp(0), held);
+        cache.insert(
+            id,
+            Timestamp(10_000),
+            ComponentValue::F64(nox::array![936.0f64].to_dyn()),
+        );
+        world.insert_resource(cache);
+        world.insert_resource(CurrentTimestamp(Timestamp(2_500)));
+        let joints =
+            [JointInterpolation::default(), JointInterpolation::Step].map(|interpolation| {
+                world
+                    .spawn((
+                        Transform::IDENTITY,
+                        super::JointAnimationComponent {
+                            compiled_expr: compile_eql_expr(
+                                ctx.parse_str("(0, drone.phase[0], 0)").unwrap(),
+                            )
+                            .unwrap(),
+                            original_transform: Transform::IDENTITY,
+                            interpolation,
+                        },
+                    ))
+                    .id()
+            });
+        // Nonlinear expressions must operate on sampled inputs, not interpolated outputs.
+        let curved = world
+            .spawn((
+                Transform::IDENTITY,
+                super::JointAnimationComponent {
+                    compiled_expr: compile_eql_expr(
+                        ctx.parse_str("(0, drone.phase[0] * drone.phase[0] / 936.0, 0)")
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                    original_transform: Transform::IDENTITY,
+                    interpolation: JointInterpolation::Linear,
+                },
+            ))
+            .id();
+        // No covered neighboring pair yet: both joints hold the recording.
+        world
+            .run_system_cached(super::update_joint_animations)
+            .unwrap();
+        assert_eq!(
+            world.get::<Transform>(joints[0]).unwrap().rotation,
+            Quat::IDENTITY
+        );
+        world
+            .resource_mut::<TelemetryCache>()
+            .mark_covered(id, Timestamp(0), Timestamp(10_001));
+        // New coverage at a paused playhead, forward playback, backward seek, pause,
+        // and the live edge all use the same sampling path.
+        for (time, smooth, stepped) in [
+            (2_500, 234.0f32, 0.0f32),
+            (7_500, 702.0, 0.0),
+            (2_500, 234.0, 0.0),
+            (2_500, 234.0, 0.0),
+            (10_001, 936.0, 936.0),
+        ] {
+            world.resource_mut::<CurrentTimestamp>().0 = Timestamp(time);
+            world
+                .run_system_cached(impeller_bevy::apply_cached_data)
+                .unwrap();
+            world
+                .run_system_cached(super::update_joint_animations)
+                .unwrap();
+            for (joint, degrees) in joints.into_iter().zip([smooth, stepped]) {
+                assert!(
+                    world
+                        .get::<Transform>(joint)
+                        .unwrap()
+                        .rotation
+                        .abs_diff_eq(Quat::from_rotation_y(degrees.to_radians()), 1e-5)
+                );
+            }
+            assert!(
+                world
+                    .get::<Transform>(curved)
+                    .unwrap()
+                    .rotation
+                    .abs_diff_eq(
+                        Quat::from_rotation_y((smooth * smooth / 936.0).to_radians()),
+                        1e-5
+                    )
+            );
+            let ComponentValue::F64(recorded) = world.get::<ComponentValue>(telemetry).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(recorded.buf.as_buf(), &[stepped as f64]);
+        }
+    }
 
     #[test]
     fn grid_fin_deployment_uses_recorded_angles_without_accumulating_rotation() {
@@ -3137,6 +3355,8 @@ mod joint_eql_cast_tests {
         )
         .unwrap();
         let mut world = World::new();
+        world.init_resource::<TelemetryCache>();
+        world.insert_resource(impeller_wkt::CurrentTimestamp(Timestamp(0)));
         let telemetry = world
             .spawn(ComponentValue::F64(nox::array![0.0f64].to_dyn()))
             .id();
@@ -3149,6 +3369,7 @@ mod joint_eql_cast_tests {
                 original,
                 super::JointAnimationComponent {
                     compiled_expr: expr,
+                    interpolation: Default::default(),
                     original_transform: original,
                 },
             ))

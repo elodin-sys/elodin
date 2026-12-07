@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 use crate::object_3d::create_object_3d_entity;
 use crate::plugins::thruster_particles::{ThrusterParticleDiagnostics, ThrusterParticlesPlugin};
 use crate::sensor_camera::{
-    HeadlessMode, SensorCamera, SensorCameraConfigs, SensorCameraPlugin, SensorCameraRenderMetrics,
-    SensorCamerasSpawned, SensorReadbackStatus, TEMP_MAP_SUFFIX, set_cameras_active,
-    set_readback_armed, update_auto_agc,
+    HeadlessMode, SIM_TICK_ID, SensorCamera, SensorCameraConfigs, SensorCameraPlugin,
+    SensorCameraRenderMetrics, SensorCamerasSpawned, SensorReadbackStatus, TEMP_MAP_SUFFIX,
+    set_cameras_active, set_readback_armed, update_auto_agc,
 };
 use crate::sensor_h264::SensorH264Encoder;
 use crate::{EqlContext, PositionSync, sync_pos};
@@ -1243,6 +1243,15 @@ fn prime_sensor_cameras(app: &mut App, names: &[String]) {
     set_cameras_active(app.world_mut(), names, false);
 }
 
+/// Newest cached sim tick. `None` until the first tick arrives.
+fn sim_playhead(world: &World) -> Option<Timestamp> {
+    let cache = world.get_resource::<impeller_bevy::TelemetryCache>()?;
+    cache
+        .series(&SIM_TICK_ID)?
+        .last_key_value()
+        .map(|(ts, _)| *ts)
+}
+
 /// Autonomous render-server runner. Replaces the previous request-response
 /// loop with a continuous renderer paced by the DB's `LastUpdated` signal.
 fn render_server_runner(mut app: App) -> AppExit {
@@ -1296,6 +1305,7 @@ fn render_server_runner(mut app: App) -> AppExit {
     // frame forward as LastUpdated continues to advance.
     let mut pending_render: Option<ScheduledRender> = None;
     let mut gate_stall = None;
+    let mut tick_wait_started: Option<Instant> = None;
 
     loop {
         if let Some(exit) = app.should_exit() {
@@ -1331,12 +1341,26 @@ fn render_server_runner(mut app: App) -> AppExit {
             continue;
         }
 
-        let sim_ts = app.world().resource::<LastUpdated>().0;
-        if sim_ts.0 == i64::MIN {
+        let data_end = app.world().resource::<LastUpdated>().0;
+        if data_end.0 == i64::MIN {
             run_headless_main_update(&mut app);
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
+        // A pre-written series, such as an imported video index, can put
+        // `LastUpdated` ahead of the live simulation, so follow the sim tick.
+        let sim_ts = match sim_playhead(app.world()) {
+            Some(playhead) => playhead,
+            None => {
+                let started = tick_wait_started.get_or_insert_with(Instant::now);
+                if started.elapsed() < Duration::from_secs(2) {
+                    run_headless_main_update(&mut app);
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                data_end
+            }
+        };
 
         if pending_render.is_none() {
             anchor_unstarted_schedules(&mut schedules, sim_ts);

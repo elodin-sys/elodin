@@ -208,13 +208,13 @@
                         }
                       },
                       {
-                        "SensorView": {
+                        "VideoStream": {
                           "msg_name": "bdx.fpv_cam",
                           "name": "FPV (sensor_camera)"
                         }
                       },
                       {
-                        "SensorView": {
+                        "VideoStream": {
                           "msg_name": "bdx.ir_cam",
                           "name": "LWIR (Boson+ 640)"
                         }

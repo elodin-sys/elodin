@@ -371,10 +371,6 @@ fn panel_expr(panel: &Panel, share: Option<f32>) -> PyExpr {
             .arg(py_str(&stream.msg_name))
             .kw_opt("name", stream.name.as_deref().map(py_str))
             .kw_opt("share", share.map(py_f32)),
-        Panel::SensorView(view) => PyExpr::call("sensor_view")
-            .arg(py_str(&view.msg_name))
-            .kw_opt("name", view.name.as_deref().map(py_str))
-            .kw_opt("share", share.map(py_f32)),
         Panel::LogStream(stream) => PyExpr::call("log_stream")
             .arg(py_str(&stream.msg_name))
             .kw_opt("name", stream.name.as_deref().map(py_str))
@@ -603,6 +599,11 @@ fn object_expr(object: &Object3D) -> PyExpr {
                         PyExpr::call("joint")
                             .arg(py_str(&animation.joint_name))
                             .arg(py_str(&animation.eql_expr))
+                            .kw_opt(
+                                "interpolation",
+                                (animation.interpolation == JointInterpolation::Step)
+                                    .then(|| py_str("step")),
+                            )
                     })
                     .collect(),
             ),

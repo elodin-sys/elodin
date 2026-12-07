@@ -51,7 +51,7 @@ C++ programs.
   - [KDL: thruster](#kdl-thruster)
   - [KDL: world_mesh](#kdl-world_mesh)
   - [KDL: ellipsoid](#kdl-ellipsoid)
-  - [sensor_camera / sensor_view](#sensor_camera--sensor_view)
+  - [sensor_camera / video_stream](#sensor_camera--video_stream)
   - [Gauges / monitors](#gauges--monitors)
   - [Video / logs](#video--logs)
   - [Truth-replay ghosts](#truth-replay-ghosts)
@@ -75,6 +75,7 @@ C++ programs.
 | Example | Description |
 | --- | --- |
 | [drone](./drone) | Quadcopter / quadplane, motor mixing, cascaded PID, MEKF |
+| [drone-policy](./drone-policy) | PPO throw-recovery policy trained via `World.to_jax` and deployed in-graph on Cranelift |
 | [rc-jet](./rc-jet) | Turbine RC jet: polynomial aero, ADI gauge, FPV camera, Death Valley terrain |
 | [betaflight-sitl](./betaflight-sitl) | Real Betaflight PID loop in lockstep over UDP |
 | [crazyflie-edu](./crazyflie-edu) | Crazyflie labs — same C controller in SITL and HITL |
@@ -151,6 +152,8 @@ An external flight-software process driven over UDP, alongside the sim.
 | Example | Description |
 | --- | --- |
 | [video-stream](./video-stream) | GStreamer H.264 into Elodin DB + editor overlay |
+| [video-sources](./video-sources) | One video panel fed by a sim camera, a live stream, or an imported MP4 |
+| [read-video](./read-video) | `read_video_at` on an imported MP4 and a sensor-camera message |
 | [logstream](./logstream) | C++ log client → editor log panel |
 | [db-client](./db-client) | Standalone `elodin.db`: embedded server, writers, live replay |
 
@@ -365,16 +368,18 @@ Alternatives to the default `World.run(...)` on the Cranelift backend.
 | [display-kernels](./display-kernels) | Kernel-driven `error_covariance_cholesky` ellipsoid |
 | [ellipsoid](./ellipsoid) | Frustum ∩ ellipsoid coverage + far-plane projection |
 
-### sensor_camera / sensor_view
+### sensor_camera / video_stream
 
-`world.sensor_camera(...)` in Python, `sensor_view` in KDL.
+`world.sensor_camera(...)` in Python, a `video_stream` panel with the camera's name in KDL.
 
 | Example | Description |
 | --- | --- |
 | [sensor-camera](./sensor-camera) | Onboard camera, FPS / latency knobs |
-| [ellipsoid](./ellipsoid) | Frustum creation + `sensor_view` next to 3D |
+| [ellipsoid](./ellipsoid) | Frustum creation + `video_stream` next to 3D |
 | [rc-jet](./rc-jet) | FPV camera (`create_frustum=False`) |
 | [many-agents](./many-agents) | Overhead camera whose frames a `pre_commit` hook reads back by capture time |
+| [video-sources](./video-sources) | Same `video_stream` panel for a sensor camera and a real camera's H.264 |
+| [read-video](./read-video) | `read_video_at` for an imported MP4 and a sensor-camera message |
 
 ### Gauges / monitors
 
@@ -388,6 +393,8 @@ Alternatives to the default `World.run(...)` on the Cranelift backend.
 | Example | Description |
 | --- | --- |
 | [video-stream](./video-stream) | H.264 Annex-B into the DB, viewport overlay |
+| [video-sources](./video-sources) | `elodin-db import-video` places an MP4 on a recording's timeline |
+| [read-video](./read-video) | `read_video_at` returns imported frames as RGBA or Annex-B, and a camera message as stored |
 | [logstream](./logstream) | MSG log stream in the editor log panel |
 
 ### Truth-replay ghosts

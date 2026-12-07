@@ -614,7 +614,7 @@ pub fn queue_timestamp_read(
     behavior: Res<crate::TimeRangeBehavior>,
     mut graph_data: ResMut<CollectedGraphData>,
     mut lines: ResMut<Assets<Line>>,
-    earliest_timestamp: Res<EarliestTimestamp>,
+    (earliest_timestamp, last_updated): (Res<EarliestTimestamp>, Res<impeller_wkt::LastUpdated>),
     graph_states: Query<&GraphState>,
     line_3ds: Query<&Line3d>,
     point_trails: Query<&PointTrails>,
@@ -642,20 +642,25 @@ pub fn queue_timestamp_read(
     );
 
     // Fill the visible window ASAP for enabled plots while full begin→end
-    // backfill continues in the background.
-    prefetch_visible_window(
-        &sync_range,
-        range_key,
-        &fetch_ids,
-        &series_store,
-        &schema_reg,
-        &mut prefetch,
-        &mut commands,
-    );
+    // backfill continues in the background, without prefetching future time
+    // past the selected/recorded tip.
+    let prefetch_range = visible_prefetch_range(&sync_range, &selected_range, last_updated.0);
+    if let Some(prefetch_range) = prefetch_range.as_ref() {
+        prefetch_visible_window(
+            prefetch_range,
+            range_key,
+            &fetch_ids,
+            &series_store,
+            &schema_reg,
+            &mut prefetch,
+            &mut commands,
+        );
+    }
 
     sync_plot_lines_from_series_store(
         range_key,
         &sync_range,
+        prefetch_range.as_ref(),
         &mut graph_data,
         &mut lines,
         earliest_timestamp.0,
@@ -663,6 +668,18 @@ pub fn queue_timestamp_read(
         &series_store,
         &mut sync_state,
     );
+}
+
+fn visible_prefetch_range(
+    sync_range: &Range<Timestamp>,
+    selected_range: &SelectedTimeRange,
+    last_updated: Timestamp,
+) -> Option<Range<Timestamp>> {
+    if last_updated == Timestamp(i64::MIN) {
+        return None;
+    }
+    let end = sync_range.end.min(selected_range.0.end).min(last_updated);
+    (sync_range.start < end).then_some(sync_range.start..end)
 }
 
 fn visible_sync_range(
@@ -743,6 +760,7 @@ fn refresh_line_layout(
 pub fn sync_plot_lines_from_series_store(
     range_key: (i64, i64),
     sync_range: &Range<Timestamp>,
+    coverage_range: Option<&Range<Timestamp>>,
     graph_data: &mut CollectedGraphData,
     lines: &mut Assets<Line>,
     earliest: Timestamp,
@@ -791,11 +809,13 @@ pub fn sync_plot_lines_from_series_store(
             let force_full =
                 max_points.is_some() || new_layout.contains(&(component_id, element_index));
             if !has_state_in_window {
+                let covered = coverage_range
+                    .is_some_and(|range| series_store.is_covered(&component_id, range));
                 if should_clear_line_on_empty_store(
                     line.data.projected_span(),
                     sync_range,
                     range_changed,
-                    series_store.is_covered(&component_id, sync_range),
+                    covered,
                     force_full,
                 ) {
                     line.data.clear();
@@ -1300,12 +1320,16 @@ pub fn update_series_fetch_priority(
     vector_arrows: Query<&VectorArrow3d>,
     eql_ctx: Res<EqlContext>,
     // Grouped to stay within Bevy's 16-parameter system limit.
-    (path_reg, adapters, mut eql_ids): (
+    (path_reg, adapters, mut eql_ids, video_assets): (
         Res<ComponentPathRegistry>,
         Res<ComponentAdapters>,
         Local<EqlComponentIds>,
+        Query<&crate::ui::video_asset::VideoAsset>,
     ),
-    sensor_cameras: Res<SensorCameraConfigs>,
+    (sensor_cameras, headless): (
+        Res<SensorCameraConfigs>,
+        Option<Res<crate::sensor_camera::HeadlessMode>>,
+    ),
     inspected: InspectedComponents,
     mut priority: ResMut<SeriesFetchPriority>,
     mut cache: ResMut<TelemetryCache>,
@@ -1317,7 +1341,11 @@ pub fn update_series_fetch_priority(
     let adapter_leaves: HashSet<ComponentId> = adapters.keys().copied().collect();
     let mut extras = viewport_adapter_component_ids(&path_reg, &adapter_leaves);
     extras.extend(sensor_camera_world_pos_ids(&sensor_cameras));
+    if headless.is_some() {
+        extras.insert(crate::sensor_camera::SIM_TICK_ID);
+    }
     extras.extend(inspected.component_ids());
+    extras.extend(video_assets.iter().map(|asset| asset.component_id));
     let next = build_series_store_allowlist(
         enabled_fetch_component_ids(
             &graph_states,
@@ -3630,12 +3658,14 @@ mod tests {
             rotate: (0.0, 0.0, 0.0),
             animations: vec![
                 JointAnimation {
+                    interpolation: Default::default(),
                     joint_name: "Root.Fin_3".into(),
                     eql_expr:
                         "(0, CANOPENMOTORMESSAGE3.ACTUAL_POSITION.cast(f32)/1000.0 - 22.0, 0)"
                             .into(),
                 },
                 JointAnimation {
+                    interpolation: Default::default(),
                     joint_name: "FinGhost_0".into(),
                     eql_expr: "(0, CONTROLMESSAGE.FIN_DEFLECTION_DEG[0], 0)".into(),
                 },
@@ -4045,6 +4075,26 @@ mod tests {
         assert_eq!(
             hold_anchor_decision(id, start, &cache, &prefetch),
             HoldAnchorDecision::Satisfied
+        );
+    }
+
+    #[test]
+    fn visible_prefetch_range_never_extends_past_selected_or_recorded_tip() {
+        let selected = SelectedTimeRange(Timestamp(0)..Timestamp(10_000));
+        let (_, sync_range) = visible_sync_range(&selected, &crate::TimeRangeBehavior::LAST_5S)
+            .expect("valid trailing range");
+        assert!(sync_range.end > selected.0.end);
+        assert_eq!(
+            visible_prefetch_range(&sync_range, &selected, Timestamp(10_000)),
+            Some(Timestamp(0)..Timestamp(10_000))
+        );
+        assert_eq!(
+            visible_prefetch_range(&sync_range, &selected, Timestamp(5_000)),
+            Some(Timestamp(0)..Timestamp(5_000))
+        );
+        assert_eq!(
+            visible_prefetch_range(&sync_range, &selected, Timestamp(i64::MIN)),
+            None
         );
     }
 

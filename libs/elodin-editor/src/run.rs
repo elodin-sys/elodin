@@ -166,6 +166,9 @@ pub async fn run_recipe_at_with_execution(
     Ok(())
 }
 
+/// PID of the `elodin` process that launched the render server, which exits when it is gone.
+pub const RENDER_SERVER_SUPERVISOR_ENV: &str = "ELODIN_RENDER_SERVER_SUPERVISOR";
+
 #[cfg(not(target_os = "windows"))]
 fn pin_render_server_recipe(recipe: &mut s10::Recipe, exe: &Path) {
     let exe = exe.to_string_lossy().into_owned();
@@ -179,20 +182,24 @@ fn pin_render_server_recipe_inner(recipe: &mut s10::Recipe, exe: &str) {
     };
 
     if let Some(s10::Recipe::Process(process)) = group.recipes.get_mut("render-server") {
-        if process
-            .process_args
-            .args
-            .first()
-            .is_some_and(|arg| arg == "render-server")
-        {
+        let args = &mut process.process_args.args;
+        let pinned = if args.first().is_some_and(|arg| arg == "render-server") {
             process.cmd = exe.to_string();
-        } else if let Some(index) = process
-            .process_args
-            .args
+            true
+        } else if let Some(index) = args
             .windows(2)
             .position(|args| args == ["elodin", "render-server"])
         {
-            process.process_args.args[index] = exe.to_string();
+            args[index] = exe.to_string();
+            true
+        } else {
+            false
+        };
+        if pinned {
+            process.process_args.env.insert(
+                RENDER_SERVER_SUPERVISOR_ENV.to_string(),
+                std::process::id().to_string(),
+            );
         }
     }
 
@@ -327,6 +334,10 @@ mod tests {
             panic!("expected render-server process");
         };
         assert_eq!(render_server.cmd, "/tmp/current-elodin");
+        assert_eq!(
+            render_server.process_args.env[super::RENDER_SERVER_SUPERVISOR_ENV],
+            std::process::id().to_string()
+        );
     }
 
     #[test]
@@ -385,6 +396,7 @@ mod tests {
             panic!("expected render-server process");
         };
         assert_eq!(render_server.cmd, "custom-render-server");
+        assert!(render_server.process_args.env.is_empty());
     }
 
     fn empty_process_args() -> ProcessArgs {

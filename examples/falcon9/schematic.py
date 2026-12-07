@@ -93,7 +93,7 @@ def build(*, include_upper_stage: bool = True) -> ui.Schematic:
                     share=0.60,
                 ),
                 ui.vsplit(
-                    ui.sensor_view("booster.ir_cam", name="Infrared", share=0.70),
+                    ui.video_stream("booster.ir_cam", name="Infrared", share=0.70),
                     ui.hsplit(
                         ui.graph(
                             "booster.ground_speed[0], booster_truth.ground_speed[0]",

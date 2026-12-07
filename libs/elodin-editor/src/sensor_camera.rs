@@ -240,6 +240,9 @@ pub struct ReadbackArmed(pub bool);
 #[derive(Resource, Default)]
 pub struct HeadlessMode;
 
+/// `Globals.tick`, written on every sim commit. The render server paces from it.
+pub const SIM_TICK_ID: ComponentId = ComponentId::new("Globals.tick");
+
 #[derive(Clone, Copy, Debug, Default, Resource)]
 pub struct SensorCameraRenderMetrics {
     pub image_copy_driver_ms: f64,
@@ -1844,10 +1847,11 @@ fn image_copy_driver(
 }
 
 // ---------------------------------------------------------------------------
-// Patch sensor_view panel dimensions once configs arrive
+// Patch video panel dimensions once sensor camera configs arrive
 // ---------------------------------------------------------------------------
 
-/// The sensor_view panels may be spawned before SensorCameraConfigs are loaded.
+/// A video panel named after a sensor camera takes that camera's frame format,
+/// which can load after the panel spawns.
 pub fn patch_sensor_view_dims(
     configs: Res<SensorCameraConfigs>,
     mut streams: Query<(

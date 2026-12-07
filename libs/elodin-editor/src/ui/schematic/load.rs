@@ -1573,66 +1573,6 @@ impl LoadSchematicParams<'_, '_> {
                 };
                 tile_state.insert_tile(Tile::Pane(Pane::VideoStream(pane)), parent_id, false)
             }
-            Panel::SensorView(sensor_view) => {
-                let msg_id = impeller::types::msg_id(&sensor_view.msg_name);
-                let label = sensor_view
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| format!("Sensor View {}", sensor_view.msg_name));
-
-                let sensor_config = self
-                    .sensor_camera_configs
-                    .0
-                    .iter()
-                    .find(|c| c.camera_name == sensor_view.msg_name);
-                let raw_dims = sensor_config.and_then(|config| match config.format.as_str() {
-                    "h264" => None,
-                    "gray8" => Some((
-                        config.width,
-                        config.height,
-                        crate::ui::video_stream::RawPixelFormat::Gray8,
-                    )),
-                    _ => Some((
-                        config.width,
-                        config.height,
-                        crate::ui::video_stream::RawPixelFormat::Rgba8,
-                    )),
-                });
-                let frame_cache = if sensor_config.is_some_and(|config| config.format != "h264") {
-                    crate::ui::video_stream::VideoFrameCache::for_raw()
-                } else {
-                    crate::ui::video_stream::VideoFrameCache::default()
-                };
-
-                let entity = self
-                    .commands
-                    .spawn((
-                        crate::ui::video_stream::VideoStream {
-                            msg_id,
-                            msg_name: sensor_view.msg_name.clone(),
-                            render_local: sensor_config.is_some_and(|config| config.render_local),
-                            raw_dims,
-                            ..Default::default()
-                        },
-                        bevy::ui::Node {
-                            position_type: bevy::ui::PositionType::Absolute,
-                            ..Default::default()
-                        },
-                        bevy::prelude::ImageNode {
-                            image_mode: bevy::ui::widget::NodeImageMode::Stretch,
-                            ..Default::default()
-                        },
-                        crate::ui::video_stream::VideoDecoderHandle::default(),
-                        frame_cache,
-                    ))
-                    .id();
-
-                let pane = crate::ui::video_stream::VideoStreamPane {
-                    entity,
-                    name: label,
-                };
-                tile_state.insert_tile(Tile::Pane(Pane::SensorView(pane)), parent_id, false)
-            }
             Panel::LogStream(log_stream) => {
                 let msg_id = impeller::types::msg_id(&log_stream.msg_name);
                 let label = log_stream
@@ -2339,6 +2279,104 @@ mod tests {
             .unwrap();
         assert!(stream.raw_dims.is_none());
         assert!(cache.is_h264);
+    }
+
+    #[test]
+    fn video_stream_named_after_a_sensor_camera_shows_raw_frames() {
+        let mut app = test_app();
+        app.world_mut()
+            .resource_mut::<SensorCameraConfigs>()
+            .0
+            .push(impeller_wkt::SensorCameraConfig {
+                camera_name: "ball.cam".into(),
+                width: 64,
+                height: 48,
+                ..Default::default()
+            });
+        let schematic = Schematic::from_kdl(r#"tabs { video_stream "ball.cam" }"#).unwrap();
+        load_schematic(&mut app, &schematic);
+        app.world_mut()
+            .run_system_cached(crate::sensor_camera::patch_sensor_view_dims)
+            .unwrap();
+
+        let mut query = app.world_mut().query::<(
+            &crate::ui::video_stream::VideoStream,
+            &crate::ui::video_stream::VideoFrameCache,
+        )>();
+        let (stream, cache) = query.single(app.world()).unwrap();
+        assert_eq!(
+            stream.raw_dims,
+            Some((64, 48, crate::ui::video_stream::RawPixelFormat::Rgba8))
+        );
+        assert!(!cache.is_h264);
+    }
+
+    #[test]
+    fn video_stream_named_after_a_video_asset_becomes_asset_backed() {
+        use std::collections::HashMap;
+
+        bevy::tasks::IoTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        // A camera that records H.264 plays the asset; raw or local rendering keeps the camera.
+        for (camera, attached) in [
+            (None, true),
+            (Some(("h264", false)), true),
+            (Some(("rgba", false)), false),
+            (Some(("h264", true)), false),
+        ] {
+            let mut app = test_app();
+            if let Some((format, render_local)) = camera {
+                app.world_mut()
+                    .resource_mut::<SensorCameraConfigs>()
+                    .0
+                    .push(impeller_wkt::SensorCameraConfig {
+                        camera_name: "ball.cam".into(),
+                        format: format.into(),
+                        render_local,
+                        ..Default::default()
+                    });
+            }
+            let component_id = impeller::types::ComponentId::new("ball.cam");
+            app.world_mut()
+                .insert_resource(impeller_bevy::ComponentMetadataRegistry(HashMap::from([(
+                    component_id,
+                    impeller_wkt::ComponentMetadata {
+                        component_id,
+                        name: "ball.cam".into(),
+                        metadata: HashMap::from([(
+                            impeller_wkt::VIDEO_ASSET_METADATA_KEY.to_string(),
+                            "videos/ball.cam.mp4".to_string(),
+                        )]),
+                    },
+                )])));
+            load_schematic(
+                &mut app,
+                &Schematic::from_kdl(r#"tabs { video_stream "ball.cam" }"#).unwrap(),
+            );
+            app.world_mut()
+                .run_system_cached(crate::ui::video_asset::attach_video_assets)
+                .unwrap();
+
+            let mut query = app
+                .world_mut()
+                .query::<&crate::ui::video_asset::VideoAsset>();
+            let asset = query.iter(app.world()).next();
+            assert_eq!(asset.is_some(), attached, "{camera:?}");
+            if let Some(asset) = asset {
+                assert_eq!(asset.component_id, component_id);
+                assert!(asset.url().contains("/assets/videos/ball.cam.mp4"));
+            }
+        }
+    }
+
+    #[test]
+    fn sensor_view_saves_as_video_stream() {
+        let mut app = test_app();
+        let schematic =
+            Schematic::from_kdl(r#"tabs { sensor_view "ball.cam" name="Ball camera" }"#).unwrap();
+        load_schematic(&mut app, &schematic);
+
+        let saved = impeller_kdl::serialize_schematic(&save_schematic(&mut app));
+        assert!(saved.contains(r#"video_stream ball.cam name="Ball camera""#));
     }
 
     #[test]

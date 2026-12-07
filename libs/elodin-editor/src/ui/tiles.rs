@@ -911,7 +911,6 @@ impl TileState {
                             Pane::QueryPlot(_) => ("QueryPlot", "QueryPlot"),
                             Pane::ActionTile(action) => ("Action", action.name.as_str()),
                             Pane::VideoStream(video) => ("VideoStream", video.name.as_str()),
-                            Pane::SensorView(sv) => ("SensorView", sv.name.as_str()),
                             Pane::LogStream(ls) => ("LogStream", ls.name.as_str()),
                             Pane::SchematicTree(pane) => ("SchematicTree", pane.name.as_str()),
                             Pane::DataOverview(pane) => ("DataOverview", pane.name.as_str()),
@@ -1061,7 +1060,6 @@ pub enum Pane {
     QueryPlot(super::query_plot::QueryPlotPane),
     ActionTile(ActionTilePane),
     VideoStream(super::video_stream::VideoStreamPane),
-    SensorView(super::video_stream::VideoStreamPane),
     LogStream(super::log_stream::LogStreamPane),
     SchematicTree(TreePane),
     DataOverview(DataOverviewPane),
@@ -1087,7 +1085,6 @@ impl Pane {
                 }
             }
             Pane::VideoStream(pane) => out.push_ui_node(pane.entity),
-            Pane::SensorView(pane) => out.push_ui_node(pane.entity),
             Pane::Monitor(_)
             | Pane::GeoPositionGauge(_)
             | Pane::OrientationGauge(_)
@@ -1118,7 +1115,7 @@ impl Pane {
             Pane::QueryTable(pane) => try_despawn(commands, pane.entity),
             Pane::QueryPlot(pane) => try_despawn(commands, pane.entity),
             Pane::ActionTile(pane) => try_despawn(commands, pane.entity),
-            Pane::VideoStream(pane) | Pane::SensorView(pane) => try_despawn(commands, pane.entity),
+            Pane::VideoStream(pane) => try_despawn(commands, pane.entity),
             Pane::LogStream(pane) => try_despawn(commands, pane.entity),
             Pane::SchematicTree(pane) => try_despawn(commands, pane.entity),
             Pane::DataOverview(_) => {}
@@ -1147,7 +1144,6 @@ impl Pane {
             }
             Pane::ActionTile(action) => action.name.to_string(),
             Pane::VideoStream(video_stream) => video_stream.name.to_string(),
-            Pane::SensorView(sv) => sv.name.to_string(),
             Pane::LogStream(ls) => ls.name.to_string(),
             Pane::SchematicTree(pane) => pane.name.to_string(),
             Pane::DataOverview(pane) => pane.name.to_string(),
@@ -1186,9 +1182,6 @@ impl Pane {
             }
             Pane::VideoStream(video) => {
                 video.name = title.to_string();
-            }
-            Pane::SensorView(sv) => {
-                sv.name = title.to_string();
             }
             Pane::LogStream(ls) => {
                 ls.name = title.to_string();
@@ -1578,7 +1571,7 @@ impl Pane {
                 ui.add_widget_with::<ActionTileWidget>(world, "action_tile", pane.entity);
                 egui_tiles::UiResponse::None
             }
-            Pane::VideoStream(pane) | Pane::SensorView(pane) => {
+            Pane::VideoStream(pane) => {
                 register_ui_blocker(
                     world,
                     ui,
@@ -2236,7 +2229,7 @@ impl TreeBehavior<'_> {
                 }
                 Some(config.frustums_color.into_color32())
             }
-            Some(Tile::Pane(Pane::SensorView(pane))) => {
+            Some(Tile::Pane(Pane::VideoStream(pane))) => {
                 let stream = self
                     .world
                     .get::<super::video_stream::VideoStream>(pane.entity)?;
@@ -3592,10 +3585,10 @@ impl WidgetSystem for TileLayout<'_, '_> {
                                         };
                                     }
                                 }
-                                Pane::SensorView(sensor_view) => {
+                                Pane::VideoStream(video_stream) => {
                                     ui_state.selected_object = SelectedObject::SensorCamera {
-                                        stream: sensor_view.entity,
-                                        title: sensor_view.name.clone(),
+                                        stream: video_stream.entity,
+                                        title: video_stream.name.clone(),
                                     };
                                 }
                                 _ => {}
@@ -3654,10 +3647,10 @@ impl WidgetSystem for TileLayout<'_, '_> {
                                         };
                                     }
                                 }
-                                Pane::SensorView(sensor_view) => {
+                                Pane::VideoStream(video_stream) => {
                                     ui_state.selected_object = SelectedObject::SensorCamera {
-                                        stream: sensor_view.entity,
-                                        title: sensor_view.name.clone(),
+                                        stream: video_stream.entity,
+                                        title: video_stream.name.clone(),
                                     };
                                 }
                                 _ => {}
@@ -3829,7 +3822,7 @@ impl WidgetSystem for TileLayout<'_, '_> {
                         }
                     }
                     Pane::ActionTile(_) | Pane::LogStream(_) => {}
-                    Pane::VideoStream(stream) | Pane::SensorView(stream) => {
+                    Pane::VideoStream(stream) => {
                         if let Ok(mut stream) = state_mut.commands.get_entity(stream.entity) {
                             stream.try_insert(IsTileVisible(visible));
                         }

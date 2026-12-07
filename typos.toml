@@ -38,6 +38,8 @@
 "precesses" = "precesses"
 "nees" = "nees"
 "NEES" = "NEES"
+"gae" = "gae"
+"GAE" = "GAE"
 
 [files]
 extend-exclude = [

@@ -14,6 +14,8 @@ use crate::{Error, MetadataExt, append_log::AppendLog};
 
 const DATA_LOG_SEGMENT_LIMIT: u64 = u32::MAX as u64;
 
+pub(crate) type MsgCursor = ([u8; 16], usize);
+
 #[derive(Clone)]
 pub struct MsgLog {
     timestamps: AppendLog<()>,
@@ -175,6 +177,24 @@ impl MsgLog {
 
     pub fn waiter(&self) -> Arc<WaitQueue> {
         self.waker.clone()
+    }
+
+    /// Identifies the newest message: a push changes the length, a truncate the generation.
+    pub(crate) fn cursor(&self) -> MsgCursor {
+        let generation = self.follow_generation.lock().unwrap();
+        (*generation, self.timestamps().len())
+    }
+
+    /// Waits for a message newer than `seen` and returns the newest; bursts coalesce to it.
+    /// Subscribes before it checks, so a push made between two calls is never missed.
+    pub(crate) async fn next_latest(&self, seen: &mut MsgCursor) -> (Timestamp, Cow<'_, [u8]>) {
+        loop {
+            let _ = self.waker.wait_for(|| self.cursor() != *seen).await;
+            *seen = self.cursor();
+            if let Some(msg) = seen.1.checked_sub(1).and_then(|i| self.get_index(i)) {
+                return msg;
+            }
+        }
     }
 
     pub fn sync_all(&self) -> Result<(), Error> {
@@ -520,6 +540,44 @@ mod tests {
         assert_eq!(reopened.get_index(0).unwrap().0, Timestamp(3));
         assert_eq!(reopened.get_index(0).unwrap().1.as_ref(), &[3u8; 20]);
         assert!(!temp.path().join("data_log.1").exists());
+    }
+
+    async fn next_or_timeout(log: &MsgLog, seen: &mut MsgCursor) -> Option<Timestamp> {
+        futures_lite::future::race(async { Some(log.next_latest(seen).await.0) }, async {
+            stellarator::sleep(std::time::Duration::from_millis(50)).await;
+            None
+        })
+        .await
+    }
+
+    #[stellarator::test]
+    async fn next_latest_sees_pushes_between_calls_once() {
+        let temp = TempDir::new().unwrap();
+        let log = MsgLog::create(temp.path()).unwrap();
+        log.push(Timestamp(1), b"old").unwrap();
+        let mut seen = log.cursor();
+        assert_eq!(next_or_timeout(&log, &mut seen).await, None);
+
+        log.push(Timestamp(2), b"a").unwrap();
+        assert_eq!(next_or_timeout(&log, &mut seen).await, Some(Timestamp(2)));
+        assert_eq!(next_or_timeout(&log, &mut seen).await, None);
+
+        for timestamp in 3..=12 {
+            log.push(Timestamp(timestamp), b"burst").unwrap();
+        }
+        assert_eq!(next_or_timeout(&log, &mut seen).await, Some(Timestamp(12)));
+        assert_eq!(next_or_timeout(&log, &mut seen).await, None);
+    }
+
+    #[stellarator::test]
+    async fn next_latest_sees_a_truncate_that_refills_to_the_same_length() {
+        let temp = TempDir::new().unwrap();
+        let log = MsgLog::create(temp.path()).unwrap();
+        log.push(Timestamp(1), b"before").unwrap();
+        let mut seen = log.cursor();
+        log.truncate().unwrap();
+        log.push(Timestamp(5), b"after").unwrap();
+        assert_eq!(next_or_timeout(&log, &mut seen).await, Some(Timestamp(5)));
     }
 
     #[test]

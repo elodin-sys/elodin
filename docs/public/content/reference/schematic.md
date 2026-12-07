@@ -151,8 +151,7 @@ The playhead's UTC timestamp aims the sun. Pin it with `sun direction="(x, y, z)
 - `query_plot`: `name` (required pane title), `query` (required), `refresh_interval` in ms (default 1000), `auto_refresh` (default false), `color` (default white), `type` (`eql` default, or `sql`), `mode` (`timeseries` default, or `xy` for numeric X-axis labels), `x_label` (optional X-axis label for XY mode), `y_label` (optional Y-axis label).
 - `data_overview`: `name` (optional pane title).
 - `schematic_tree`: `name` (optional pane title). (Hierarchy/Inspector sidebars are implicit and not serialized.)
-- `sensor_view`: positional `camera_name` (required; the full sensor camera name in `"entity.camera"` format, e.g., `"drone.scene_cam"`), `name` (optional display label). Displays raw RGBA frames from a sensor camera registered via `world.sensor_camera()`. Frames are rendered continuously by the headless render server at the camera's configured `fps` and pushed to the DB; the panel reads them by timestamp. Unlike `video_stream` (which decodes H.264), `sensor_view` displays raw pixel data directly — no codec involved. Sensor cameras registered with `create_frustum=True` are also available as frustum sources in 3D viewports with `show_frustums=#true`, including coverage and 2D projection overlays. Ellipsoid debug objects are hidden from sensor cameras by default; pass `show_ellipsoids=True` to `world.sensor_camera()` to render them. With `world.sensor_camera(render_local=True)`, the pane instead renders the replayed scene directly in the editor, including WebGL browsers. Particles appear on desktop and WebGPU. It shares the schematic environment and records no video; the atmosphere remains on the primary cinematic viewport.
-- `video_stream`: positional `msg_name` (required; the message name matching the `elodinsink` `msg-name` property), `name` (optional display label; defaults to `"Video Stream <msg_name>"`). Displays an H.264 video stream received by Elodin DB. The video source can be a GStreamer pipeline using `elodinsink`, an OBS Studio SRT stream via a receiver pipeline, or any source that sends H.264 NAL units to Elodin DB. See the [OBS Studio Integration](#obs-studio-integration) section below.
+- `video_stream`: positional `msg_name` (required; the name the video is stored under in Elodin DB), `name` (optional display label; defaults to `"Video Stream <msg_name>"`). Plays the video stored under `msg_name` whatever wrote it, so one schematic serves a simulation, a bench test, and a flight. When a sensor camera registered via `world.sensor_camera()` has that full `"entity.camera"` name (e.g. `"drone.scene_cam"`), the panel shows the frames the headless render server renders at the camera's `fps`, its tab carries the camera's frustum color, and the inspector shows the camera. Otherwise, a component of that name whose metadata `video.asset` names an MP4 under `assets/` is played from that file: the component is a frame index, and the editor range-reads the samples near the playhead. Otherwise the panel decodes H.264 written by a GStreamer pipeline ending in `elodinsink` (its `msg-name` property), an OBS Studio SRT stream via a receiver pipeline, or `rtsp-streamer`; see the [OBS Studio Integration](#obs-studio-integration) section below. `elodin-db import-video` writes the asset and the frame index. Sensor cameras registered with `create_frustum=True` are also available as frustum sources in 3D viewports with `show_frustums=#true`, including coverage and 2D projection overlays. Ellipsoid debug objects are hidden from sensor cameras by default; pass `show_ellipsoids=True` to `world.sensor_camera()` to render them. With `world.sensor_camera(render_local=True)`, the pane instead renders the replayed scene directly in the editor, including WebGL browsers. Particles appear on desktop and WebGPU. It shares the schematic environment and records no video; the atmosphere remains on the primary cinematic viewport. `sensor_view` is accepted as an alias.
 - `dashboard`: layout node (Bevy UI style). Key properties: `name` (optional), `display` (`flex` default, or `grid`/`block`/`none`), `box_sizing` (`border-box` default or `content-box`), `position_type` (`relative` default or `absolute`), `overflow` (per-axis; defaults visible), `overflow_clip_margin` (visual_box + margin, defaults content-box / 0), sizing (`left`/`right`/`top`/`bottom`/`width`/`height`/`min_*`/`max_*` accept `auto`, `px`, `%`, `vw`, `vh`, `vmin`, `vmax`; default `auto`), `aspect_ratio` (optional f32), alignment (`align_items`/`justify_items`/`align_self`/`justify_self`/`align_content`/`justify_content`, all default to `default` variants), flex (`flex_direction`, `flex_wrap`, `flex_grow` default 0, `flex_shrink` default 1, `flex_basis` default `auto`, `row_gap`/`column_gap` default `auto`), `children` (nested dashboard nodes), colors via `bg`/`background` child (default transparent), `text` (optional), `font_size` (default 16), `text_color` child (default white), spacing via `margin`/`padding`/`border` children with `left`/`right`/`top`/`bottom`.
 
 ### viewport bloom
@@ -182,7 +181,7 @@ viewport hdr=#true {
   - `glb`: `path` (required), `scale` (default 1.0), `translate` `(x,y,z)` (default 0s), `rotate` `(deg_x,deg_y,deg_z)` in degrees (default 0s). On DB record, local paths are stored as `db:…` and served over HTTP on replay; see [DB Asset Server](/reference/db-asset-server). Material overrides (both open-ended strengths, default 0.0 = use the GLB's own materials):
     - `emissivity`: brightens the surface — boosts the model's emissive by `4 × emissivity`, modulated by its base-color texture so the pattern still shows.
     - `glow` + `glow_color` (named color or tuple string, default white): view-dependent fresnel rim, in multiples of white — lights the silhouette so bloom can halo it. Only reads as a glow on an `hdr=#true` viewport; pair with [viewport bloom](#viewport-bloom) and keep `glow` above the bloom `threshold`.
-    - `animate` child nodes (optional, multiple): For rigged GLB models, animate specific joints/bones.
+    - `animate` child nodes (optional, multiple): Animate named GLB nodes, including joints/bones.
       - `joint`: required string; the exact name of the joint/bone in the GLB file.
       - `rotation_vector`: required EQL expression; must evaluate to a 3-element vector `(x, y, z)` where:
         - The vector direction is the rotation axis.
@@ -413,7 +412,6 @@ panel =
   | query_plot
   | data_overview
   | schematic_tree
-  | sensor_view
   | video_stream
   | dashboard
   | split
@@ -502,10 +500,7 @@ data_overview = "data_overview"
 schematic_tree = "schematic_tree"
                [name=string]
 
-sensor_view = "sensor_view" <camera_name>
-            [name=string]
-
-video_stream = "video_stream" <msg_name>
+video_stream = ("video_stream" | "sensor_view") <msg_name>
              [name=string]
 
 dashboard      = "dashboard" { dashboard_node }+
@@ -705,10 +700,10 @@ vector_arrow "rocket.velocity" origin="rocket.world_pos" scale=0.5 {
 
 In this example, all elements use the NED (North-East-Down) coordinate frame. The camera is positioned 10 meters East and looks at the origin. Individual elements can override the global frame with their own `frame` attribute.
 
-Sensor camera panel (from `world.sensor_camera(..., fps=...)`; frames render automatically):
+Sensor camera panel (from `world.sensor_camera(..., fps=...)`; frames render automatically). A flight recording that stores its camera's H.264 under the same name plays in the same panel:
 
 ```kdl
-sensor_view "drone.scene_cam" name="Forward Camera"
+video_stream "drone.scene_cam" name="Forward Camera"
 ```
 
 Viewport + sensor cameras side by side:
@@ -717,8 +712,8 @@ Viewport + sensor cameras side by side:
 hsplit {
     viewport name="3D View" show_grid=#true
     vsplit {
-        sensor_view "drone.scene_cam" name="RGB Camera"
-        sensor_view "drone.thermal_cam" name="Thermal"
+        video_stream "drone.scene_cam" name="RGB Camera"
+        video_stream "drone.thermal_cam" name="Thermal"
     }
 }
 ```
@@ -753,6 +748,38 @@ vector_arrow
   color 64 128 255
 }
 ```
+
+**Continuous rotation during playback**
+
+Each `animate` binding defaults to `interpolation="linear"`. The editor samples
+its F32/F64 inputs at the playhead **before** evaluating `rotation_vector` and
+constructing the quaternion. Record unwrapped degrees for spinning rotors so
+complete revolutions between samples are preserved. With samples 0° and 936°
+10 ms apart, the default joint is at 234° at 2.5 ms, including on backward seeks.
+
+Use `interpolation="step"` to hold recorded values instead:
+
+```kdl
+animate joint="Rotor" rotation_vector="(0, drone.phase[0], 0)" interpolation="step"
+```
+
+The Python equivalent is `ui.joint("Rotor", "(0, drone.phase[0], 0)",
+interpolation="step")`. KDL and Python use the same linear default. Existing
+schematics without the option now interpolate. **Wrapped-angle bindings must
+opt into step**: linear interpolation from +179° to −179° would pass through 0°.
+The Crazyflie and DB-client examples explicitly use step for their wrapped rotors.
+
+Interpolation is local to the binding: the same component can drive a smooth
+joint and a stepped joint while inspectors and raw plots retain recorded values.
+Matching floating-point shapes and a covered neighboring pair are required.
+Without a valid pair (including the live edge or a cache gap), the preceding
+recorded value is held; the editor does not extrapolate. Integer inputs hold their
+recorded values, even if the expression later casts them to floating point.
+
+For sparse telemetry, also include `"record_every_tick": "true"` in the metadata of
+the interpolated component when repeated values represent a stopped interval.
+The drone rotor phase does this so a later restart does not interpolate motion
+through an earlier stationary interval.
 
 Rigged GLB model with animated joints:
 

@@ -114,7 +114,7 @@ pub enum RowDescription {
 
 impl RowDescription {
     /// Converts a duration variant to microseconds for time-column comparison. Returns None for Count.
-    fn to_microseconds(&self) -> Option<f64> {
+    pub fn to_microseconds(&self) -> Option<f64> {
         match self {
             RowDescription::Count(_) => None,
             RowDescription::Second(s) => Some(s * 1_000_000.0),

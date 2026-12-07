@@ -26,12 +26,18 @@ if os.getenv("CI_RUNNER_CACHE_MAINTENANCE") == "1":
         steps=[
             step(
                 label=":broom: x86 runner cache",
-                command=".buildkite/maintain-runner-cache.sh --apply",
+                command=[
+                    ".buildkite/maintain-runner-cache.sh --apply",
+                    ".buildkite/kill-stray-processes.sh",
+                ],
                 agents={"queue": "nixos-x86-aws"},
             ),
             step(
                 label=":broom: ARM runner cache",
-                command=".buildkite/maintain-runner-cache.sh --apply",
+                command=[
+                    ".buildkite/maintain-runner-cache.sh --apply",
+                    ".buildkite/kill-stray-processes.sh",
+                ],
                 agents={"queue": "nixos-arm-aws"},
             ),
         ]
@@ -269,6 +275,11 @@ python3 examples/many-agents/benchmark.py --sizes 2 --modes runtime,local,lockst
                 label=":python: frames",
                 flake=".#run",
                 command="python3 examples/frames/main.py",
+            ),
+            nix_step(
+                label=":python: render server exits with elodin",
+                flake=".#run",
+                command="scripts/ci/test_render_server_exit.sh",
             ),
             nix_step(
                 label=":python: elodin-db gRPC full API",

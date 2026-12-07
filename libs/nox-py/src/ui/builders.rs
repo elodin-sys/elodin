@@ -935,18 +935,6 @@ fn video_stream(msg_name: &str, name: Option<String>, share: Option<f32>) -> PyP
 
 #[pyfunction]
 #[pyo3(signature = (msg_name, name=None, share=None))]
-fn sensor_view(msg_name: &str, name: Option<String>, share: Option<f32>) -> PyPanel {
-    PyPanel {
-        inner: Panel::SensorView(SensorView {
-            msg_name: msg_name.to_string(),
-            name,
-        }),
-        share,
-    }
-}
-
-#[pyfunction]
-#[pyo3(signature = (msg_name, name=None, share=None))]
 fn log_stream(msg_name: &str, name: Option<String>, share: Option<f32>) -> PyPanel {
     PyPanel {
         inner: Panel::LogStream(LogStream {
@@ -1214,10 +1202,24 @@ fn ellipsoid(
 }
 
 #[pyfunction]
-#[pyo3(signature = (joint, rotation_vector))]
-fn joint(joint: &str, rotation_vector: &Bound<'_, PyAny>) -> PyResult<PyJoint> {
+#[pyo3(signature = (joint, rotation_vector, *, interpolation="linear"))]
+fn joint(
+    joint: &str,
+    rotation_vector: &Bound<'_, PyAny>,
+    interpolation: &str,
+) -> PyResult<PyJoint> {
+    let interpolation = match interpolation {
+        "linear" => JointInterpolation::Linear,
+        "step" => JointInterpolation::Step,
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "interpolation must be 'linear' or 'step'",
+            ));
+        }
+    };
     Ok(PyJoint {
         inner: JointAnimation {
+            interpolation,
             joint_name: joint.to_string(),
             eql_expr: extract_eql(rotation_vector)?,
         },
@@ -1687,7 +1689,6 @@ pub(super) fn register_builders(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(schematic_tree, module)?)?;
     module.add_function(wrap_pyfunction!(data_overview, module)?)?;
     module.add_function(wrap_pyfunction!(video_stream, module)?)?;
-    module.add_function(wrap_pyfunction!(sensor_view, module)?)?;
     module.add_function(wrap_pyfunction!(log_stream, module)?)?;
     module.add_function(wrap_pyfunction!(action_pane, module)?)?;
     module.add_function(wrap_pyfunction!(query_table, module)?)?;
