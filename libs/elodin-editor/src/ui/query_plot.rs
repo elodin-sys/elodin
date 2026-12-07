@@ -62,6 +62,8 @@ pub struct QueryPlotData {
     pub y_offset: f64,
     pub last_refresh: Option<Instant>,
     pub(crate) pending_request: Option<Instant>,
+    /// Replies older than this manual refresh or accepted response are obsolete.
+    pub(crate) reply_floor: Option<Instant>,
     pub earliest_timestamp: Option<impeller::types::Timestamp>,
 }
 
@@ -88,6 +90,7 @@ impl Default for QueryPlotData {
             y_offset: Default::default(),
             last_refresh: Some(Instant::now()),
             pending_request: None,
+            reply_floor: None,
             earliest_timestamp: None,
         }
     }
@@ -158,11 +161,30 @@ impl QueryPlotData {
     }
 
     fn begin_refresh(&mut self, now: Instant) {
+        if self.last_refresh.is_none() {
+            self.reply_floor = Some(now);
+        }
         self.pending_request = Some(now);
         if !matches!(self.state, QueryPlotState::Error { .. }) {
             self.state = QueryPlotState::Requested(now);
         }
         self.last_refresh = Some(now);
+    }
+
+    fn accept_reply(&mut self, started: Instant, success: bool) -> bool {
+        if self.last_refresh.is_none()
+            || self.reply_floor.is_some_and(|floor| started < floor)
+            || (!success && self.pending_request != Some(started))
+        {
+            return false;
+        }
+        self.reply_floor = Some(started);
+        // A timed-out stream can resume before the next retry starts.
+        self.pending_request = Some(
+            self.pending_request
+                .map_or(started, |pending| pending.max(started)),
+        );
+        true
     }
 
     /// Rebuilds `series` from a SQL batch. Returns leftover line entities from a
@@ -295,8 +317,11 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
                     QueryType::SQL => Ok(plot.data.query.to_string()),
                     QueryType::EQL => eql_to_sql_with_time(&state.eql_context.0, &plot.data.query),
                 };
+                let source = plot.data.query.clone();
+                let query_type = plot.data.query_type;
                 match query {
                     Err(description) => {
+                        plot.reply_floor = Some(started);
                         plot.record_error(ErrorResponse { description }, started);
                     }
                     Ok(query) => state.commands.send_req_reply(
@@ -308,8 +333,13 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
                             let Ok(mut plot) = states.get_mut(entity) else {
                                 return true;
                             };
-                            // A manual refresh can supersede an unfinished stream.
-                            if plot.pending_request != Some(started) {
+                            if plot.data.query != source || plot.data.query_type != query_type {
+                                if plot.pending_request == Some(started) {
+                                    plot.pending_request = None;
+                                }
+                                return true;
+                            }
+                            if !plot.accept_reply(started, res.is_ok()) {
                                 return true;
                             }
                             match res {
@@ -327,8 +357,9 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
                                                 commands.entity(line_entity).despawn();
                                             }
                                             plot.state = QueryPlotState::Results;
-                                            plot.last_refresh =
-                                                plot.last_refresh.map(|_| Instant::now());
+                                            if plot.pending_request == Some(started) {
+                                                plot.last_refresh = Some(Instant::now());
+                                            }
                                             return false;
                                         }
                                     } else {
@@ -339,7 +370,9 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
                                     plot.record_error(err, Instant::now());
                                 }
                             }
-                            plot.pending_request = None;
+                            if plot.pending_request == Some(started) {
+                                plot.pending_request = None;
+                            }
                             true
                         },
                     ),
@@ -602,6 +635,37 @@ mod tests {
             columns.push(Arc::new(Float64Array::from(vec![i as f64, i as f64 + 1.0])));
         }
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    }
+
+    #[test]
+    fn late_batches_are_usable_until_a_newer_reply_or_manual_refresh() {
+        let mut plot = QueryPlotData::default();
+        let first = Instant::now();
+        plot.begin_refresh(first);
+        let timeout = first + Duration::from_secs(30);
+        plot.expire_stalled_request(timeout);
+        let retry = timeout + Duration::from_secs(1);
+        plot.begin_refresh(retry);
+        assert!(!plot.accept_reply(first, false));
+        assert!(plot.accept_reply(first, true));
+        assert_eq!(plot.pending_request, Some(retry));
+        assert!(plot.accept_reply(retry, true));
+        assert!(!plot.accept_reply(first, true));
+
+        plot.last_refresh = None;
+        plot.begin_refresh(retry + Duration::from_secs(1));
+        assert!(!plot.accept_reply(retry, true));
+    }
+
+    #[test]
+    fn late_reply_can_resume_a_timed_out_stream_without_auto_refresh() {
+        let mut plot = QueryPlotData::default();
+        let start = Instant::now();
+        plot.begin_refresh(start);
+        plot.expire_stalled_request(start + Duration::from_secs(31));
+        assert!(plot.pending_request.is_none());
+        assert!(plot.accept_reply(start, true));
+        assert_eq!(plot.pending_request, Some(start));
     }
 
     #[test]
