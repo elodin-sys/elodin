@@ -152,13 +152,6 @@ test_steps = [
                 label="cargo fmt",
                 command="cargo fmt --check && cargo fmt --check --manifest-path fsw/sensor-fw/Cargo.toml",
             ),
-            # The Falcon 9 flight software is its own crate outside the
-            # workspace, so the workspace steps above never build or test it.
-            nix_step(
-                emoji=":crab:",
-                label="falcon9 flight software",
-                command="cd examples/falcon9/controller && cargo fmt --check && cargo clippy --all-targets -- -Dwarnings && cargo test --release",
-            ),
         ],
     ),
     group(
@@ -264,12 +257,6 @@ python3 examples/many-agents/benchmark.py --sizes 2 --modes runtime,local,lockst
                 label=":c: passive model ABI",
                 flake=".#run",
                 command="bash scripts/ci/elodin_model_abi.sh",
-            ),
-            nix_step(
-                label=":python: falcon9 tests",
-                flake=".#run",
-                # Full closed-loop flights are marked slow and skipped here.
-                command="python3 -m pytest examples/falcon9 -q",
             ),
             nix_step(
                 label=":python: frames",

@@ -960,31 +960,28 @@ until contact; a booster that has stopped short and started to rise shuts
 down while the drop is still centimetres rather than climbing away.
 
 **Lateral channel.** Above a 30 m terminal gate the booster flies the
-fastest approach to LZ-1 it can still stop from, the lateral counterpart of
-the vertical hoverslam:
+fastest approach to LZ-1 it can still stop from within both the distance
+left and the remaining time to touchdown:
 
 ```text
-v_cmd = −a_b T + √((a_b T)² + 2 a_b d),     a_lat = (v_cmd r̂ − v) / τ
+v_dist = −a_b T + √((a_b T)² + 2 a_b d),    v_cmd = min(v_dist, v_time)
+a_lat  = (v_cmd r̂ − v) / τ
 ```
 
 `d` is the distance to the aim point, `T` is two attitude lags (the lean has
-to swing through vertical before it brakes) and `a_b` is a share of the
-tilt-limited lateral acceleration, averaged over the heights the stop will
-take, because the tilt allowance shrinks on the way down. `r` and `v` are
+to swing through vertical before it brakes), `a_b` is a share of the
+tilt-limited lateral acceleration averaged over the heights the stop will
+take, and `v_time` integrates the tapered tilt allowance over the remaining
+descent time after one attitude lag (`h(u) = h_pad u²`). `r` and `v` are
 propagated one attitude lag (~1.5 s) ahead with the acceleration the current
-lean is producing. A divert too large for the burn therefore ends short of
-the pad and slow, never fast and past it. Below the gate only horizontal
-velocity is nulled (Apollo P66-style); a metre of miss this close to the pad
-is not worth a lean. The thrust tilt allowance tapers from 0.25 rad above
-150 m to 0.07 rad at the gate and 0.02 rad at the pad. Legs are rated
-**2 m/s** impact (vertical and total contact speed); soft-landing gates also
-require tilt ≤ 2°, |ω| ≤ 1°/s, lateral ≤ 1.5 m/s, miss ≤ 5 m.
-
-The burn is regression-tested in `controller/src/landing_sim.rs`, which flies
-`Fsw::step` from ignition to leg contact against a reduced plant mirroring
-`sim.py`'s engine arming and spool model, TVC attitude loop, plume-dominated
-drag, mass properties, and sensors — a nominal burn, the full thrust range,
-and 100 dispersed ignitions, in about a second under `cargo test --release`.
+lean is producing. A divert too large for the burn therefore brakes early
+and ends short of the pad and slow rather than tipping over on contact.
+Below the gate only horizontal velocity is nulled (Apollo P66-style); a
+metre of miss this close to the pad is not worth a lean. The thrust tilt
+allowance tapers from 0.25 rad above 150 m to 0.07 rad at the gate and
+0.02 rad at the pad. Legs are rated **2 m/s** impact (vertical and total
+contact speed); soft-landing gates also require tilt ≤ 2°, |ω| ≤ 1°/s,
+lateral ≤ 1.5 m/s, miss ≤ 5 m.
 
 Landing-burn coordination: TVC owns pitch/yaw while fins run
 **rate-damping only**. Attitude setpoints are slew-limited across the

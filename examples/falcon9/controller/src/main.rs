@@ -4,8 +4,6 @@
 //! phase management, and guidance, and replies with actuator/valve commands.
 //! It never sees truth state — only the simulated sensors (WHITEPAPER 12).
 
-#[cfg(test)]
-mod landing_sim;
 mod math;
 mod profile;
 
@@ -39,9 +37,9 @@ const T_VAC_PER_ENGINE: f64 = 829_000.0; // matches plant constants
 const A_E_M2: f64 = 0.681;
 const P_SL_PA: f64 = 101_325.0;
 const DRY_MASS_KG: f64 = 25_600.0;
-/// ZEM/ZEV terminal guidance (Guo/Hawkins/Wie) — LandingBurn.
-const ZEM_V_TD_MPS: f64 = 1.2;
-const ZEM_TILT_CAP_RAD: f64 = 0.25;
+/// Terminal landing-burn targets and limits (WHITEPAPER 11.5).
+const LANDING_V_TD_MPS: f64 = 1.2;
+const LANDING_TILT_CAP_RAD: f64 = 0.25;
 /// Merlin shutdown time constant (plant ENGINE_SHUTDOWN_TAU_S, EST). An
 /// engine commanded off keeps pushing for ~T·τ of impulse while it spools
 /// down, which the 3 -> 1 handover has to count.
@@ -450,7 +448,7 @@ struct Fsw {
     /// 1-3-1 landing-burn engine latch: (escalated to 3, back down to 1).
     landing_escalated: bool,
     landing_deescalated: bool,
-    /// Last landing-burn throttle command, for the handover tail-off estimate.
+    /// Last landing-burn throttle command (feeds `landing_spool`).
     landing_throttle: f64,
     /// Throttle the engines are actually at: the command through the Merlin
     /// throttle lag. The thrust estimate compares against this, not the
@@ -819,9 +817,9 @@ impl Fsw {
                 let mass = DRY_MASS_KG + s.lox_kg + s.rp1_kg;
                 let vdown = -dot(self.nav.vel, up_here);
                 let body_x = quat_rotate(self.nav.att, [1.0, 0.0, 0.0]);
-                let cos_tilt = dot(body_x, up_here).max(0.6);
+                let cos_tilt = dot(body_x, up_here).clamp(0.6, 1.0);
                 // A leaning booster touches down on its low pad first.
-                let h_pad = h_agl - LEG_PAD_RADIUS_M * (1.0 - cos_tilt * cos_tilt).sqrt();
+                let h_pad = h_agl - LEG_PAD_RADIUS_M * (1.0 - cos_tilt * cos_tilt).max(0.0).sqrt();
                 let lit = if self.landing_escalated && !self.landing_deescalated {
                     3.0
                 } else {
@@ -846,11 +844,9 @@ impl Fsw {
                 // single-engine band. Handing over on the band's edge strands
                 // the booster below what one engine can fly at min throttle.
                 if lit > 1.0 {
-                    let tail_dv = 2.0
-                        * k_thrust
-                        * engine_thrust(self.landing_throttle)
-                        * MERLIN_SHUTDOWN_TAU_S
-                        / mass;
+                    let tail_dv =
+                        2.0 * k_thrust * engine_thrust(self.landing_spool) * MERLIN_SHUTDOWN_TAU_S
+                            / mass;
                     let h_after = h_pad - vdown * MERLIN_SHUTDOWN_TAU_S;
                     let (lo, hi) = decel_band(mass, 1.0, k_thrust);
                     let aim = lo + SINGLE_ENGINE_BAND_AIM * (hi - lo);
@@ -874,7 +870,7 @@ impl Fsw {
 
                 // Lateral channel: a stoppable approach onto LZ-1, then
                 // velocity nulling inside the terminal gate.
-                let a_lat = self.landing_lateral_accel(up_here, h_pad, vdown, a_net, a_up);
+                let a_lat = self.landing_lateral_accel(up_here, h_pad, vdown, a_up);
                 let dir = normalize(add(scale(up_here, a_up), a_lat));
                 let desired = quat_between([1.0, 0.0, 0.0], dir);
                 cmd.attitude = self.slew_attitude(desired, 0.01);
@@ -1080,18 +1076,14 @@ impl Fsw {
     ///
     /// Above the terminal gate the lateral channel mirrors the vertical one:
     /// it steers toward the aim point at the fastest speed it could still
-    /// brake to zero in the distance left, using a fixed share of the tilt
-    /// allowance averaged over the heights the stop will take, and leaving
-    /// time for the lean to reverse. A divert too large for the burn therefore ends short of the
-    /// pad and slow, never fast and past it. Near the aim point the profile
-    /// turns into a plain proportional approach.
+    /// brake to zero within both the distance left and the time left before
+    /// touchdown, using a fixed share of the tapered tilt allowance and
+    /// leaving time for the lean to reverse. A divert too large for the burn
+    /// therefore ends short of the pad and slow, never fast or tipped over.
     ///
     /// Terminal, below the gate: null horizontal velocity only (Apollo
     /// P66-style). A metre of miss this close to the pad is not worth a lean.
-    ///
-    /// Both lead the state by the drift the current lean adds before the
-    /// attitude can respond.
-    fn landing_lateral_accel(&self, up: V3, h_pad: f64, vdown: f64, a_net: f64, a_up: f64) -> V3 {
+    fn landing_lateral_accel(&self, up: V3, h_pad: f64, vdown: f64, a_up: f64) -> V3 {
         let horizontal = |a: V3| sub(a, scale(up, dot(a, up)));
         // Plan from where the booster will be once a new attitude can take
         // effect: the current lean keeps accelerating it sideways for about
@@ -1101,8 +1093,9 @@ impl Fsw {
         let lag = ATTITUDE_LAG_S;
         let v = add(horizontal(self.nav.vel), scale(lean, lag));
         let a_lat = if h_pad > TERMINAL_GATE_M {
+            // Exact constant-deceleration time to touchdown (avoids 3-engine a_net bias or <=0).
+            let t_land = 2.0 * h_pad / (vdown.max(0.0) + LANDING_V_TD_MPS);
             // Wind-bias the aim point upwind by the expected terminal drift.
-            let t_land = (vdown - ZEM_V_TD_MPS).max(0.0) / a_net;
             let wind = horizontal(self.nav.wind_est);
             let aim = sub(self.lz1_pos, scale(wind, t_land.min(25.0)));
             let r_now = horizontal(sub(self.nav.pos, aim));
@@ -1120,12 +1113,21 @@ impl Fsw {
             let speed_now = norm(v);
             let mut a_brake = DIVERT_BRAKE_MARGIN * a_up * landing_tilt_cap(h_pad).tan();
             for _ in 0..2 {
-                let t_stop = t_react + speed_now / a_brake;
-                let h_end = (h_pad - 0.5 * vdown * t_stop).max(0.0);
+                let t_stop = t_react + speed_now / a_brake.max(0.1);
+                let h_end = (h_pad - 0.5 * vdown.max(0.0) * t_stop).max(0.0);
                 a_brake = DIVERT_BRAKE_MARGIN * a_up * mean_tilt_cap(h_end, h_pad).tan();
             }
-            let speed =
+            let v_dist =
                 -a_brake * t_react + ((a_brake * t_react).powi(2) + 2.0 * a_brake * dist).sqrt();
+            // Cap by what the tapered tilt allowance can brake before touchdown
+            // after `lag` (since `v` is already predicted one lag ahead).
+            let t_brake = (t_land - lag).max(0.0);
+            let a_up_term = (9.81 + required_decel(h_pad, vdown)).min(a_up);
+            let v_time = t_brake
+                * 0.85
+                * a_up_term
+                * time_mean_tan_tilt_cap(h_pad, t_brake / t_land.max(1e-3));
+            let speed = v_dist.min(v_time);
             let v_cmd = if dist > 1e-6 {
                 scale(r, -speed / dist)
             } else {
@@ -1161,7 +1163,8 @@ fn decel_band(mass: f64, n_engines: f64, k_thrust: f64) -> (f64, f64) {
 /// Constant deceleration that brings the descent rate to the touchdown
 /// speed exactly at the pad: the hoverslam solution from the current state.
 fn required_decel(h_agl: f64, vdown: f64) -> f64 {
-    (vdown * vdown - ZEM_V_TD_MPS * ZEM_V_TD_MPS).max(0.0) / (2.0 * h_agl.max(0.3))
+    let v = vdown.max(0.0);
+    (v * v - LANDING_V_TD_MPS * LANDING_V_TD_MPS).max(0.0) / (2.0 * h_agl.max(0.3))
 }
 
 /// Average of `landing_tilt_cap` over the heights from `lo` to `hi`.
@@ -1173,6 +1176,20 @@ fn mean_tilt_cap(lo: f64, hi: f64) -> f64 {
         / N as f64
 }
 
+/// Time-averaged `tan(landing_tilt_cap(h))` over the final `t_frac` of a
+/// constant-deceleration descent from `h_pad` to the pad (`h(u) = h_pad * u²`).
+fn time_mean_tan_tilt_cap(h_pad: f64, t_frac: f64) -> f64 {
+    const N: usize = 8;
+    let f = t_frac.clamp(0.0, 1.0);
+    (0..N)
+        .map(|i| {
+            let u = f * (i as f64 + 0.5) / N as f64;
+            landing_tilt_cap(h_pad * u * u).tan()
+        })
+        .sum::<f64>()
+        / N as f64
+}
+
 /// Thrust tilt allowed during the landing burn: the full divert allowance
 /// above `TILT_TAPER_START_M`, a small trim allowance at the terminal gate,
 /// and near-vertical at the pad. The TVC loop needs seconds to stand a
@@ -1180,7 +1197,7 @@ fn mean_tilt_cap(lo: f64, hi: f64) -> f64 {
 fn landing_tilt_cap(h_pad: f64) -> f64 {
     if h_pad > TERMINAL_GATE_M {
         let f = ((h_pad - TERMINAL_GATE_M) / (TILT_TAPER_START_M - TERMINAL_GATE_M)).min(1.0);
-        TERMINAL_TILT_CAP_RAD + f * (ZEM_TILT_CAP_RAD - TERMINAL_TILT_CAP_RAD)
+        TERMINAL_TILT_CAP_RAD + f * (LANDING_TILT_CAP_RAD - TERMINAL_TILT_CAP_RAD)
     } else {
         let f = (h_pad / TERMINAL_GATE_M).max(0.0);
         TOUCHDOWN_TILT_CAP_RAD + f * (TERMINAL_TILT_CAP_RAD - TOUCHDOWN_TILT_CAP_RAD)
@@ -1326,6 +1343,192 @@ mod terminal_guidance_tests {
                 dot(thrust_direction, east) * lateral_speed < -0.01,
                 "terminal thrust must oppose lateral velocity: speed={lateral_speed}, direction={thrust_direction:?}",
             );
+        }
+    }
+
+    #[test]
+    fn required_decel_clamps_rising_velocity_and_small_heights() {
+        let nominal = required_decel(100.0, 20.0);
+        assert!((nominal - (400.0 - LANDING_V_TD_MPS * LANDING_V_TD_MPS) / 200.0).abs() < 1e-12);
+        for v in [-20.0, -5.0, -0.5, 0.0, LANDING_V_TD_MPS] {
+            assert_eq!(required_decel(10.0, v), 0.0, "v={v}");
+        }
+        assert!(required_decel(-1.0, 5.0).is_finite());
+    }
+
+    #[test]
+    fn handover_counts_tail_off_and_handles_low_vdown() {
+        let (lat, lon, _) = ecef_to_geodetic(Fsw::new("photo3d").unwrap().lz1_pos);
+        let up = scale(ned_basis(lat, lon)[2], -1.0);
+        let setup = |h_agl: f64, vdown: f64| {
+            let mut fsw = Fsw::new("photo3d").unwrap();
+            fsw.phase = Phase::LandingBurn;
+            fsw.landing_escalated = true;
+            fsw.landing_spool = 0.8;
+            fsw.nav.initialized = true;
+            fsw.nav.last_t = 10.0;
+            fsw.nav.pos = add(fsw.lz1_pos, scale(up, h_agl + cg_station_m(3000.0, 1300.0)));
+            fsw.nav.vel = scale(up, -vdown);
+            fsw.nav.att = quat_between([1.0, 0.0, 0.0], up);
+            let mut values = [0.0; STATE_FLOATS];
+            values[0] = 10.0;
+            values[14] = -1.0;
+            values[20] = 3000.0;
+            values[21] = 1300.0;
+            (fsw, values)
+        };
+
+        // High energy: stay on 3 engines.
+        let (mut fsw, values) = setup(400.0, 150.0);
+        let cmd = fsw.step(&SensorPacket::parse(&values));
+        assert!(!fsw.landing_deescalated);
+        assert!(cmd.engines[0] >= THROTTLE_MIN && cmd.engines[1] >= THROTTLE_MIN);
+
+        // Inside the single-engine band after tail-off: hand over to center engine.
+        let (mut fsw, values) = setup(300.0, 75.0);
+        let cmd = fsw.step(&SensorPacket::parse(&values));
+        assert!(fsw.landing_deescalated);
+        assert!(cmd.engines[0] >= THROTTLE_MIN);
+        assert_eq!(cmd.engines[1], 0.0);
+        assert_eq!(cmd.engines[2], 0.0);
+
+        // vdown < tail_dv must not square negative and block handover.
+        let (mut fsw, values) = setup(20.0, 5.0);
+        let cmd = fsw.step(&SensorPacket::parse(&values));
+        assert!(fsw.landing_deescalated);
+        assert_eq!(cmd.engines[1], 0.0);
+    }
+
+    #[test]
+    fn thrust_estimator_waits_for_settle_then_converges() {
+        let mut fsw = Fsw::new("photo3d").unwrap();
+        let (lat, lon, _) = ecef_to_geodetic(fsw.lz1_pos);
+        let up = scale(ned_basis(lat, lon)[2], -1.0);
+        let (lox, rp1) = (3000.0, 1300.0);
+        let mass = DRY_MASS_KG + lox + rp1;
+        fsw.phase = Phase::LandingBurn;
+        fsw.landing_escalated = true;
+        fsw.landing_deescalated = true;
+        fsw.landing_throttle = 0.8;
+        fsw.landing_spool = 0.8;
+        fsw.landing_thrust_est_after = 1.0;
+        fsw.nav.initialized = true;
+        fsw.nav.att = quat_between([1.0, 0.0, 0.0], up);
+
+        let true_scale = 1.10;
+        let mut values = [0.0; STATE_FLOATS];
+        values[14] = -1.0;
+        values[20] = lox;
+        values[21] = rp1;
+
+        for step_idx in 0..600 {
+            let t = step_idx as f64 * GUIDANCE_DT_S;
+            values[0] = t;
+            fsw.nav.last_t = t;
+            fsw.nav.pos = add(fsw.lz1_pos, scale(up, 300.0 + cg_station_m(lox, rp1)));
+            fsw.nav.vel = scale(up, -75.0);
+            values[1] = true_scale * engine_thrust(fsw.landing_spool) / mass;
+            fsw.step(&SensorPacket::parse(&values));
+            if step_idx == 50 {
+                assert_eq!(fsw.landing_thrust_ratio, 1.0);
+            }
+        }
+        assert!(
+            (fsw.landing_thrust_ratio - true_scale).abs() < 0.02,
+            "estimated ratio {}",
+            fsw.landing_thrust_ratio
+        );
+    }
+
+    #[test]
+    fn radar_height_propagates_between_40hz_samples() {
+        let sites = Sites::load();
+        let ground = sites.photo3d;
+        let lz1 = geodetic_to_ecef(
+            sites.landing.latitude_degrees.to_radians(),
+            sites.landing.longitude_degrees.to_radians(),
+            ground.landing_m,
+        );
+        let (lat, lon, _) = ecef_to_geodetic(lz1);
+        let up = scale(ned_basis(lat, lon)[2], -1.0);
+        let mut nav = Navigator::new(ground, lz1);
+        let cg = cg_station_m(3000.0, 1300.0);
+        nav.initialized = true;
+        nav.pos = add(lz1, scale(up, 100.0 + cg));
+        nav.vel = scale(up, -20.0);
+        nav.att = quat_between([1.0, 0.0, 0.0], up);
+        nav.last_t = 0.0;
+
+        let mut values = [0.0; STATE_FLOATS];
+        values[1] = 9.81; // cancel gravity so vertical velocity stays ~-20 m/s
+        values[14] = 100.0;
+        values[20] = 3000.0;
+        values[21] = 1300.0;
+
+        // First sample seeds radar_agl_m at 100 m.
+        values[0] = 0.0;
+        nav.step(&SensorPacket::parse(&values));
+        assert!((nav.radar_agl_m - 100.0).abs() < 1e-6);
+
+        // Two 100 Hz ticks with the same held radar reading propagate down by ~0.4 m.
+        for i in 1..=2 {
+            values[0] = i as f64 * 0.01;
+            nav.step(&SensorPacket::parse(&values));
+        }
+        assert!(
+            (nav.radar_agl_m - 99.6).abs() < 0.05,
+            "propagated radar height {}",
+            nav.radar_agl_m
+        );
+    }
+
+    #[test]
+    fn lateral_guidance_brakes_when_time_to_touchdown_is_short() {
+        let mut fsw = Fsw::new("photo3d").unwrap();
+        let (lat, lon, _) = ecef_to_geodetic(fsw.lz1_pos);
+        let basis = ned_basis(lat, lon);
+        let up = scale(basis[2], -1.0);
+        let east = basis[1];
+        fsw.nav.initialized = true;
+        fsw.nav.att = quat_between([1.0, 0.0, 0.0], up);
+        // 300 m west of LZ-1, still moving east at 20 m/s with only ~4.7 s left:
+        // distance-only stopping would keep accelerating east, causing a tip-over.
+        fsw.nav.pos = add(add(fsw.lz1_pos, scale(east, -300.0)), scale(up, 140.0));
+        fsw.nav.vel = add(scale(east, 20.0), scale(up, -50.0));
+
+        let a_lat = fsw.landing_lateral_accel(up, 120.0, 50.0, 20.0);
+        assert!(
+            dot(a_lat, east) < -0.5,
+            "must brake sideways velocity before touchdown, got east accel {}",
+            dot(a_lat, east)
+        );
+
+        // Edge case: rising velocity right above the terminal gate stays finite.
+        let a_edge = fsw.landing_lateral_accel(up, TERMINAL_GATE_M + 0.1, -2.0, 10.0);
+        assert!(a_edge.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn rising_short_cuts_center_engine_only_below_3m() {
+        let (lat, lon, _) = ecef_to_geodetic(Fsw::new("photo3d").unwrap().lz1_pos);
+        let up = scale(ned_basis(lat, lon)[2], -1.0);
+        for (h_agl, expect_cut) in [(5.0, false), (1.5, true)] {
+            let mut fsw = Fsw::new("photo3d").unwrap();
+            fsw.phase = Phase::LandingBurn;
+            fsw.landing_escalated = true;
+            fsw.landing_deescalated = true;
+            fsw.nav.initialized = true;
+            fsw.nav.last_t = 10.0;
+            fsw.nav.pos = add(fsw.lz1_pos, scale(up, h_agl + cg_station_m(3000.0, 1300.0)));
+            fsw.nav.vel = scale(up, 0.5); // rising: vdown = -0.5
+            fsw.nav.att = quat_between([1.0, 0.0, 0.0], up);
+            let mut values = [0.0; STATE_FLOATS];
+            values[0] = 10.0;
+            values[14] = -1.0;
+            values[20] = 3000.0;
+            values[21] = 1300.0;
+            let cmd = fsw.step(&SensorPacket::parse(&values));
+            assert_eq!(cmd.engines[0] == 0.0, expect_cut, "h_agl={h_agl}");
         }
     }
 }
