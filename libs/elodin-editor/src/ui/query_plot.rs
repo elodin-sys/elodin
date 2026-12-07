@@ -62,7 +62,9 @@ pub struct QueryPlotData {
     pub y_offset: f64,
     pub last_refresh: Option<Instant>,
     pub(crate) pending_request: Option<Instant>,
-    /// Replies older than this manual refresh or accepted response are obsolete.
+    /// Source of the last submitted query, independent of edits in the inspector.
+    pub(crate) submitted_query: (String, QueryType),
+    /// Replies older than the last query change, manual refresh or accepted response are obsolete.
     pub(crate) reply_floor: Option<Instant>,
     pub earliest_timestamp: Option<impeller::types::Timestamp>,
 }
@@ -90,6 +92,7 @@ impl Default for QueryPlotData {
             y_offset: Default::default(),
             last_refresh: Some(Instant::now()),
             pending_request: None,
+            submitted_query: Default::default(),
             reply_floor: None,
             earliest_timestamp: None,
         }
@@ -161,7 +164,13 @@ impl QueryPlotData {
     }
 
     fn begin_refresh(&mut self, now: Instant) {
-        if self.last_refresh.is_none() {
+        let changed = self.submitted_query.0 != self.data.query
+            || self.submitted_query.1 != self.data.query_type;
+        if changed {
+            self.submitted_query.0.clone_from(&self.data.query);
+            self.submitted_query.1 = self.data.query_type;
+        }
+        if changed || self.last_refresh.is_none() {
             self.reply_floor = Some(now);
         }
         self.pending_request = Some(now);
@@ -171,13 +180,14 @@ impl QueryPlotData {
         self.last_refresh = Some(now);
     }
 
-    fn accept_reply(&mut self, started: Instant, success: bool) -> bool {
+    fn accept_reply(&mut self, started: Instant, success: bool, received: Instant) -> bool {
         if self.last_refresh.is_none()
             || self.reply_floor.is_some_and(|floor| started < floor)
             || (!success && self.pending_request != Some(started))
         {
             return false;
         }
+        self.last_refresh = Some(received);
         self.reply_floor = Some(started);
         // A timed-out stream can resume before the next retry starts.
         self.pending_request = Some(
@@ -317,8 +327,6 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
                     QueryType::SQL => Ok(plot.data.query.to_string()),
                     QueryType::EQL => eql_to_sql_with_time(&state.eql_context.0, &plot.data.query),
                 };
-                let source = plot.data.query.clone();
-                let query_type = plot.data.query_type;
                 match query {
                     Err(description) => {
                         plot.reply_floor = Some(started);
@@ -333,13 +341,7 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
                             let Ok(mut plot) = states.get_mut(entity) else {
                                 return true;
                             };
-                            if plot.data.query != source || plot.data.query_type != query_type {
-                                if plot.pending_request == Some(started) {
-                                    plot.pending_request = None;
-                                }
-                                return true;
-                            }
-                            if !plot.accept_reply(started, res.is_ok()) {
+                            if !plot.accept_reply(started, res.is_ok(), Instant::now()) {
                                 return true;
                             }
                             match res {
@@ -357,9 +359,6 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
                                                 commands.entity(line_entity).despawn();
                                             }
                                             plot.state = QueryPlotState::Results;
-                                            if plot.pending_request == Some(started) {
-                                                plot.last_refresh = Some(Instant::now());
-                                            }
                                             return false;
                                         }
                                     } else {
@@ -638,6 +637,37 @@ mod tests {
     }
 
     #[test]
+    fn resumed_batches_keep_retry_alive_until_it_responds() {
+        let mut plot = QueryPlotData::default();
+        let first = Instant::now();
+        plot.begin_refresh(first);
+        plot.expire_stalled_request(first + Duration::from_secs(30));
+        let retry = first + Duration::from_secs(31);
+        plot.begin_refresh(retry);
+        for seconds in [20, 40, 60] {
+            let received = retry + Duration::from_secs(seconds);
+            plot.expire_stalled_request(received);
+            assert_eq!(plot.pending_request, Some(retry));
+            assert!(plot.accept_reply(first, true, received));
+        }
+        assert!(plot.accept_reply(retry, false, retry + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn editing_the_draft_only_supersedes_replies_when_submitted() {
+        let mut plot = QueryPlotData::default();
+        let first = Instant::now();
+        plot.begin_refresh(first);
+        plot.data.query = "SELECT 1".into();
+        plot.data.query_type = QueryType::SQL;
+        assert!(plot.accept_reply(first, true, first + Duration::from_secs(1)));
+        let next = first + Duration::from_secs(2);
+        plot.begin_refresh(next);
+        assert!(!plot.accept_reply(first, true, next));
+        assert!(plot.accept_reply(next, true, next));
+    }
+
+    #[test]
     fn late_batches_are_usable_until_a_newer_reply_or_manual_refresh() {
         let mut plot = QueryPlotData::default();
         let first = Instant::now();
@@ -646,15 +676,15 @@ mod tests {
         plot.expire_stalled_request(timeout);
         let retry = timeout + Duration::from_secs(1);
         plot.begin_refresh(retry);
-        assert!(!plot.accept_reply(first, false));
-        assert!(plot.accept_reply(first, true));
+        assert!(!plot.accept_reply(first, false, retry));
+        assert!(plot.accept_reply(first, true, retry));
         assert_eq!(plot.pending_request, Some(retry));
-        assert!(plot.accept_reply(retry, true));
-        assert!(!plot.accept_reply(first, true));
+        assert!(plot.accept_reply(retry, true, retry));
+        assert!(!plot.accept_reply(first, true, retry));
 
         plot.last_refresh = None;
         plot.begin_refresh(retry + Duration::from_secs(1));
-        assert!(!plot.accept_reply(retry, true));
+        assert!(!plot.accept_reply(retry, true, retry));
     }
 
     #[test]
@@ -664,7 +694,7 @@ mod tests {
         plot.begin_refresh(start);
         plot.expire_stalled_request(start + Duration::from_secs(31));
         assert!(plot.pending_request.is_none());
-        assert!(plot.accept_reply(start, true));
+        assert!(plot.accept_reply(start, true, start + Duration::from_secs(32)));
         assert_eq!(plot.pending_request, Some(start));
     }
 
