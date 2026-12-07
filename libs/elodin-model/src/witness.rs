@@ -16,6 +16,8 @@ const ELODIN_WITNESS_KIND_CHANNEL: u32 = 1;
 const ELODIN_WITNESS_KIND_EXTERNAL: u32 = 2;
 const ELODIN_WITNESS_KIND_DEFERRED: u32 = 3;
 const ELODIN_WITNESS_KIND_RECORDED: u32 = 4;
+/// A BLAKE3-256 root in hex and its NUL.
+const ROOT_HEX_CAPACITY: usize = 65;
 
 #[repr(C)]
 pub struct ElodinWitnessRecord {
@@ -316,29 +318,23 @@ pub unsafe extern "C" fn elodin_witness_finish(
         if witness.in_tick {
             return Err("cannot finish witness while a tick is in progress".into());
         }
+        if !root_hex.is_null() && root_hex_capacity < ROOT_HEX_CAPACITY {
+            return Err(format!(
+                "root buffer is {root_hex_capacity} bytes, need {ROOT_HEX_CAPACITY}"
+            ));
+        }
+        let failure = (!failure.is_null()).then(|| {
+            unsafe { CStr::from_ptr(failure) }
+                .to_string_lossy()
+                .into_owned()
+        });
         let mut writer = witness.writer.take().ok_or("witness is already finished")?;
-        let failure_str = if failure.is_null() {
-            None
-        } else {
-            Some(
-                unsafe { CStr::from_ptr(failure) }
-                    .to_str()
-                    .map_err(|e| format!("invalid failure text: {e}"))?
-                    .to_string(),
-            )
-        };
         let trailer = writer
-            .finish(failure_str)
+            .finish(failure)
             .map_err(|e| format!("cannot finish witness: {e}"))?;
         witness.ticks = trailer.ticks;
         if !root_hex.is_null() {
             let root_bytes = trailer.root.as_bytes();
-            if root_hex_capacity < root_bytes.len() + 1 {
-                return Err(format!(
-                    "root buffer is {root_hex_capacity} bytes, need {}",
-                    root_bytes.len() + 1
-                ));
-            }
             unsafe {
                 ptr::copy_nonoverlapping(root_bytes.as_ptr(), root_hex.cast(), root_bytes.len());
                 *root_hex.add(root_bytes.len()) = 0;
@@ -433,6 +429,11 @@ mod tests {
             assert_eq!(elodin_witness_end_tick(handle), 0);
             assert_eq!(elodin_witness_ticks(handle), 1);
 
+            let mut short = [0 as c_char; 64];
+            assert_ne!(
+                elodin_witness_finish(handle, ptr::null(), short.as_mut_ptr(), short.len()),
+                0
+            );
             let mut root = [0 as c_char; 65];
             assert_eq!(
                 elodin_witness_finish(handle, ptr::null(), root.as_mut_ptr(), root.len()),

@@ -165,9 +165,11 @@ metadata = json.loads(
     ).stdout
 )
 packages = {package["id"]: package for package in metadata["packages"]}
-revision = os.environ.get("ELODIN_REVISION") or command_output("git", "rev-parse", "HEAD")
-if not os.environ.get("ELODIN_REVISION") and revision != "unknown" and command_output("git", "status", "--porcelain"):
-    revision += "-dirty"
+revision = os.environ.get("ELODIN_REVISION")
+if not revision:
+    revision = command_output("git", "rev-parse", "HEAD")
+    if revision != "unknown" and command_output("git", "status", "--porcelain"):
+        revision += "-dirty"
 package_build = {
     "backend": args.backend,
     "compiled_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),

@@ -98,7 +98,8 @@ produces:
 
 - `ElodinModel::shared`, the relocatable shared library;
 - `ElodinModel::static`, the static library;
-- `elodin_model.h`, `elodin_model.hpp`, and `elodin_step_hook.h`;
+- `elodin_model.h`, `elodin_model.hpp`, `elodin_step_hook.h`, `elodin_witness.h`, and
+  `elodin_witness.hpp`;
 - the schema, state, StableHLO, AOT object, model and build manifests, and runtime SBOM.
 
 A program that does not use CMake links either library directly:
@@ -166,7 +167,8 @@ The caller decides where that call belongs. `elodin_model_step` never invokes it
 
 `elodin determinism inspect --json TRACE` validates a witness and prints its schema, labels,
 trailer, and exact-byte inventory; `--schema PATH` extracts the validated schema for an outside
-runtime.
+runtime. That runtime writes its own witness with `elodin_witness.h`, or `elodin::WitnessWriter`
+in `elodin_witness.hpp`, for `elodin determinism compare` to check against Elodin's.
 
 ## Constraints
 

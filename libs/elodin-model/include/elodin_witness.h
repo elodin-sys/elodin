@@ -50,6 +50,8 @@ int elodin_witness_record_info(const ElodinWitness *witness,
                                size_t record,
                                ElodinWitnessRecord *output);
 
+/* A tick's digest covers `timestamp` minus the labels' `start_timestamp` (0 by default), so
+ * pass the reference run's labels or timestamps relative to its start. */
 int elodin_witness_begin_tick(ElodinWitness *witness, uint64_t tick, int64_t timestamp);
 int elodin_witness_add_record(ElodinWitness *witness, const void *bytes, size_t size);
 int elodin_witness_end_tick(ElodinWitness *witness);

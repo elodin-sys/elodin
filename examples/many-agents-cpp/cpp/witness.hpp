@@ -1,4 +1,4 @@
-// Elodin's deterministic witness file (libs/nox-py/src/witness/format.rs), written from C++ so
+// Elodin's deterministic witness file (libs/elodin-witness/src/lib.rs), written from C++ so
 // `elodin determinism compare` can check this program against an Elodin run tick by tick:
 //
 //     file    := "ELWITNES" version:u32 header_len:u32 header_json frame* trailer
