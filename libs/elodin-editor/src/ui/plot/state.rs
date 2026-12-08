@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use bevy::asset::Handle;
-use bevy::camera::ScalingMode;
 use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{CameraOutputMode, ClearColorConfig, ScalingMode};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::prelude::*;
+use bevy::render::render_resource::BlendState;
 use bevy_egui::egui::{self, Color32};
 
 use impeller::schema::Schema;
@@ -141,6 +142,15 @@ impl GraphBundle {
         Some(GraphBundle {
             camera: Camera {
                 order: 2,
+                // Keep the intermediate LDR target transparent outside drawn lines so
+                // a sibling HDR 3D viewport on the same window isn't covered when the
+                // UI camera later composites the shared LDR target. The swapchain
+                // still clears to the theme background if this is the first pass.
+                clear_color: ClearColorConfig::Custom(Color::NONE),
+                output_mode: CameraOutputMode::Write {
+                    blend_state: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    clear_color: ClearColorConfig::Default,
+                },
                 ..Default::default()
             },
             tonemapping: Tonemapping::None,
