@@ -1,7 +1,6 @@
 use bevy::{
-    camera::Hdr,
     camera::visibility::RenderLayers,
-    camera::{RenderTarget, Viewport},
+    camera::{CameraOutputMode, ClearColorConfig, Hdr, RenderTarget, Viewport},
     ecs::{
         query::QueryData,
         system::{NonSendMarker, SystemParam, SystemState},
@@ -10,6 +9,7 @@ use bevy::{
     input::keyboard::Key,
     log::warn,
     prelude::*,
+    render::render_resource::BlendState,
     window::{Monitor, NormalizedWindowRef, PrimaryWindow, WindowFocused},
     winit::WINIT_WINDOWS,
 };
@@ -31,6 +31,26 @@ const PRIMARY_VIEWPORT_ORDER_BASE: isize = 10;
 const PRIMARY_GRAPH_ORDER_BASE: isize = 100;
 pub const UI_ORDER_BASE: isize = 200_000;
 const NAV_GIZMO_ORDER_OFFSET: isize = 1;
+
+/// Build the egui overlay camera for a window.
+///
+/// Clears its intermediate target to transparent and composites onto the
+/// swapchain with premultiplied alpha blending so that an HDR viewport or
+/// graph rendered earlier in the frame is never overwritten when the UI camera
+/// is the first LDR camera targeting the window. `output_mode`'s default clear
+/// color still clears the swapchain to the theme background when no earlier
+/// camera rendered to the window.
+pub(crate) fn ui_camera() -> Camera {
+    Camera {
+        order: UI_ORDER_BASE,
+        clear_color: ClearColorConfig::Custom(Color::NONE),
+        output_mode: CameraOutputMode::Write {
+            blend_state: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            clear_color: ClearColorConfig::Default,
+        },
+        ..Default::default()
+    }
+}
 
 pub type PaneName = String;
 
@@ -913,10 +933,12 @@ fn warn_camera_order_ambiguities(
     }
 }
 
-/// Main viewport cameras only: sensor cameras (Tonemapping::None) and the
-/// view-cube/nav-gizmo overlays must not be switched to HDR targets.
+/// Main 3D viewport cameras only: 2D graph cameras, sensor cameras
+/// (Tonemapping::None), and view-cube/nav-gizmo overlays must not be switched
+/// to HDR targets.
 type MainViewportCameraFilter = (
     With<Camera>,
+    With<Camera3d>,
     With<MainCamera>,
     Without<crate::plugins::scene_environment::CinematicViewport>,
 );
@@ -932,5 +954,104 @@ fn sync_hdr(
         } else if !hdr_enabled.0 && has_hdr {
             commands.entity(entity).remove::<Hdr>();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::render_layer_alloc::RenderLayerAllocator;
+    use crate::plugins::scene_environment::CinematicViewport;
+    use crate::ui::plot::GraphBundle;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn sync_hdr_only_affects_3d_main_viewports() {
+        let mut app = App::new();
+        app.insert_resource(HdrEnabled(true));
+        app.add_systems(Update, sync_hdr);
+
+        let viewport_3d = app
+            .world_mut()
+            .spawn((Camera::default(), Camera3d::default(), MainCamera))
+            .id();
+        let cinematic_3d = app
+            .world_mut()
+            .spawn((
+                Camera::default(),
+                Camera3d::default(),
+                MainCamera,
+                CinematicViewport,
+                Hdr,
+            ))
+            .id();
+        let mut alloc = RenderLayerAllocator::default();
+        let graph_2d = app
+            .world_mut()
+            .spawn(GraphBundle::new(&mut alloc, BTreeMap::new(), "g".into()))
+            .id();
+        let ui_cam = app.world_mut().spawn((Camera2d, ui_camera())).id();
+
+        app.update();
+
+        assert!(
+            app.world().entity(viewport_3d).contains::<Hdr>(),
+            "3D main viewport should gain Hdr when HdrEnabled(true)"
+        );
+        assert!(
+            app.world().entity(cinematic_3d).contains::<Hdr>(),
+            "CinematicViewport Hdr should remain managed independently"
+        );
+        assert!(
+            !app.world().entity(graph_2d).contains::<Hdr>(),
+            "2D graph camera must stay LDR so it does not split targets from the UI camera"
+        );
+        assert!(
+            !app.world().entity(ui_cam).contains::<Hdr>(),
+            "UI camera must stay LDR"
+        );
+
+        app.world_mut().resource_mut::<HdrEnabled>().0 = false;
+        app.update();
+
+        assert!(
+            !app.world().entity(viewport_3d).contains::<Hdr>(),
+            "3D main viewport should lose Hdr when HdrEnabled(false)"
+        );
+        assert!(
+            app.world().entity(cinematic_3d).contains::<Hdr>(),
+            "CinematicViewport must keep Hdr when HdrEnabled(false)"
+        );
+    }
+
+    #[test]
+    fn ui_and_graph_cameras_composite_transparently() {
+        let ui_cam = ui_camera();
+        assert_eq!(ui_cam.order, UI_ORDER_BASE);
+        assert!(matches!(
+            ui_cam.clear_color,
+            ClearColorConfig::Custom(c) if c == Color::NONE
+        ));
+        assert!(matches!(
+            ui_cam.output_mode,
+            CameraOutputMode::Write {
+                blend_state: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                clear_color: ClearColorConfig::Default,
+            }
+        ));
+
+        let mut alloc = RenderLayerAllocator::default();
+        let graph = GraphBundle::new(&mut alloc, BTreeMap::new(), "g".into());
+        assert!(matches!(
+            graph.camera.clear_color,
+            ClearColorConfig::Custom(c) if c == Color::NONE
+        ));
+        assert!(matches!(
+            graph.camera.output_mode,
+            CameraOutputMode::Write {
+                blend_state: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                clear_color: ClearColorConfig::Default,
+            }
+        ));
     }
 }

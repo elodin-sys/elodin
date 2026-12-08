@@ -54,14 +54,13 @@ use plugins::navigation_gizmo::NavigationGizmoPlugin;
 use plugins::render_layer_alloc;
 use plugins::view_cube::{ViewCubeConfig, ViewCubePlugin};
 use ui::{
-    UI_ORDER_BASE,
     colors::{ColorExt, get_scheme},
     create_egui_context,
     inspector::viewport::{
         retry_viewport_eql_compile, set_viewport_pos, sync_viewport_focus_pick_targets,
     },
     plot::{CollectedGraphData, gpu::LineHandle},
-    tiles,
+    tiles, ui_camera,
     utils::FriendlyEpoch,
 };
 
@@ -1324,10 +1323,7 @@ fn spawn_ui_cam(mut commands: Commands, mut query: Query<Entity, With<PrimaryWin
 
     commands.entity(primary_window_ent).insert((
         Camera2d,
-        Camera {
-            order: UI_ORDER_BASE,
-            ..Default::default()
-        },
+        ui_camera(),
         RenderTarget::Window(WindowRef::Entity(primary_window_ent)),
         egui_context,
     ));
