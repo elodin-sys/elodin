@@ -9,7 +9,7 @@ use bevy::{
     math::DVec2,
     prelude::{Commands, Component, Entity, In, Query, Res, ResMut},
 };
-use egui::{Color32, RichText};
+use egui::Color32;
 use impeller_bevy::CommandsExt;
 use impeller_wkt::{ArrowIPC, ErrorResponse, PlotMode, QueryPlot, QueryType, SQLQuery};
 use itertools::Itertools;
@@ -61,6 +61,11 @@ pub struct QueryPlotData {
     pub x_offset: f64,
     pub y_offset: f64,
     pub last_refresh: Option<Instant>,
+    pub(crate) pending_request: Option<Instant>,
+    /// Source of the last submitted query, independent of edits in the inspector.
+    pub(crate) submitted_query: (String, QueryType),
+    /// Replies older than the last query change, manual refresh or accepted response are obsolete.
+    pub(crate) reply_floor: Option<Instant>,
     pub earliest_timestamp: Option<impeller::types::Timestamp>,
 }
 
@@ -86,6 +91,9 @@ impl Default for QueryPlotData {
             x_offset: Default::default(),
             y_offset: Default::default(),
             last_refresh: Some(Instant::now()),
+            pending_request: None,
+            submitted_query: Default::default(),
+            reply_floor: None,
             earliest_timestamp: None,
         }
     }
@@ -97,10 +105,98 @@ pub enum QueryPlotState {
     None,
     Requested(Instant),
     Results,
-    Error(ErrorResponse),
+    Error {
+        response: ErrorResponse,
+        retry_delay: Duration,
+    },
 }
 
 impl QueryPlotData {
+    fn refresh_delay(&self) -> Duration {
+        match self.state {
+            QueryPlotState::Error { retry_delay, .. } => {
+                retry_delay.max(self.data.refresh_interval)
+            }
+            _ => self.data.refresh_interval,
+        }
+    }
+
+    /// Treat a stream with no reply or batch for 30 seconds as a failed attempt.
+    fn expire_stalled_request(&mut self, now: Instant) {
+        if self.pending_request.is_some()
+            && self
+                .last_refresh
+                .is_some_and(|activity| now.duration_since(activity) >= Duration::from_secs(30))
+        {
+            self.record_error(
+                ErrorResponse {
+                    description: "Query timed out waiting for a response".into(),
+                },
+                now,
+            );
+        }
+    }
+
+    fn should_refresh(&self, now: Instant) -> bool {
+        match self.last_refresh {
+            None => !self.data.query.is_empty(),
+            Some(last) => {
+                self.pending_request.is_none()
+                    && self.data.auto_refresh
+                    && now.duration_since(last) >= self.refresh_delay()
+            }
+        }
+    }
+
+    fn record_error(&mut self, response: ErrorResponse, now: Instant) {
+        self.pending_request = None;
+        let base = self.data.refresh_interval;
+        let retry_delay = self
+            .refresh_delay()
+            .max(Duration::from_millis(1))
+            .saturating_mul(2)
+            .min(Duration::from_secs(30).max(base));
+        self.state = QueryPlotState::Error {
+            response,
+            retry_delay,
+        };
+        self.last_refresh = Some(now);
+    }
+
+    fn begin_refresh(&mut self, now: Instant) {
+        let changed = self.submitted_query.0 != self.data.query
+            || self.submitted_query.1 != self.data.query_type;
+        if changed {
+            self.submitted_query.0.clone_from(&self.data.query);
+            self.submitted_query.1 = self.data.query_type;
+        }
+        if changed || self.last_refresh.is_none() {
+            self.reply_floor = Some(now);
+        }
+        self.pending_request = Some(now);
+        if !matches!(self.state, QueryPlotState::Error { .. }) {
+            self.state = QueryPlotState::Requested(now);
+        }
+        self.last_refresh = Some(now);
+    }
+
+    fn accept_reply(&mut self, started: Instant, success: bool, received: Instant) -> bool {
+        if self.last_refresh.is_none()
+            || self.reply_floor.is_some_and(|floor| started < floor)
+            || (!success && self.pending_request != Some(started))
+        {
+            return false;
+        }
+        self.last_refresh = Some(received);
+        self.reply_floor = Some(started);
+        // A timed-out stream can resume before the next retry starts.
+        self.pending_request = Some(
+            self.pending_request
+                .map_or(started, |pending| pending.max(started)),
+        );
+        true
+    }
+
     /// Rebuilds `series` from a SQL batch. Returns leftover line entities from a
     /// longer previous batch so the caller can despawn them.
     fn process_record_batch(
@@ -223,62 +319,63 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
         }
 
         ui.vertical(|ui| {
-            let should_refresh = if let Some(last_refresh) = plot.last_refresh {
-                plot.data.auto_refresh && last_refresh.elapsed() > plot.data.refresh_interval
-            } else {
-                !plot.data.query.is_empty()
-            };
-            if should_refresh {
-                plot.state = QueryPlotState::Requested(Instant::now());
-                plot.last_refresh = Some(Instant::now());
+            let started = Instant::now();
+            plot.expire_stalled_request(started);
+            if plot.should_refresh(started) {
+                plot.begin_refresh(started);
                 let query = match plot.data.query_type {
-                    QueryType::SQL => plot.data.query.to_string(),
-                    QueryType::EQL => {
-                        match eql_to_sql_with_time(&state.eql_context.0, &plot.data.query) {
-                            Ok(sql) => sql,
-                            Err(err) => {
-                                plot.state =
-                                    QueryPlotState::Error(ErrorResponse { description: err });
-                                return;
-                            }
-                        }
-                    }
+                    QueryType::SQL => Ok(plot.data.query.to_string()),
+                    QueryType::EQL => eql_to_sql_with_time(&state.eql_context.0, &plot.data.query),
                 };
-                state.commands.send_req_reply(
-                    SQLQuery(query),
-                    move |In(res): In<Result<ArrowIPC<'static>, ErrorResponse>>,
-                          mut states: Query<&mut QueryPlotData>,
-                          mut xy_lines: ResMut<Assets<XYLine>>,
-                          mut commands: Commands| {
-                        let Ok(mut plot) = states.get_mut(entity) else {
-                            return true;
-                        };
-                        match res {
-                            Ok(ipc) => {
-                                if let Some(batch) = ipc.batch {
-                                    let mut decoder = arrow::ipc::reader::StreamDecoder::new();
-                                    let mut buffer =
-                                        arrow::buffer::Buffer::from(batch.into_owned());
-                                    if let Some(batch) =
-                                        decoder.decode(&mut buffer).ok().and_then(|b| b)
-                                    {
-                                        let leftover =
-                                            plot.process_record_batch(batch, &mut xy_lines);
-                                        for line_entity in leftover {
-                                            commands.entity(line_entity).despawn();
+                match query {
+                    Err(description) => {
+                        plot.reply_floor = Some(started);
+                        plot.record_error(ErrorResponse { description }, started);
+                    }
+                    Ok(query) => state.commands.send_req_reply(
+                        SQLQuery(query),
+                        move |In(res): In<Result<ArrowIPC<'static>, ErrorResponse>>,
+                              mut states: Query<&mut QueryPlotData>,
+                              mut xy_lines: ResMut<Assets<XYLine>>,
+                              mut commands: Commands| {
+                            let Ok(mut plot) = states.get_mut(entity) else {
+                                return true;
+                            };
+                            if !plot.accept_reply(started, res.is_ok(), Instant::now()) {
+                                return true;
+                            }
+                            match res {
+                                Ok(ipc) => {
+                                    if let Some(batch) = ipc.batch {
+                                        let mut decoder = arrow::ipc::reader::StreamDecoder::new();
+                                        let mut buffer =
+                                            arrow::buffer::Buffer::from(batch.into_owned());
+                                        if let Some(batch) =
+                                            decoder.decode(&mut buffer).ok().and_then(|b| b)
+                                        {
+                                            let leftover =
+                                                plot.process_record_batch(batch, &mut xy_lines);
+                                            for line_entity in leftover {
+                                                commands.entity(line_entity).despawn();
+                                            }
+                                            plot.state = QueryPlotState::Results;
+                                            return false;
                                         }
+                                    } else {
                                         plot.state = QueryPlotState::Results;
-                                        return false;
                                     }
                                 }
+                                Err(err) => {
+                                    plot.record_error(err, Instant::now());
+                                }
                             }
-                            Err(err) => {
-                                plot.state = QueryPlotState::Error(err);
+                            if plot.pending_request == Some(started) {
+                                plot.pending_request = None;
                             }
-                        }
-                        true
-                    },
-                );
+                            true
+                        },
+                    ),
+                }
             }
 
             if !plot.series.is_empty() {
@@ -414,12 +511,28 @@ impl WidgetSystem for QueryPlotWidget<'_, '_> {
                     });
                 }
                 QueryPlotState::Results => {}
-                QueryPlotState::Error(error_response) => {
-                    ui.centered_and_justified(|ui| {
-                        let label =
-                            RichText::new(&error_response.description).color(get_scheme().error);
-                        ui.label(label);
-                    });
+                QueryPlotState::Error {
+                    response: error_response,
+                    ..
+                } => {
+                    let (message, layout) = if plot.series.is_empty() {
+                        (
+                            "No data",
+                            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                        )
+                    } else {
+                        (
+                            "Unable to refresh",
+                            egui::Layout::top_down(egui::Align::Center),
+                        )
+                    };
+                    ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(ui.max_rect())
+                            .layout(layout),
+                    )
+                    .weak(message)
+                    .on_hover_text(&error_response.description);
                 }
             }
         });
@@ -521,6 +634,126 @@ mod tests {
             columns.push(Arc::new(Float64Array::from(vec![i as f64, i as f64 + 1.0])));
         }
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    }
+
+    #[test]
+    fn resumed_batches_keep_retry_alive_until_it_responds() {
+        let mut plot = QueryPlotData::default();
+        let first = Instant::now();
+        plot.begin_refresh(first);
+        plot.expire_stalled_request(first + Duration::from_secs(30));
+        let retry = first + Duration::from_secs(31);
+        plot.begin_refresh(retry);
+        for seconds in [20, 40, 60] {
+            let received = retry + Duration::from_secs(seconds);
+            plot.expire_stalled_request(received);
+            assert_eq!(plot.pending_request, Some(retry));
+            assert!(plot.accept_reply(first, true, received));
+        }
+        assert!(plot.accept_reply(retry, false, retry + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn editing_the_draft_only_supersedes_replies_when_submitted() {
+        let mut plot = QueryPlotData::default();
+        let first = Instant::now();
+        plot.begin_refresh(first);
+        plot.data.query = "SELECT 1".into();
+        plot.data.query_type = QueryType::SQL;
+        assert!(plot.accept_reply(first, true, first + Duration::from_secs(1)));
+        let next = first + Duration::from_secs(2);
+        plot.begin_refresh(next);
+        assert!(!plot.accept_reply(first, true, next));
+        assert!(plot.accept_reply(next, true, next));
+    }
+
+    #[test]
+    fn late_batches_are_usable_until_a_newer_reply_or_manual_refresh() {
+        let mut plot = QueryPlotData::default();
+        let first = Instant::now();
+        plot.begin_refresh(first);
+        let timeout = first + Duration::from_secs(30);
+        plot.expire_stalled_request(timeout);
+        let retry = timeout + Duration::from_secs(1);
+        plot.begin_refresh(retry);
+        assert!(!plot.accept_reply(first, false, retry));
+        assert!(plot.accept_reply(first, true, retry));
+        assert_eq!(plot.pending_request, Some(retry));
+        assert!(plot.accept_reply(retry, true, retry));
+        assert!(!plot.accept_reply(first, true, retry));
+
+        plot.last_refresh = None;
+        plot.begin_refresh(retry + Duration::from_secs(1));
+        assert!(!plot.accept_reply(retry, true, retry));
+    }
+
+    #[test]
+    fn late_reply_can_resume_a_timed_out_stream_without_auto_refresh() {
+        let mut plot = QueryPlotData::default();
+        let start = Instant::now();
+        plot.begin_refresh(start);
+        plot.expire_stalled_request(start + Duration::from_secs(31));
+        assert!(plot.pending_request.is_none());
+        assert!(plot.accept_reply(start, true, start + Duration::from_secs(32)));
+        assert_eq!(plot.pending_request, Some(start));
+    }
+
+    #[test]
+    fn stalled_stream_expires_after_its_last_batch_and_retries() {
+        let mut plot = QueryPlotData::default();
+        plot.data.auto_refresh = true;
+        let start = Instant::now();
+        plot.begin_refresh(start);
+        let batch = start + Duration::from_secs(20);
+        plot.last_refresh = Some(batch);
+        plot.expire_stalled_request(start + Duration::from_secs(31));
+        assert_eq!(plot.pending_request, Some(start));
+        let deadline = batch + Duration::from_secs(30);
+        plot.expire_stalled_request(deadline);
+        assert!(plot.pending_request.is_none());
+        assert!(!plot.should_refresh(deadline));
+        assert!(plot.should_refresh(deadline + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn slow_request_blocks_automatic_retries_until_its_reply() {
+        let mut plot = QueryPlotData::default();
+        plot.data.auto_refresh = true;
+        let start = Instant::now();
+        plot.begin_refresh(start);
+        let reply = start + Duration::from_secs(5);
+        assert!(!plot.should_refresh(reply));
+        plot.record_error(
+            ErrorResponse {
+                description: "denied".into(),
+            },
+            reply,
+        );
+        assert!(!plot.should_refresh(reply + Duration::from_millis(999)));
+        assert!(plot.should_refresh(reply + Duration::from_secs(1)));
+        plot.begin_refresh(reply + Duration::from_secs(1));
+        assert!(!plot.should_refresh(reply + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn retries_keep_the_error_visible_until_results_arrive() {
+        let mut plot = QueryPlotData::default();
+        let now = Instant::now();
+        for seconds in [1, 2, 4, 8, 16, 30, 30] {
+            plot.record_error(
+                ErrorResponse {
+                    description: "denied".into(),
+                },
+                now,
+            );
+            assert_eq!(plot.refresh_delay(), Duration::from_secs(seconds));
+            plot.begin_refresh(now + plot.refresh_delay());
+            assert!(matches!(plot.state, QueryPlotState::Error { .. }));
+        }
+        plot.data.plot_mode = PlotMode::XY;
+        plot.process_record_batch(batch_xy(1), &mut Assets::default());
+        assert!(matches!(plot.state, QueryPlotState::Results));
+        assert_eq!(plot.refresh_delay(), plot.data.refresh_interval);
     }
 
     #[test]

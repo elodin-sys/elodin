@@ -1,12 +1,18 @@
 # Changelog
 
 ## unreleased
+- **(breaking)** Remove the unused whole-database `truncate` feature (`elodin-db truncate`, `DB::truncate()`, and `StepContext.truncate()`). Single-log `truncate_msg_log` for camera overflow is unchanged. Removing whole-DB truncate also removes `DbSync`/`WriteBehind`'s `vtable_gen` check, fixing silent commit drops and `copy_db_to_world` world-state rewinds when external clients register tables ([#1053](https://github.com/elodin-sys/elodin/issues/1053)).
+- **(fix)** Live component streams (`VTableStream` and `StreamBehavior::RealTime`) track a monotonic `TimeSeries` write cursor (`next_latest`), so samples appended while sending the previous packet never lose a wakeup.
+- **(fix)** `elodin-db` cancels and closes TCP connections when a live stream hits `WriteTimeout` and cleans up stream filters on idle disconnect, instead of leaving clients connected to a dead stream.
+- **(perf)** Make the editor resilient to slow GPUs and faster-than-real-time simulations without wire changes: fast-path unsolicited `LastUpdated` pushes, isolate `NewConnection`-only handlers from per-packet dispatch, run plot line compression once per frame, and adaptively step down `SetStreamFilter.frequency` when the per-frame sink budget saturates.
 - **(fix)** `elodin run` and `elodin editor` stop their recipes on SIGTERM and SIGHUP, as on Ctrl-C, and exit with 128 plus the signal number. Before, a SIGTERM (a canceled CI job, a closed terminal) left recipes in their own process group running.
 - **(fix)** The sensor-camera render server exits when the `elodin` process that started it dies. A render server orphaned by a killed `elodin` used to reconnect forever at full CPU.
 - **(fix)** Live message streams (Impeller, HTTP and gRPC) deliver a message pushed while they were sending the previous one. Before, about one burst in a hundred never delivered its last message until the next push.
 - **(fix)** Browser MP4 playback no longer resets the decoder for frames that WebCodecs has already buffered.
 - **(feat)** `elodin upload --fps` applies a strict video frame-rate cap (default 24) while preserving retained recording timestamps.
 - **(feat)** `elodin-db import-video --fps` re-encodes at a requested frame rate. `--reencode` normalizes the video to importable H.264 without changing frame timestamps.
+- **(feat)** `libelodin_model` writes deterministic witnesses from C and C++ (`elodin_witness.h`, `elodin::WitnessWriter`) that `elodin determinism compare` checks against Elodin's; many-agents-cpp now uses it. Nix adds `elodin-model-packager`, an offline `package.py`, and `elodin-step-hook-headers` ([#1049](https://github.com/elodin-sys/elodin/pull/1049)).
+- **(chore)** Remove the Nix-built `elodinsink` package from the default `nix develop` shell so source edits no longer trigger full Nix rebuilds on shell entry. `just install` (and `just install elodinsink`) now builds `elodinsink` with Cargo into the shell's isolated `lib/gstreamer-1.0` directory on `GST_PLUGIN_PATH`; `nix develop .#run`, `nix build .#elodinsink`, and Aleph keep the Nix package.
 
 ## v0.22.0
 - **(breaking)** `sensor_camera` removes `camera_model` and its Boson preset. Pass `width`, `height` and all parameters for the selected effect. LWIR also requires `ev100`. The default frame rate is 30 fps. See `examples/rc-jet/boson640p.py` for the replacement profile ([#1020](https://github.com/elodin-sys/elodin/pull/1020)).

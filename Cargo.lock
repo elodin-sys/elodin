@@ -5996,6 +5996,7 @@ version = "0.22.1-alpha.0"
 dependencies = [
  "cc",
  "cranelift-mlir",
+ "elodin-witness",
  "libloading",
  "serde",
  "serde_json",
@@ -6012,6 +6013,15 @@ dependencies = [
  "impeller-bevy",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "elodin-witness"
+version = "0.22.1-alpha.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -10324,7 +10334,6 @@ dependencies = [
  "approx",
  "arrow",
  "bevy_geo_frames",
- "blake3",
  "bytemuck",
  "byteorder",
  "bytes",
@@ -10334,6 +10343,7 @@ dependencies = [
  "directories",
  "elodin-db",
  "elodin-macros",
+ "elodin-witness",
  "env_logger 0.11.11",
  "futures-lite",
  "impeller",

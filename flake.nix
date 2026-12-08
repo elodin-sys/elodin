@@ -57,6 +57,11 @@
         };
         elodin-web = final.callPackage ./nix/pkgs/elodin-web.nix {inherit rustToolchain;};
         elodin-db-protos = final.callPackage ./nix/pkgs/elodin-db-protos.nix {};
+        elodin-step-hook-headers = final.callPackage ./nix/pkgs/elodin-step-hook-headers.nix {};
+        elodin-model-packager = final.callPackage ./nix/pkgs/elodin-model-packager.nix {
+          inherit rustToolchain;
+          elodinRevision = self.rev or self.dirtyRev or "unknown";
+        };
         elodinsink = final.callPackage ./nix/pkgs/elodinsink.nix {inherit rustToolchain;};
         rtsp-streamer = final.callPackage ./nix/pkgs/rtsp-streamer.nix {inherit rustToolchain;};
       };
@@ -77,12 +82,10 @@
           ];
         };
 
-        config.packages = pkgs.elodin;
-
-        shells = pkgs.callPackage ./nix/shell.nix {inherit config rustToolchain;};
+        shells = pkgs.callPackage ./nix/shell.nix {inherit rustToolchain;};
       in {
         packages = with pkgs.elodin; {
-          inherit elodin-cli elodin-db elodin-db-protos elodin-web elodinsink rtsp-streamer;
+          inherit elodin-cli elodin-db elodin-db-protos elodin-step-hook-headers elodin-model-packager elodin-web elodinsink rtsp-streamer;
           elodin-py = elodin-py.py;
           elodin = elodin-cli;
           default = elodin-cli;

@@ -3,10 +3,14 @@
   # LFS-tracked editor assets; a `git+file?rev=` export holds pointers, so packages
   # that never embed them must omit them to build identically from git history.
   editorAssets ? true,
+  # Extra files needed by elodin-model-packager and RHEL 8 ELF verification.
+  modelPackager ? false,
 }: let
   root = toString ../..;
   workspaceDirs = ["/apps" "/libs" "/fsw" "/examples"];
-  rootFiles = ["/Cargo.toml" "/Cargo.lock" "/rust-toolchain.toml" "/rustfmt.toml"];
+  rootFiles =
+    ["/Cargo.toml" "/Cargo.lock" "/rust-toolchain.toml" "/rustfmt.toml"]
+    ++ lib.optionals modelPackager ["/LICENSE"];
   # Non-Rust entries are read at compile time: tonic protos, include_str!/embedded_asset!
   # files, and the Python sources and readme packed into the maturin wheel.
   suffixes =
@@ -31,7 +35,8 @@
       ".bin"
       "logo.txt"
     ]
-    ++ lib.optionals editorAssets [".ktx2" ".glb"];
+    ++ lib.optionals editorAssets [".ktx2" ".glb"]
+    ++ lib.optionals modelPackager [".cmake"];
   # /examples contributes only its Rust controller crates, not the Python examples.
   exampleSuffixes = ["Cargo.toml" ".rs"];
 in
@@ -48,6 +53,8 @@ in
       # that root asset; unrelated simulation assets must not enter the source.
       else if under "/assets"
       then editorAssets && lib.elem relPath ["/assets" "/assets/earth.glb"]
+      else if modelPackager && lib.elem relPath ["/scripts" "/scripts/ci" "/scripts/ci/check_elodin_model_elf.py"]
+      then true
       else if !(lib.any under workspaceDirs)
       then lib.elem relPath rootFiles
       else

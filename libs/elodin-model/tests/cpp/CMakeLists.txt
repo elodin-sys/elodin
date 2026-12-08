@@ -44,3 +44,7 @@ target_include_directories(test_step_hook PRIVATE
 add_executable(hook hook.cpp)
 target_link_libraries(hook PRIVATE ElodinModel::shared)
 add_test(NAME hook COMMAND hook $<TARGET_FILE:test_step_hook>)
+
+add_executable(witness witness.cpp)
+target_link_libraries(witness PRIVATE ElodinModel::shared)
+add_test(NAME witness COMMAND witness)

@@ -2,7 +2,7 @@
 //! component data directly to the database without needing a separate TCP connection.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use elodin_db::DB;
@@ -136,13 +136,8 @@ fn buf_to_numpy_array<'py>(py: Python<'py>, buf: &[u8], prim_type: PrimType) -> 
 #[pyclass]
 pub struct StepContext {
     db: Arc<DB>,
-    /// Current timestamp (uses AtomicI64 for thread-safe interior mutability so truncate() can reset it)
-    timestamp: AtomicI64,
+    timestamp: Timestamp,
     tick: u64,
-    /// Shared tick counter that can be reset by truncate()
-    tick_counter: Arc<AtomicU64>,
-    /// Start timestamp for the simulation (used to reset timestamp after truncate)
-    start_timestamp: Timestamp,
     /// Optional cancel token to gracefully terminate s10-managed recipes
     recipe_cancel_token: Option<CancelToken>,
     counters: Arc<CallbackCounters>,
@@ -150,23 +145,18 @@ pub struct StepContext {
 }
 
 impl StepContext {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<DB>,
-        tick_counter: Arc<AtomicU64>,
         timestamp: Timestamp,
         tick: u64,
-        start_timestamp: Timestamp,
         recipe_cancel_token: Option<CancelToken>,
         counters: Arc<CallbackCounters>,
         video_readers: VideoReaders,
     ) -> Self {
         Self {
             db,
-            timestamp: AtomicI64::new(timestamp.0),
+            timestamp,
             tick,
-            tick_counter,
-            start_timestamp,
             recipe_cancel_token,
             counters,
             video_readers,
@@ -227,56 +217,6 @@ mod tests {
     use impeller::types::msg_id;
 
     #[test]
-    fn truncate_reports_persistence_failure_before_resetting_simulation_time() {
-        pyo3::prepare_freethreaded_python();
-        let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
-        let id = msg_id("truncate.failure");
-        db.push_msg(Timestamp(100), id, b"keep").unwrap();
-        let ticks = Arc::new(AtomicU64::new(7));
-        let ctx = StepContext::new(
-            db.clone(),
-            ticks.clone(),
-            Timestamp(100),
-            7,
-            Timestamp(10),
-            None,
-            Default::default(),
-            new_video_readers(),
-        );
-        let pending = db
-            .path
-            .join("msgs")
-            .join(u16::from_le_bytes(id).to_string())
-            .join("follow_generation.pending");
-        std::fs::create_dir(&pending).unwrap();
-        let error = ctx.truncate().unwrap_err();
-        Python::with_gil(|py| {
-            assert!(error.is_instance_of::<pyo3::exceptions::PyRuntimeError>(py));
-        });
-        assert_eq!(ticks.load(Ordering::SeqCst), 7);
-        assert_eq!(ctx.timestamp.load(Ordering::SeqCst), 100);
-        db.with_state_mut(|state| {
-            let log = state.get_or_insert_msg_log(id, &db.path).unwrap();
-            assert_eq!(log.get_index(0).unwrap().1.as_ref(), b"keep");
-        });
-
-        std::fs::remove_dir(pending).unwrap();
-        ctx.truncate().unwrap();
-        assert_eq!(ticks.load(Ordering::SeqCst), 0);
-        assert_eq!(ctx.timestamp.load(Ordering::SeqCst), 10);
-        db.with_state_mut(|state| {
-            assert!(
-                state
-                    .get_or_insert_msg_log(id, &db.path)
-                    .unwrap()
-                    .timestamps()
-                    .is_empty()
-            );
-        });
-    }
-
-    #[test]
     fn read_msg_latest_returns_timestamp_and_payload() {
         pyo3::prepare_freethreaded_python();
         let dir = tempfile::tempdir().unwrap();
@@ -285,10 +225,8 @@ mod tests {
             .unwrap();
         let ctx = StepContext::new(
             db,
-            Arc::new(AtomicU64::new(0)),
             Timestamp(42),
             0,
-            Timestamp::EPOCH,
             None,
             Default::default(),
             new_video_readers(),
@@ -319,10 +257,8 @@ mod tests {
             .unwrap();
         let ctx = StepContext::new(
             db,
-            Arc::new(AtomicU64::new(0)),
             Timestamp(50),
             0,
-            Timestamp::EPOCH,
             None,
             Default::default(),
             new_video_readers(),
@@ -362,10 +298,8 @@ mod tests {
         let clip = super::video_fixture::import_clip();
         let ctx = StepContext::new(
             clip.db.clone(),
-            Arc::new(AtomicU64::new(0)),
             Timestamp(clip.first),
             0,
-            Timestamp(clip.first),
             None,
             Default::default(),
             new_video_readers(),
@@ -416,10 +350,8 @@ mod tests {
             .unwrap();
         let ctx = StepContext::new(
             db,
-            Arc::new(AtomicU64::new(0)),
             Timestamp(32),
             0,
-            Timestamp::EPOCH,
             None,
             Default::default(),
             new_video_readers(),
@@ -570,7 +502,7 @@ impl StepContext {
         let pair_id = ComponentId::new(pair_name);
 
         // Use provided timestamp or fall back to current simulation timestamp
-        let ts = timestamp.unwrap_or_else(|| self.timestamp.load(Ordering::SeqCst));
+        let ts = timestamp.unwrap_or(self.timestamp.0);
 
         // Get the data buffer from the numpy array
         let buf = unsafe {
@@ -841,28 +773,7 @@ impl StepContext {
     /// Current simulation timestamp (microseconds since epoch).
     #[getter]
     fn timestamp(&self) -> i64 {
-        self.timestamp.load(Ordering::SeqCst)
-    }
-
-    /// Truncate all component data and message logs in the database, resetting the tick counter to 0.
-    ///
-    /// This clears all stored time-series data while preserving component schemas and metadata.
-    /// The simulation tick will be reset to 0, effectively starting fresh.
-    ///
-    /// Use this to control the freshness of the database and ensure reliable data from a known tick.
-    ///
-    /// After truncate(), any subsequent write_component() calls in the same callback will write
-    /// at the start timestamp (tick 0), preventing TimeTravel errors on the next tick.
-    fn truncate(&self) -> pyo3::PyResult<()> {
-        self.db
-            .truncate()
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        self.tick_counter.store(0, Ordering::SeqCst);
-        // Reset timestamp to start_timestamp (tick 0) so any subsequent write_component()
-        // calls in this callback write at the correct timestamp
-        self.timestamp
-            .store(self.start_timestamp.0, Ordering::SeqCst);
-        Ok(())
+        self.timestamp.0
     }
 
     /// Gracefully terminate all s10-managed recipes (external processes).
@@ -980,7 +891,7 @@ impl StepContext {
         };
 
         // Get the default timestamp once
-        let default_ts = self.timestamp.load(Ordering::SeqCst);
+        let default_ts = self.timestamp.0;
 
         // Pre-extract write data from Python dict outside the lock
         let write_data: Vec<(String, ComponentId, Vec<u8>)> = if let Some(writes_dict) = writes {

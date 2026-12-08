@@ -44,8 +44,6 @@ enum Commands {
     Compact(CompactArgs),
     #[command(about = "Trim a database to a time range, removing data outside the window")]
     Trim(TrimArgs),
-    #[command(about = "Clear all data from a database, preserving schemas")]
-    Truncate(TruncateArgs),
     #[command(
         name = "time-align",
         about = "Align component timestamps to a target timestamp"
@@ -203,16 +201,6 @@ struct TrimArgs {
     #[clap(long, short, help = "Output path (modifies in place if not specified)")]
     output: Option<PathBuf>,
     #[clap(long, help = "Show what would be trimmed without modifying")]
-    dry_run: bool,
-    #[clap(long, short, help = "Skip confirmation prompt")]
-    yes: bool,
-}
-
-#[derive(clap::Args, Clone, Debug)]
-struct TruncateArgs {
-    #[clap(help = "Path to the database directory")]
-    path: PathBuf,
-    #[clap(long, help = "Show what would be truncated without modifying")]
     dry_run: bool,
     #[clap(long, short, help = "Skip confirmation prompt")]
     yes: bool,
@@ -830,9 +818,6 @@ async fn main() -> miette::Result<()> {
             yes,
         }) => {
             elodin_db::trim::run(path, from_start, from_end, output, dry_run, yes).into_diagnostic()
-        }
-        Commands::Truncate(TruncateArgs { path, dry_run, yes }) => {
-            elodin_db::truncate::run(path, dry_run, yes).into_diagnostic()
         }
         Commands::TimeAlign(TimeAlignArgs {
             path,

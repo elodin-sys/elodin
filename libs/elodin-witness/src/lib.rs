@@ -17,14 +17,44 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::Block;
-
 pub const MAGIC: [u8; 8] = *b"ELWITNES";
 pub const VERSION: u32 = 1;
 const TICK: u8 = 1;
 const TRAILER: u8 = 2;
 
 pub type Digest = [u8; 32];
+
+/// Bytes of one tick's records, back to back, and their digests once hashed.
+#[derive(Default)]
+pub struct Block {
+    pub tick: u64,
+    pub timestamp: i64,
+    pub bytes: Vec<u8>,
+    /// Where each record ends in `bytes`, in schema order.
+    pub ends: Vec<usize>,
+    pub digests: Vec<Digest>,
+}
+
+impl Block {
+    pub fn record(&self, index: usize) -> &[u8] {
+        let start = index.checked_sub(1).map_or(0, |i| self.ends[i]);
+        &self.bytes[start..self.ends[index]]
+    }
+
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
+
+    pub fn end_record(&mut self) {
+        self.ends.push(self.bytes.len());
+    }
+
+    pub fn push_record(&mut self, data: &[u8]) {
+        self.bytes.extend_from_slice(data);
+        self.end_record();
+    }
+}
 
 /// What a witness records. Two witnesses compare only when their schemas are equal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -96,6 +126,24 @@ impl RecordSchema {
 impl Schema {
     pub fn digest(&self) -> Digest {
         *blake3::hash(&serde_json::to_vec(self).expect("schema serializes")).as_bytes()
+    }
+
+    /// Hashes every hashed record of `block`; a channel no hook filled hashes to zeros.
+    pub fn digest_block(&self, block: &mut Block) {
+        block.digests.clear();
+        for (index, record) in self.records.iter().enumerate() {
+            if !record.hashed() {
+                continue;
+            }
+            let bytes = block.record(index);
+            block
+                .digests
+                .push(if record.kind == Kind::Channel && bytes.is_empty() {
+                    [0; 32]
+                } else {
+                    *blake3::hash(bytes).as_bytes()
+                });
+        }
     }
 
     /// Hashed records per stage.

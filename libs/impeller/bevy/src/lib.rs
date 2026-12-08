@@ -1554,9 +1554,12 @@ fn sink_inner(
     packet_rx: &mut PacketRx,
     vtable_registry: &mut HashMapRegistry,
     packet_handlers: &mut PacketHandlers,
+    new_connection_handlers: &mut NewConnectionHandlers,
     world_sink_state: &mut SystemState<WorldSink>,
 ) -> Result<(), impeller::error::Error> {
     let mut count = 0;
+    let mut last_updated_count = 0usize;
+    let mut saturated = false;
     let sink_deadline = Instant::now() + Duration::from_millis(8);
     let mut pending_cache_entries: Vec<(ComponentId, Timestamp, ComponentValue)> = Vec::new();
     let allowlist = world
@@ -1578,12 +1581,36 @@ fn sink_inner(
                 cache.insert_live(cid, ts, val);
             }
         }
-        if count > 2048 || (count >= 16 && Instant::now() > sink_deadline) {
+        if count > 2048
+            || ((count >= 16 || last_updated_count >= 256) && Instant::now() > sink_deadline)
+        {
+            saturated = true;
             break;
         }
         let Some(pkt) = packet_rx.try_recv_pkt() else {
             break;
         };
+        // Fast-path unsolicited `LastUpdated` pushes: update the monotonic tip
+        // directly without dispatching per-packet Bevy systems or world commands.
+        if let OwnedPacket::Msg(m) = &pkt
+            && m.id == LastUpdated::ID
+            && m.req_id == 0
+            && !world
+                .get_resource::<PacketIdHandlers>()
+                .is_some_and(|h| h.contains_key(&LastUpdated::ID))
+            && !world
+                .get_resource::<RequestIdHandlers>()
+                .is_some_and(|h| h.contains_key(&0))
+        {
+            let m = m.parse::<LastUpdated>()?;
+            if let Some(mut max_tick) = world.get_resource_mut::<LastUpdated>()
+                && m.0 > max_tick.0
+            {
+                *max_tick = m;
+            }
+            last_updated_count += 1;
+            continue;
+        }
         count += 1;
         {
             let pkt_id = match &pkt {
@@ -1631,6 +1658,15 @@ fn sink_inner(
                             bevy::log::error!(?unreg, "unregister request id handler error");
                         }
                     }
+                }
+            }
+        }
+
+        if matches!(&pkt, OwnedPacket::Msg(m) if m.id == NewConnection::ID) {
+            tips.clear();
+            for handler in new_connection_handlers.0.iter() {
+                if let Err(err) = world.run_system_with(*handler, (&pkt, vtable_registry)) {
+                    bevy::log::error!(?err, "new connection handler error");
                 }
             }
         }
@@ -1747,6 +1783,9 @@ fn sink_inner(
             cache.insert_live(cid, ts, val);
         }
     }
+    if let Some(mut bp) = world.get_resource_mut::<SinkBackpressure>() {
+        bp.saturated = saturated;
+    }
     Ok(())
 }
 
@@ -1777,15 +1816,20 @@ pub fn sink(world: &mut World, world_sink_state: &mut SystemState<WorldSink>) {
     world.resource_scope(|world, mut packet_rx: Mut<PacketRx>| {
         world.resource_scope(|world, mut vtable_reg: Mut<HashMapRegistry>| {
             world.resource_scope(|world, mut packet_handlers: Mut<PacketHandlers>| {
-                if let Err(err) = sink_inner(
-                    world,
-                    &mut packet_rx,
-                    &mut vtable_reg,
-                    &mut packet_handlers,
-                    world_sink_state,
-                ) {
-                    bevy::log::error!(?err, "sink failed")
-                }
+                world.resource_scope(
+                    |world, mut new_connection_handlers: Mut<NewConnectionHandlers>| {
+                        if let Err(err) = sink_inner(
+                            world,
+                            &mut packet_rx,
+                            &mut vtable_reg,
+                            &mut packet_handlers,
+                            &mut new_connection_handlers,
+                            world_sink_state,
+                        ) {
+                            bevy::log::error!(?err, "sink failed")
+                        }
+                    },
+                )
             })
         })
     })
@@ -1867,6 +1911,18 @@ pub struct PacketIdHandlers(
 
 #[derive(Resource, Default, Deref, DerefMut)]
 pub struct PacketHandlers(pub Vec<SystemId<PacketHandlerInput<'static>, ()>>);
+
+/// Packet handlers invoked only on [`NewConnection`] packets, avoiding
+/// per-packet exclusive-world system dispatches for reconnect-only work.
+#[derive(Resource, Default, Deref, DerefMut)]
+pub struct NewConnectionHandlers(pub Vec<SystemId<PacketHandlerInput<'static>, ()>>);
+
+/// Reports whether the last [`sink`] drain hit its per-frame time or count
+/// budget while packets remained queued.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SinkBackpressure {
+    pub saturated: bool,
+}
 
 pub struct PacketHandlerInput<'a> {
     pub packet: &'a OwnedPacket<PacketGrantR>,
@@ -2349,6 +2405,8 @@ impl Plugin for ImpellerPlugin {
             .init_resource::<HashMapRegistry>()
             .init_resource::<PacketIdHandlers>()
             .init_resource::<PacketHandlers>()
+            .init_resource::<NewConnectionHandlers>()
+            .init_resource::<SinkBackpressure>()
             .init_resource::<RequestIdHandlers>()
             .init_resource::<RequestIdAlloc>()
             .init_resource::<RequestQueue>()

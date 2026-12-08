@@ -468,14 +468,15 @@ bash .cursor/skills/qa-test-plan/elodin-editor/capture.sh cube-sat /tmp/qa-edito
 #### - [ ] EDITOR-118 — video-stream: H.264 tile decode
 
 - **Priority:** P1 | **Mode:** agent+visual | **Requires:** EDITOR-100
-- **Description:** Live H.264 decode into a video tile (§16.2 video in viewport + §17 decoding). `capture.sh` deletes stale `./video-stream-db` first. Needs a longer delay than other examples: s10 builds `elodinsink`, starts `videotestsrc`, and VideoToolbox must decode before the tile leaves “No video”.
+- **Description:** Live H.264 decode into a video tile (§16.2 video in viewport + §17 decoding). `capture.sh` deletes stale `./video-stream-db` first. Needs `elodinsink` installed via `just install elodinsink` (or `just install`) in the same `nix develop` shell, or `nix develop .#run`. Needs a longer delay than other examples so `videotestsrc` starts and VideoToolbox decodes before the tile leaves “No video”.
 - **Expected duration:** < 3 min
 
 **Steps**
 
 ```bash
-# Prefer nix develop so GStreamer + plugin build match CI.
+# Prefer nix develop so GStreamer + plugin match CI.
 nix develop --command sh -c '
+  just install elodinsink
   export ELODIN_BIN="$PWD/target/release/elodin"
   bash .cursor/skills/qa-test-plan/elodin-editor/capture.sh video-stream /tmp/qa-editor/EDITOR-118.png 40
 '

@@ -40,7 +40,7 @@ use impeller::types::{ComponentId, OwnedPacket};
 use impeller::types::{Msg, Timestamp};
 use impeller_bevy::{
     ComponentMetadataRegistry, ComponentPathRegistry, ComponentSchemaRegistry, ComponentValueMap,
-    ConnectionAddr, EntityMap, MsgRequestIdHandlers, PacketHandlerInput, PacketHandlers,
+    ConnectionAddr, EntityMap, MsgRequestIdHandlers, NewConnectionHandlers, PacketHandlerInput,
     PacketIdHandlers, RequestIdHandlers,
 };
 use impeller_wkt::{CurrentTimestamp, NewConnection, Object3D, WorldPos};
@@ -54,14 +54,13 @@ use plugins::navigation_gizmo::NavigationGizmoPlugin;
 use plugins::render_layer_alloc;
 use plugins::view_cube::{ViewCubeConfig, ViewCubePlugin};
 use ui::{
-    UI_ORDER_BASE,
     colors::{ColorExt, get_scheme},
     create_egui_context,
     inspector::viewport::{
         retry_viewport_eql_compile, set_viewport_pos, sync_viewport_focus_pick_targets,
     },
     plot::{CollectedGraphData, gpu::LineHandle},
-    tiles,
+    tiles, ui_camera,
     utils::FriendlyEpoch,
 };
 
@@ -182,16 +181,82 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod stream_filter {
     use std::collections::HashSet;
+    use std::time::Duration;
 
     use bevy::prelude::*;
     use impeller::types::{ComponentId, IntoLenPacket};
     use impeller_bevy::{
         ComponentFilteredStream, ConnectionStatus, CurrentStreamId, PacketTx, SeriesFetchPriority,
-        ThreadConnectionStatus,
+        SinkBackpressure, ThreadConnectionStatus,
     };
     use impeller_wkt::SetStreamFilter;
+    use web_time::Instant;
 
     use crate::sensor_camera::SensorCameraConfigs;
+
+    /// Adaptive live-stream frequency ladder used when per-frame sink ingest
+    /// saturates on slow GPUs or faster-than-real-time simulations. Full-resolution
+    /// plot history continues to backfill on demand via `GetTimeSeries`.
+    const ADAPTIVE_FREQUENCIES: &[Option<u64>] = &[None, Some(120), Some(60), Some(30), Some(15)];
+    const STEP_DOWN_SATURATED_FRAMES: u32 = 3;
+    const STEP_DOWN_COOLDOWN: Duration = Duration::from_millis(500);
+    const STEP_UP_CLEAR_DURATION: Duration = Duration::from_secs(15);
+
+    #[derive(Default)]
+    pub(crate) struct AdaptiveStreamRate {
+        stream: Option<StreamKey>,
+        level: usize,
+        saturated_streak: u32,
+        last_saturated_at: Option<Instant>,
+        last_step_down_at: Option<Instant>,
+    }
+
+    impl AdaptiveStreamRate {
+        fn disconnect(&mut self) {
+            self.stream = None;
+            self.level = 0;
+            self.saturated_streak = 0;
+            self.last_saturated_at = None;
+            self.last_step_down_at = None;
+        }
+
+        fn update(&mut self, stream: StreamKey, saturated: bool, now: Instant) -> Option<u64> {
+            if self.stream != Some(stream) {
+                self.stream = Some(stream);
+                self.level = 0;
+                self.saturated_streak = 0;
+                self.last_saturated_at = None;
+                self.last_step_down_at = None;
+            }
+            if saturated {
+                self.last_saturated_at = Some(now);
+                let in_cooldown = self
+                    .last_step_down_at
+                    .is_some_and(|t| now.duration_since(t) < STEP_DOWN_COOLDOWN);
+                if !in_cooldown {
+                    self.saturated_streak = self.saturated_streak.saturating_add(1);
+                    if self.saturated_streak >= STEP_DOWN_SATURATED_FRAMES
+                        && self.level + 1 < ADAPTIVE_FREQUENCIES.len()
+                    {
+                        self.level += 1;
+                        self.saturated_streak = 0;
+                        self.last_step_down_at = Some(now);
+                    }
+                }
+            } else {
+                self.saturated_streak = 0;
+                if self.level > 0
+                    && self
+                        .last_saturated_at
+                        .is_some_and(|t| now.duration_since(t) >= STEP_UP_CLEAR_DURATION)
+                {
+                    self.level -= 1;
+                    self.last_saturated_at = (self.level > 0).then_some(now);
+                }
+            }
+            ADAPTIVE_FREQUENCIES[self.level]
+        }
+    }
 
     /// How often a component-filtered real-time stream should emit.
     #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -289,13 +354,16 @@ mod stream_filter {
         packet_tx: Option<Res<PacketTx>>,
         connection: Option<Res<ThreadConnectionStatus>>,
         configs: Option<Res<SensorCameraConfigs>>,
+        backpressure: Option<Res<SinkBackpressure>>,
         rate: Res<StreamFilterRate>,
         mut sent: Local<SentStreamFilter>,
+        mut adaptive: Local<AdaptiveStreamRate>,
     ) {
         let (Some(filtered_stream), Some(stream_id), Some(packet_tx), Some(connection)) =
             (filtered_stream, stream_id, packet_tx, connection)
         else {
             sent.disconnect();
+            adaptive.disconnect();
             return;
         };
         // Older DBs ignore an empty filter or persist the message as telemetry.
@@ -303,11 +371,19 @@ mod stream_filter {
             || connection.status() != ConnectionStatus::Success
         {
             sent.disconnect();
+            adaptive.disconnect();
             return;
         }
 
         let stream = (filtered_stream.connection, stream_id.0);
-        let frequency = rate.frequency(configs.as_deref());
+        let frequency = match *rate {
+            StreamFilterRate::FullResolution => adaptive.update(
+                stream,
+                backpressure.is_some_and(|bp| bp.saturated),
+                Instant::now(),
+            ),
+            StreamFilterRate::CameraMaxFps => rate.frequency(configs.as_deref()),
+        };
         if !sent.needs_update(stream, &priority.high, frequency) {
             return;
         }
@@ -434,6 +510,58 @@ mod stream_filter {
             assert!(run_sync(Some(false), ConnectionStatus::Success).is_empty());
             assert!(run_sync(None, ConnectionStatus::Success).is_empty());
             assert!(run_sync(Some(true), ConnectionStatus::Connecting).is_empty());
+        }
+
+        #[test]
+        fn adaptive_stream_rate_steps_down_on_saturation_and_recovers_with_hysteresis() {
+            let mut adaptive = AdaptiveStreamRate::default();
+            let t0 = Instant::now();
+
+            // Transient spikes below the threshold stay at full resolution.
+            assert_eq!(adaptive.update((1, 7), true, t0), None);
+            assert_eq!(adaptive.update((1, 7), true, t0), None);
+            assert_eq!(adaptive.update((1, 7), false, t0), None);
+
+            // Sustained saturation steps down the frequency ladder with cooldown between
+            // rungs (preventing backlog drain from cascading down multiple rungs at once)
+            // and clamps at 15 Hz.
+            let mut now = t0;
+            for expected in [Some(120), Some(60), Some(30), Some(15), Some(15)] {
+                let mut freq = None;
+                for _ in 0..STEP_DOWN_SATURATED_FRAMES {
+                    freq = adaptive.update((1, 7), true, now);
+                }
+                assert_eq!(freq, expected);
+                // Saturation within the cooldown window must not step down another rung.
+                for _ in 0..STEP_DOWN_SATURATED_FRAMES {
+                    assert_eq!(
+                        adaptive.update((1, 7), true, now + Duration::from_millis(100)),
+                        expected
+                    );
+                }
+                now += STEP_DOWN_COOLDOWN;
+            }
+
+            // Clearing briefly does not immediately step back up.
+            assert_eq!(
+                adaptive.update((1, 7), false, now + Duration::from_secs(2)),
+                Some(15)
+            );
+            // Sustained clean draining steps back up one rung at a time.
+            assert_eq!(
+                adaptive.update((1, 7), false, now + STEP_UP_CLEAR_DURATION),
+                Some(30)
+            );
+            assert_eq!(
+                adaptive.update((1, 7), false, now + STEP_UP_CLEAR_DURATION * 2),
+                Some(60)
+            );
+
+            // A new connection resets immediately to full resolution.
+            assert_eq!(
+                adaptive.update((2, 7), false, now + STEP_UP_CLEAR_DURATION * 2),
+                None
+            );
         }
     }
 }
@@ -1195,10 +1323,7 @@ fn spawn_ui_cam(mut commands: Commands, mut query: Query<Entity, With<PrimaryWin
 
     commands.entity(primary_window_ent).insert((
         Camera2d,
-        Camera {
-            order: UI_ORDER_BASE,
-            ..Default::default()
-        },
+        ui_camera(),
         RenderTarget::Window(WindowRef::Entity(primary_window_ent)),
         egui_context,
     ));
@@ -1910,13 +2035,16 @@ pub fn sync_object_3d(
     }
 }
 
-pub fn setup_clear_state(mut packet_handlers: ResMut<PacketHandlers>, mut commands: Commands) {
+pub fn setup_clear_state(
+    mut new_connection_handlers: ResMut<NewConnectionHandlers>,
+    mut commands: Commands,
+) {
     // Timestamp reset must run before clear_state mutates SeriesStoreSession.addr,
     // so soft/hard is decided against the pre-reconnect session identity.
     let sys = commands.register_system(reset_timestamps_on_new_connection);
-    packet_handlers.0.push(sys);
+    new_connection_handlers.0.push(sys);
     let sys = commands.register_system(clear_state_new_connection);
-    packet_handlers.0.push(sys);
+    new_connection_handlers.0.push(sys);
 }
 
 /// Tracks which DB the SeriesStore currently mirrors (addr + recording start).
