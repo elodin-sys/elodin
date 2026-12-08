@@ -33,7 +33,7 @@ pub use state::*;
 
 use crate::ui::UiInputConsumerSet;
 use bevy::{
-    app::{Plugin, PreUpdate, Startup, Update},
+    app::{Plugin, Startup, Update},
     ecs::schedule::IntoScheduleConfigs,
 };
 
@@ -48,7 +48,7 @@ impl Plugin for PlotPlugin {
             .init_resource::<PlotSyncState>()
             .init_resource::<crate::ui::plot::data::VisiblePrefetchState>()
             .add_systems(Startup, setup_pkt_handler)
-            .add_systems(PreUpdate, compress_graph_lines.after(impeller_bevy::sink))
+            .add_systems(Update, compress_graph_lines.before(queue_timestamp_read))
             .add_systems(Update, zoom_graph.in_set(UiInputConsumerSet))
             .add_systems(Update, graph_touch.in_set(UiInputConsumerSet))
             .add_systems(Update, pan_graph.in_set(UiInputConsumerSet))

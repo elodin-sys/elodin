@@ -200,7 +200,8 @@ mod stream_filter {
     /// plot history continues to backfill on demand via `GetTimeSeries`.
     const ADAPTIVE_FREQUENCIES: &[Option<u64>] = &[None, Some(120), Some(60), Some(30), Some(15)];
     const STEP_DOWN_SATURATED_FRAMES: u32 = 3;
-    const STEP_UP_CLEAR_DURATION: Duration = Duration::from_secs(5);
+    const STEP_DOWN_COOLDOWN: Duration = Duration::from_millis(500);
+    const STEP_UP_CLEAR_DURATION: Duration = Duration::from_secs(15);
 
     #[derive(Default)]
     pub(crate) struct AdaptiveStreamRate {
@@ -208,6 +209,7 @@ mod stream_filter {
         level: usize,
         saturated_streak: u32,
         last_saturated_at: Option<Instant>,
+        last_step_down_at: Option<Instant>,
     }
 
     impl AdaptiveStreamRate {
@@ -216,6 +218,7 @@ mod stream_filter {
             self.level = 0;
             self.saturated_streak = 0;
             self.last_saturated_at = None;
+            self.last_step_down_at = None;
         }
 
         fn update(&mut self, stream: StreamKey, saturated: bool, now: Instant) -> Option<u64> {
@@ -224,15 +227,22 @@ mod stream_filter {
                 self.level = 0;
                 self.saturated_streak = 0;
                 self.last_saturated_at = None;
+                self.last_step_down_at = None;
             }
             if saturated {
-                self.saturated_streak = self.saturated_streak.saturating_add(1);
                 self.last_saturated_at = Some(now);
-                if self.saturated_streak >= STEP_DOWN_SATURATED_FRAMES
-                    && self.level + 1 < ADAPTIVE_FREQUENCIES.len()
-                {
-                    self.level += 1;
-                    self.saturated_streak = 0;
+                let in_cooldown = self
+                    .last_step_down_at
+                    .is_some_and(|t| now.duration_since(t) < STEP_DOWN_COOLDOWN);
+                if !in_cooldown {
+                    self.saturated_streak = self.saturated_streak.saturating_add(1);
+                    if self.saturated_streak >= STEP_DOWN_SATURATED_FRAMES
+                        && self.level + 1 < ADAPTIVE_FREQUENCIES.len()
+                    {
+                        self.level += 1;
+                        self.saturated_streak = 0;
+                        self.last_step_down_at = Some(now);
+                    }
                 }
             } else {
                 self.saturated_streak = 0;
@@ -513,33 +523,44 @@ mod stream_filter {
             assert_eq!(adaptive.update((1, 7), true, t0), None);
             assert_eq!(adaptive.update((1, 7), false, t0), None);
 
-            // Sustained saturation steps down the frequency ladder and clamps at 15 Hz.
+            // Sustained saturation steps down the frequency ladder with cooldown between
+            // rungs (preventing backlog drain from cascading down multiple rungs at once)
+            // and clamps at 15 Hz.
+            let mut now = t0;
             for expected in [Some(120), Some(60), Some(30), Some(15), Some(15)] {
                 let mut freq = None;
                 for _ in 0..STEP_DOWN_SATURATED_FRAMES {
-                    freq = adaptive.update((1, 7), true, t0);
+                    freq = adaptive.update((1, 7), true, now);
                 }
                 assert_eq!(freq, expected);
+                // Saturation within the cooldown window must not step down another rung.
+                for _ in 0..STEP_DOWN_SATURATED_FRAMES {
+                    assert_eq!(
+                        adaptive.update((1, 7), true, now + Duration::from_millis(100)),
+                        expected
+                    );
+                }
+                now += STEP_DOWN_COOLDOWN;
             }
 
             // Clearing briefly does not immediately step back up.
             assert_eq!(
-                adaptive.update((1, 7), false, t0 + Duration::from_secs(2)),
+                adaptive.update((1, 7), false, now + Duration::from_secs(2)),
                 Some(15)
             );
             // Sustained clean draining steps back up one rung at a time.
             assert_eq!(
-                adaptive.update((1, 7), false, t0 + STEP_UP_CLEAR_DURATION),
+                adaptive.update((1, 7), false, now + STEP_UP_CLEAR_DURATION),
                 Some(30)
             );
             assert_eq!(
-                adaptive.update((1, 7), false, t0 + STEP_UP_CLEAR_DURATION * 2),
+                adaptive.update((1, 7), false, now + STEP_UP_CLEAR_DURATION * 2),
                 Some(60)
             );
 
             // A new connection resets immediately to full resolution.
             assert_eq!(
-                adaptive.update((2, 7), false, t0 + STEP_UP_CLEAR_DURATION * 2),
+                adaptive.update((2, 7), false, now + STEP_UP_CLEAR_DURATION * 2),
                 None
             );
         }
