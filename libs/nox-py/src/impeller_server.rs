@@ -37,8 +37,8 @@ impl Server {
         let cancel_token = CancelToken::new();
         self.run_with_cancellation(
             || false,
-            |_, _, _, _, _| {},
-            |_, _, _, _, _| {},
+            |_, _, _| {},
+            |_, _, _| {},
             false,
             false,
             Vec::new(),
@@ -60,8 +60,8 @@ impl Server {
     pub async fn run_with_cancellation(
         self,
         is_cancelled: impl Fn() -> bool + 'static,
-        pre_step: impl Fn(u64, &Arc<DB>, &Arc<AtomicU64>, Timestamp, Timestamp) + 'static,
-        post_step: impl Fn(u64, &Arc<DB>, &Arc<AtomicU64>, Timestamp, Timestamp) + 'static,
+        pre_step: impl Fn(u64, &Arc<DB>, Timestamp) + 'static,
+        post_step: impl Fn(u64, &Arc<DB>, Timestamp) + 'static,
         step_callbacks: bool,
         synchronous_commits: bool,
         pre_commit: Vec<Box<dyn PreCommit + Send>>,
@@ -394,8 +394,8 @@ pub struct DbSync {
     columns: Vec<SyncColumn>,
     /// Marked by every append to a pair but this sync's own; rows take slots in column order.
     cursor: Arc<WatchCursor>,
-    /// `DB::vtable_gen` when the shadows were last read; truncating the DB bumps it.
-    vtable_gen: u64,
+    /// Set initially and after a write-behind append error so every shadow is reread from the DB.
+    needs_rescan: bool,
     /// Set by a full rescan so the next commit compares every column.
     compare_all: bool,
     /// Commits so far, which `Cadence::Every` counts.
@@ -415,7 +415,7 @@ pub struct SyncCounters {
     pub rows_registered: u64,
     /// Rows whose latest DB sample a pull or commit read.
     pub rows_scanned: u64,
-    /// Pulls or commits that read every row, as the first does and those after a truncate.
+    /// Pulls or commits that read every row, as the first does and those after an append error.
     pub full_scans: u64,
     /// Rows a pull drained from the watch cursor, each appended to by another writer.
     pub rows_drained: u64,
@@ -576,7 +576,7 @@ impl DbSync {
         Self {
             columns,
             cursor,
-            vtable_gen: u64::MAX,
+            needs_rescan: true,
             compare_all: false,
             commits: 0,
             writer: None,
@@ -646,13 +646,11 @@ impl DbSync {
         };
     }
 
-    /// Rereads every row when `vtable_gen` moved, since a truncate can leave a pair with as
-    /// many samples as before but different values; the first call always does.
-    fn rescan(&mut self, vtable_gen: u64) -> bool {
-        if vtable_gen == self.vtable_gen {
+    /// Rereads every row on the first call and after a write-behind append error.
+    fn rescan(&mut self) -> bool {
+        if !std::mem::take(&mut self.needs_rescan) {
             return false;
         }
-        self.vtable_gen = vtable_gen;
         self.compare_all = true;
         self.cursor.drain(|_| {});
         for sync in &mut self.columns {
@@ -668,8 +666,8 @@ impl DbSync {
     /// Copies into the world the latest DB sample of each pair another writer appended to.
     /// Excluded columns that systems write are restored every pull, as commits never record
     /// them.
-    pub fn copy_db_to_world(&mut self, world: &mut World, vtable_gen: u64) {
-        let full = self.rescan(vtable_gen);
+    pub fn copy_db_to_world(&mut self, world: &mut World) {
+        let full = self.rescan();
         let Self {
             columns,
             cursor,
@@ -717,7 +715,6 @@ impl DbSync {
         &mut self,
         world: &World,
         timestamp: Timestamp,
-        vtable_gen: u64,
         hook_writes: &HookWrites,
     ) -> Result<(), Error> {
         // The writer dropped rows whose shadows were already updated; reread them all so they
@@ -725,9 +722,9 @@ impl DbSync {
         // the writer here would hold the state lock it needs; a batch still in flight is at
         // worst recorded twice.
         if self.writer.as_ref().is_some_and(WriteBehind::take_failure) {
-            self.vtable_gen = u64::MAX;
+            self.needs_rescan = true;
         }
-        self.rescan(vtable_gen);
+        self.rescan();
         let compare_all = std::mem::take(&mut self.compare_all);
         let commit = self.commits;
         self.commits += 1;
@@ -787,7 +784,7 @@ impl DbSync {
             }
         }
         if let (Some(writer), Some(stats)) = (writer, &mut counters.writer) {
-            writer.send(timestamp, self.vtable_gen, stats)?;
+            writer.send(timestamp, stats)?;
         }
         Ok(())
     }
@@ -797,7 +794,6 @@ impl DbSync {
 #[derive(Default)]
 struct CommitBatch {
     timestamp: Timestamp,
-    vtable_gen: u64,
     /// Cursor slot of each row and the end of its value in `bytes`.
     rows: Vec<(usize, usize)>,
     bytes: Vec<u8>,
@@ -853,25 +849,22 @@ impl WriteBehind {
             .spawn(move || {
                 for mut batch in queued {
                     let start = Instant::now();
-                    // A truncate since the commit discards it, as it would have a written one.
-                    if batch.vtable_gen == db.vtable_gen.latest() {
-                        db.with_state(|_| {
-                            let mut from = 0;
-                            for &(slot, to) in &batch.rows {
-                                let value = &batch.bytes[from..to];
-                                let time_series = &series[slot].time_series;
-                                if let Err(err) =
-                                    time_series.push_buf_from(Some(&cursor), batch.timestamp, value)
-                                {
-                                    warn!(?err, "error committing head");
-                                    failed_by_thread.store(true, Ordering::Release);
-                                    break;
-                                }
-                                from = to;
+                    db.with_state(|_| {
+                        let mut from = 0;
+                        for &(slot, to) in &batch.rows {
+                            let value = &batch.bytes[from..to];
+                            let time_series = &series[slot].time_series;
+                            if let Err(err) =
+                                time_series.push_buf_from(Some(&cursor), batch.timestamp, value)
+                            {
+                                warn!(?err, "error committing head");
+                                failed_by_thread.store(true, Ordering::Release);
+                                break;
                             }
-                        });
-                        db.last_updated.update_max(batch.timestamp);
-                    }
+                            from = to;
+                        }
+                    });
+                    db.last_updated.update_max(batch.timestamp);
                     let end = Instant::now();
                     batch.written = Some((end - start, end));
                     let (written, signal) = &*written_by_thread;
@@ -892,17 +885,11 @@ impl WriteBehind {
     }
 
     /// Queues the rows pushed since the last call, as a commit at `timestamp`.
-    fn send(
-        &mut self,
-        timestamp: Timestamp,
-        vtable_gen: u64,
-        stats: &mut WriterStats,
-    ) -> Result<(), Error> {
+    fn send(&mut self, timestamp: Timestamp, stats: &mut WriterStats) -> Result<(), Error> {
         self.reclaim(stats);
         let next = self.spare.pop().unwrap_or_default();
         let mut batch = std::mem::replace(&mut self.batch, next);
         batch.timestamp = timestamp;
-        batch.vtable_gen = vtable_gen;
         batch.queued = Some(Instant::now());
         self.in_flight += 1;
         stats.queue_high_water = stats.queue_high_water.max(self.in_flight);
@@ -1017,8 +1004,8 @@ async fn tick(
     tick_counter: Arc<AtomicU64>,
     mut world: WorldExec,
     is_cancelled: impl Fn() -> bool + 'static,
-    pre_step: impl Fn(u64, &Arc<DB>, &Arc<AtomicU64>, Timestamp, Timestamp) + 'static,
-    post_step: impl Fn(u64, &Arc<DB>, &Arc<AtomicU64>, Timestamp, Timestamp) + 'static,
+    pre_step: impl Fn(u64, &Arc<DB>, Timestamp) + 'static,
+    post_step: impl Fn(u64, &Arc<DB>, Timestamp) + 'static,
     step_callbacks: bool,
     synchronous_commits: bool,
     mut pre_commit: Vec<Box<dyn PreCommit + Send>>,
@@ -1194,19 +1181,11 @@ async fn tick(
             }
         }
         let pre_step_start = Instant::now();
-        pre_step(tick, &db, &tick_counter, timestamp, start_timestamp);
+        pre_step(tick, &db, timestamp);
         metrics.observe_pre_step(pre_step_start.elapsed());
 
-        if tick_counter.load(Ordering::SeqCst) < tick {
-            db.last_updated.store(Timestamp(i64::MIN));
-            next_tick_deadline = None;
-            continue;
-        }
-
         // Once past warmup, discard the spin-up samples so the summary reflects
-        // steady state. Wait until after pre_step/rollback handling so
-        // StepContext::truncate() does not mark warmup complete for a run that is
-        // about to restart from tick 0.
+        // steady state.
         if !warmup_done && tick >= warmup_ticks {
             metrics.reset_after_warmup(tick);
             sync.reset_counters();
@@ -1231,7 +1210,7 @@ async fn tick(
         }
         let copy_in_start = Instant::now();
         // Holding the state lock keeps rows that gRPC ingest applies under the write lock whole.
-        db.with_state(|_| sync.copy_db_to_world(world.world_mut(), db.vtable_gen.latest()));
+        db.with_state(|_| sync.copy_db_to_world(world.world_mut()));
         let copy_in_elapsed = copy_in_start.elapsed();
         metrics.observe_copy_db_to_world(copy_in_elapsed);
         let copy_in_ms = if detailed_timing {
@@ -1301,12 +1280,7 @@ async fn tick(
         }
         let commit_start = Instant::now();
         db.with_state(|_| {
-            if let Err(err) = sync.commit_world(
-                world.world(),
-                batch_end_timestamp,
-                db.vtable_gen.latest(),
-                &hook_writes,
-            ) {
+            if let Err(err) = sync.commit_world(world.world(), batch_end_timestamp, &hook_writes) {
                 warn!(?err, "error committing head");
             }
         });
@@ -1359,13 +1333,7 @@ async fn tick(
         // Called with end_tick (not batch start) because the world state now
         // reflects the last tick of the batch.
         let post_step_start = Instant::now();
-        post_step(
-            end_tick,
-            &db,
-            &tick_counter,
-            batch_end_timestamp,
-            start_timestamp,
-        );
+        post_step(end_tick, &db, batch_end_timestamp);
         metrics.observe_post_step(post_step_start.elapsed());
         if generate_real_time && let Some(deadline) = next_tick_deadline.as_mut() {
             let pacing_start = Instant::now();
@@ -1658,8 +1626,7 @@ mod commit_tests {
                 ..Default::default()
             };
             let at = Timestamp(1000 * (commit + 1));
-            sync.commit_world(&world, at, db.vtable_gen.latest(), &hook)
-                .unwrap();
+            sync.commit_world(&world, at, &hook).unwrap();
         }
         // Each has init_db's sample; `every` adds commits 0 and 2, `manual` the one it asked for.
         let samples = names.map(|name| series(&db, name).time_series.sample_count());
@@ -1725,7 +1692,7 @@ mod commit_tests {
         );
 
         db.with_state(|state| {
-            DbSync::new(state, &world, &[], &HashSet::new()).copy_db_to_world(&mut world, 0)
+            DbSync::new(state, &world, &[], &HashSet::new()).copy_db_to_world(&mut world)
         });
 
         assert_eq!(
@@ -1832,31 +1799,21 @@ mod commit_tests {
         let mut sync = db.with_state(|state| DbSync::new(state, &world, &written, &exclusions));
 
         push(&db, "a", 500, 5.0);
-        sync.copy_db_to_world(&mut world, db.vtable_gen.latest());
+        sync.copy_db_to_world(&mut world);
         assert_eq!(value(&world, "a"), 5.0);
 
         // A write landing after the copy is what the world's unchanged value is compared to.
         push(&db, "a", 800, 7.0);
         set(&mut world, "b", 3.0);
-        sync.commit_world(
-            &world,
-            Timestamp(1000),
-            db.vtable_gen.latest(),
-            &HookWrites::default(),
-        )
-        .unwrap();
+        sync.commit_world(&world, Timestamp(1000), &HookWrites::default())
+            .unwrap();
         assert_eq!(latest(&db, "a"), 5.0);
         assert_eq!(series(&db, "b").time_series.sample_count(), 1);
 
-        sync.copy_db_to_world(&mut world, db.vtable_gen.latest());
+        sync.copy_db_to_world(&mut world);
         assert_eq!(value(&world, "b"), 0.0);
-        sync.commit_world(
-            &world,
-            Timestamp(2000),
-            db.vtable_gen.latest(),
-            &HookWrites::default(),
-        )
-        .unwrap();
+        sync.commit_world(&world, Timestamp(2000), &HookWrites::default())
+            .unwrap();
         assert_eq!(series(&db, "a").time_series.sample_count(), 4);
     }
 
@@ -1901,49 +1858,22 @@ mod commit_tests {
     }
 
     #[test]
-    fn db_sync_rereads_every_pair_after_truncate() {
-        let temp = tempdir().unwrap();
-        let (db, mut world) = scalar_world(&temp.path().join("db"), &[("a", None), ("c", None)]);
-        let mut sync = db.with_state(|state| DbSync::new(state, &world, &[], &HashSet::new()));
-        sync.copy_db_to_world(&mut world, db.vtable_gen.latest());
-
-        // As many samples as before the truncate, but a different value.
-        db.truncate().unwrap();
-        push(&db, "a", 500, 9.0);
-        set(&mut world, "c", 2.0);
-        sync.copy_db_to_world(&mut world, db.vtable_gen.latest());
-        assert_eq!(value(&world, "a"), 9.0);
-        assert_eq!(value(&world, "c"), 2.0);
-
-        sync.commit_world(
-            &world,
-            Timestamp(1000),
-            db.vtable_gen.latest(),
-            &HookWrites::default(),
-        )
-        .unwrap();
-        assert_eq!(series(&db, "a").time_series.sample_count(), 1);
-        assert_eq!(latest(&db, "c"), 2.0);
-    }
-
-    #[test]
     fn db_sync_reads_only_rows_others_appended_to() {
         let temp = tempdir().unwrap();
         let (db, mut world) = scalar_world(&temp.path().join("db"), &[("a", None), ("c", None)]);
         let written = [ComponentId::new("c")];
         let mut sync = db.with_state(|state| DbSync::new(state, &world, &written, &HashSet::new()));
-        let vtable_gen = db.vtable_gen.latest();
-        sync.copy_db_to_world(&mut world, vtable_gen);
+        sync.copy_db_to_world(&mut world);
         sync.reset_counters();
 
         set(&mut world, "c", 2.0);
-        sync.commit_world(&world, Timestamp(1000), vtable_gen, &HookWrites::default())
+        sync.commit_world(&world, Timestamp(1000), &HookWrites::default())
             .unwrap();
-        sync.copy_db_to_world(&mut world, vtable_gen);
+        sync.copy_db_to_world(&mut world);
         push(&db, "a", 1500, 4.0);
         push(&db, "a", 1600, 5.0);
-        sync.copy_db_to_world(&mut world, vtable_gen);
-        sync.commit_world(&world, Timestamp(2000), vtable_gen, &HookWrites::default())
+        sync.copy_db_to_world(&mut world);
+        sync.commit_world(&world, Timestamp(2000), &HookWrites::default())
             .unwrap();
 
         assert_eq!(value(&world, "a"), 5.0);
@@ -1967,9 +1897,8 @@ mod commit_tests {
         let written = names.map(ComponentId::new);
         let mut sync = db.with_state(|state| DbSync::new(state, &world, &written, &HashSet::new()));
         sync.write_behind(db.clone());
-        let vtable_gen = db.vtable_gen.latest();
         let mut commit = |world: &World, at: i64| {
-            sync.commit_world(world, Timestamp(at), vtable_gen, &HookWrites::default())
+            sync.commit_world(world, Timestamp(at), &HookWrites::default())
                 .unwrap();
             sync.wait_for_writes();
         };
@@ -1986,6 +1915,76 @@ mod commit_tests {
 
         commit(&world, 6000);
         assert_eq!((latest(&db, first), latest(&db, second)), (2.0, 2.0));
+    }
+
+    #[test]
+    fn write_behind_preserves_commits_across_external_vtable_insert() {
+        let temp = tempdir().unwrap();
+        let (db, mut world) = scalar_world(&temp.path().join("db"), &[("a", None), ("dec", None)]);
+        world
+            .metadata
+            .component_map
+            .get_mut(&ComponentId::new("dec"))
+            .unwrap()
+            .1
+            .metadata
+            .insert("recording".into(), "every:4".into());
+        let db = Arc::new(db);
+        let written = [ComponentId::new("a"), ComponentId::new("dec")];
+        let mut sync = db.with_state(|state| DbSync::new(state, &world, &written, &HashSet::new()));
+        sync.write_behind(db.clone());
+
+        let initial_vtable_gen = db.vtable_gen.latest();
+        let ext_vtable = || {
+            impeller::vtable::builder::vtable([impeller::vtable::builder::raw_field(
+                0,
+                8,
+                impeller::vtable::builder::schema(
+                    impeller::types::PrimType::F64,
+                    &[],
+                    impeller::vtable::builder::component("external.telemetry"),
+                ),
+            )])
+        };
+
+        // Run the full pull -> step -> commit cycle while an external client registers a new
+        // table and later re-registers the same vtable. Neither commits nor in-world state
+        // (including decimated `Recording.every(n)` rows) may rewind.
+        for tick in 1..=6i64 {
+            db.with_state(|_| sync.copy_db_to_world(&mut world));
+            assert_eq!(value(&world, "a"), (tick - 1) as f64);
+            assert_eq!(value(&world, "dec"), (tick - 1) as f64);
+
+            set(&mut world, "a", tick as f64);
+            set(&mut world, "dec", tick as f64);
+            db.with_state(|_| {
+                sync.commit_world(&world, Timestamp(tick * 1000), &HookWrites::default())
+            })
+            .unwrap();
+            if tick == 2 || tick == 4 {
+                db.insert_vtable(impeller_wkt::VTableMsg {
+                    id: [0x55, 0xaa],
+                    vtable: ext_vtable(),
+                })
+                .unwrap();
+            }
+        }
+        // One more pull after the final commit verifies in-world state stays intact.
+        db.with_state(|_| sync.copy_db_to_world(&mut world));
+        assert_eq!(value(&world, "a"), 6.0);
+        assert_eq!(value(&world, "dec"), 6.0);
+        sync.wait_for_writes();
+
+        assert!(db.vtable_gen.latest() >= initial_vtable_gen + 2);
+        // init_db wrote 1 initial sample; all 6 subsequent ticks must land without drops.
+        assert_eq!(series(&db, "a").time_series.sample_count(), 7);
+        assert_eq!(latest(&db, "a"), 6.0);
+        // `dec` (`every:4`) has init_db's sample plus commits 0 (tick 1) and 4 (tick 5).
+        assert_eq!(series(&db, "dec").time_series.sample_count(), 3);
+        assert_eq!(latest(&db, "dec"), 5.0);
+        assert_eq!(db.last_updated.latest(), Timestamp(6000));
+        // Only the initial scan ran; neither vtable registration forced a rescan.
+        assert_eq!(sync.counters.full_scans, 1);
     }
 
     /// Times both DB sync phases on a two-entity world of 276 components, a fifth of which systems
@@ -2059,7 +2058,7 @@ mod commit_tests {
                 cycle += 1;
                 evict(&mut thrash);
                 let t0 = Instant::now();
-                db.with_state(|_| sync.copy_db_to_world(&mut world, db.vtable_gen.latest()));
+                db.with_state(|_| sync.copy_db_to_world(&mut world));
                 copy_ns.push(t0.elapsed().as_nanos() as u64);
 
                 for id in &written {
@@ -2069,12 +2068,7 @@ mod commit_tests {
                 evict(&mut thrash);
                 let t0 = Instant::now();
                 db.with_state(|_| {
-                    sync.commit_world(
-                        &world,
-                        Timestamp(cycle * 1000),
-                        db.vtable_gen.latest(),
-                        &HookWrites::default(),
-                    )
+                    sync.commit_world(&world, Timestamp(cycle * 1000), &HookWrites::default())
                 })
                 .unwrap();
                 commit_ns.push(t0.elapsed().as_nanos() as u64);

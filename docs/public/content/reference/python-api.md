@@ -397,14 +397,6 @@ Context object passed to `pre_step` and `post_step` callbacks, providing direct 
     - `timestamp` : `int`, microseconds since epoch.
     - `format` : `"rgba"` (pixels, `height * width * 4` for an imported frame) or `"annexb"` (one H.264 access unit; imported keyframes start with SPS and PPS). A raw sensor-camera message is `"rgba"`. An H.264 message is `"annexb"`.
 
-- `truncate()` -> None
-
-    Truncate all component data and message logs in the database, resetting the tick counter to 0. This clears all stored time-series data while preserving component schemas and metadata.
-
-    Use this to control the freshness of the database and ensure reliable data from a known tick. Common use case: clearing warmup data before starting the actual simulation run.
-
-    After `truncate()`, any subsequent `write_component()` calls in the same callback will write at the start timestamp (tick 0), preventing `TimeTravel` errors on the next tick.
-
 - `stop_recipes()` -> None
 
     Gracefully terminate all s10-managed recipes (external processes).

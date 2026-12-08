@@ -235,6 +235,12 @@ pub struct OwnedReader<R> {
     inner: Arc<R>,
 }
 
+impl<R> OwnedReader<R> {
+    pub fn inner(&self) -> &Arc<R> {
+        &self.inner
+    }
+}
+
 impl<R: AsyncRead> AsyncRead for OwnedReader<R> {
     fn read<B: IoBufMut>(&self, buf: B) -> impl Future<Output = BufResult<usize, B>> {
         self.inner.read(buf)

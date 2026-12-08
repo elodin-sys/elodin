@@ -840,94 +840,86 @@ mod tests {
 
     #[test]
     fn truncated_follower_can_rebind_after_reopen() {
-        for truncate_all in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("db");
-            let db = Arc::new(DB::create(path.clone()).unwrap());
-            let id = [77, 9];
-            let mut positions = HashMap::new();
-            apply_follow_message(
-                &db,
-                &mut positions,
-                FollowMessage::Log {
-                    id,
-                    generation: [1; 16],
-                    count: 0,
-                },
-            )
-            .unwrap();
-            // An empty log alone is not permission to accept a different source.
-            positions.clear();
-            assert!(matches!(
-                apply_follow_message(
-                    &db,
-                    &mut positions,
-                    FollowMessage::Log {
-                        id,
-                        generation: [2; 16],
-                        count: 0
-                    },
-                ),
-                Err(Error::FollowHistoryChanged { .. })
-            ));
-            apply_follow_message(
-                &db,
-                &mut positions,
-                FollowMessage::Log {
-                    id,
-                    generation: [1; 16],
-                    count: 1,
-                },
-            )
-            .unwrap();
-            apply_follow_message(&db, &mut positions, indexed_entry(id, [1; 16], 0, b"old"))
-                .unwrap();
-
-            if truncate_all {
-                db.truncate().unwrap();
-            } else {
-                db.truncate_msg_log(id).unwrap();
-            }
-            db.flush_all().unwrap();
-            drop(db);
-            let db = Arc::new(DB::open(path.clone()).unwrap());
-            // A removed source log must not be blocked by an obsolete binding.
-            validate_source_message_logs(&db, &[]).unwrap();
-            positions.clear();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db");
+        let db = Arc::new(DB::create(path.clone()).unwrap());
+        let id = [77, 9];
+        let mut positions = HashMap::new();
+        apply_follow_message(
+            &db,
+            &mut positions,
+            FollowMessage::Log {
+                id,
+                generation: [1; 16],
+                count: 0,
+            },
+        )
+        .unwrap();
+        // An empty log alone is not permission to accept a different source.
+        positions.clear();
+        assert!(matches!(
             apply_follow_message(
                 &db,
                 &mut positions,
                 FollowMessage::Log {
                     id,
                     generation: [2; 16],
-                    count: 1,
+                    count: 0
                 },
-            )
-            .unwrap();
-            apply_follow_message(&db, &mut positions, indexed_entry(id, [2; 16], 0, b"new"))
-                .unwrap();
-            db.with_state(|state| {
-                let log = &state.msg_logs[&id];
-                assert_eq!(log.timestamps().len(), 1);
-                assert_eq!(log.get_index(0).unwrap().1.as_ref(), b"new");
-            });
-            db.flush_all().unwrap();
-            drop(db);
-            let db = Arc::new(DB::open(path).unwrap());
-            positions.clear();
-            assert!(matches!(
-                apply_follow_message(
-                    &db,
-                    &mut positions,
-                    FollowMessage::Log {
-                        id,
-                        generation: [1; 16],
-                        count: 1
-                    },
-                ),
-                Err(Error::FollowHistoryChanged { .. })
-            ));
-        }
+            ),
+            Err(Error::FollowHistoryChanged { .. })
+        ));
+        apply_follow_message(
+            &db,
+            &mut positions,
+            FollowMessage::Log {
+                id,
+                generation: [1; 16],
+                count: 1,
+            },
+        )
+        .unwrap();
+        apply_follow_message(&db, &mut positions, indexed_entry(id, [1; 16], 0, b"old")).unwrap();
+
+        db.truncate_msg_log(id).unwrap();
+        db.flush_all().unwrap();
+        drop(db);
+        let db = Arc::new(DB::open(path.clone()).unwrap());
+        // A removed source log must not be blocked by an obsolete binding.
+        validate_source_message_logs(&db, &[]).unwrap();
+        positions.clear();
+        apply_follow_message(
+            &db,
+            &mut positions,
+            FollowMessage::Log {
+                id,
+                generation: [2; 16],
+                count: 1,
+            },
+        )
+        .unwrap();
+        apply_follow_message(&db, &mut positions, indexed_entry(id, [2; 16], 0, b"new")).unwrap();
+        db.with_state(|state| {
+            let log = &state.msg_logs[&id];
+            assert_eq!(log.timestamps().len(), 1);
+            assert_eq!(log.get_index(0).unwrap().1.as_ref(), b"new");
+        });
+        db.flush_all().unwrap();
+        drop(db);
+        let db = Arc::new(DB::open(path).unwrap());
+        positions.clear();
+        assert!(matches!(
+            apply_follow_message(
+                &db,
+                &mut positions,
+                FollowMessage::Log {
+                    id,
+                    generation: [1; 16],
+                    count: 1
+                },
+            ),
+            Err(Error::FollowHistoryChanged { .. })
+        ));
     }
 
     #[test]
@@ -947,7 +939,7 @@ mod tests {
         )
         .unwrap();
         apply_follow_message(&db, &mut positions, indexed_entry(id, [1; 16], 0, b"keep")).unwrap();
-        // A later log's preparation can fail during truncate_all. This log's
+        // A log's truncate preparation can fail before commit. This log's
         // generation has changed, but its samples and source binding must stay.
         db.with_state(|state| drop(state.msg_logs[&id].prepare_truncate().unwrap()));
         positions.clear();

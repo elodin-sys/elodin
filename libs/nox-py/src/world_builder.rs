@@ -1216,9 +1216,7 @@ impl WorldBuilder {
                                         },
                                         move |tick_count,
                                               db: &Arc<elodin_db::DB>,
-                                              tick_counter: &Arc<std::sync::atomic::AtomicU64>,
-                                              timestamp: Timestamp,
-                                              start_timestamp: Timestamp| {
+                                              timestamp: Timestamp| {
                                             if let Some(ref func) = pre_step {
                                                 Python::with_gil(|py| {
                                                     let tick_count_py = tick_count
@@ -1228,10 +1226,8 @@ impl WorldBuilder {
                                                         });
                                                     let ctx = StepContext::new(
                                                         db.clone(),
-                                                        tick_counter.clone(),
                                                         timestamp,
                                                         tick_count,
-                                                        start_timestamp,
                                                         pre_step_cancel_token.clone(),
                                                         pre_step_counters.clone(),
                                                         pre_video_readers.clone(),
@@ -1257,9 +1253,7 @@ impl WorldBuilder {
                                         },
                                         move |tick_count,
                                               db: &Arc<elodin_db::DB>,
-                                              tick_counter: &Arc<std::sync::atomic::AtomicU64>,
-                                              timestamp: Timestamp,
-                                              start_timestamp: Timestamp| {
+                                              timestamp: Timestamp| {
                                             if let Some(ref func) = post_step {
                                                 Python::with_gil(|py| {
                                                     let tick_count_py = tick_count
@@ -1269,10 +1263,8 @@ impl WorldBuilder {
                                                         });
                                                     let ctx = StepContext::new(
                                                         db.clone(),
-                                                        tick_counter.clone(),
                                                         timestamp,
                                                         tick_count,
-                                                        start_timestamp,
                                                         post_step_cancel_token.clone(),
                                                         post_step_counters.clone(),
                                                         post_video_readers.clone(),

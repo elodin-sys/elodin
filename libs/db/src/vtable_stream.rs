@@ -57,7 +57,8 @@ pub async fn handle_vtable_stream<A: AsyncWrite + 'static>(
                         .with_state(|s| s.get_component(component_id).cloned())
                         .ok_or(Error::ComponentNotFound(component_id))?
                         .clone();
-                    plan.insert(0, StreamStage::RealTime(RealTimeStage { component }));
+                    let seen = component.time_series.cursor();
+                    plan.insert(0, StreamStage::RealTime(RealTimeStage { component, seen }));
                     break 'find;
                 }
                 RealizedOp::Schema(s) => {
@@ -326,11 +327,12 @@ impl FixedRateStage {
 
 struct RealTimeStage {
     component: Component,
+    seen: u64,
 }
 
 impl RealTimeStage {
     pub async fn next(
-        &self,
+        &mut self,
         shard: &Field,
         timestamp_shard: Option<&Field>,
     ) -> Result<bool, Error> {
@@ -338,10 +340,7 @@ impl RealTimeStage {
             component.id = ?self.component.component_id,
             "real time stage waiting"
         );
-        self.component.time_series.wait().await;
-        let Some((&timestamp, buf)) = self.component.time_series.latest() else {
-            return Ok(true);
-        };
+        let (&timestamp, buf) = self.component.time_series.next_latest(&mut self.seen).await;
         shard
             .with_buf(|shard| {
                 shard.copy_from_slice(buf);

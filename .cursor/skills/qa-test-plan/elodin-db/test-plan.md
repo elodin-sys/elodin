@@ -758,30 +758,28 @@ nix develop --command elodin-db prune --yes /tmp/qa-db/surgery
 
 ---
 
-#### - [ ] DB-154 — compact + truncate
+#### - [ ] DB-154 — compact
 
 - **Priority:** P2 | **Mode:** agent | **Requires:** DB-153
-- **Description:** `compact` shrinks the 8 GB sparse preallocations to real size (archival prep); `truncate` clears all data while preserving schemas/metadata (fresh-start workflow). Both run on the DB-153 scratch copy — order matters: compact first (measurable reclaim), then truncate (destructive).
+- **Description:** `compact` shrinks the 8 GB sparse preallocations to real size (archival prep). Runs on the DB-153 scratch copy for measurable reclaim.
 - **Expected duration:** < 2 min
 
 **Steps**
 
 ```bash
 nix develop --command elodin-db compact /tmp/qa-db/surgery
-nix develop --command elodin-db truncate --yes /tmp/qa-db/surgery
 nix develop --command sh -c 'elodin-db list-components /tmp/qa-db/surgery 2>/dev/null | head -5'
 ```
 
 **Pass criteria**
 
 - [ ] `compact` reports files compacted with an apparent-size reduction (hundreds of GiB of sparse preallocation on a ~33-component DB)
-- [ ] `truncate` reports the entry count cleared and confirms schemas/metadata preserved
 - [ ] `list-components` still lists the component names afterwards (schemas survived)
 - [ ] All commands exit 0
 
 **Result:**
 **Evidence:**
-**Notes:** AUTHOR-VALIDATED 2026-07-11 @822eb89a9: `Compacted 66 file(s): apparent size reduced by 528.0 GiB`; truncate cleared `99066` entries and printed `Schemas and metadata preserved`.
+**Notes:** AUTHOR-VALIDATED 2026-07-11 @822eb89a9: `Compacted 66 file(s): apparent size reduced by 528.0 GiB`.
 
 ---
 
