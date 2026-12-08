@@ -1342,12 +1342,6 @@ are returned so the same simulation still runs normally.</p>
 </ul>
 </li>
 <li>
-<p><code>truncate()</code> -&gt; None</p>
-<p>Truncate all component data and message logs in the database, resetting the tick counter to 0. This clears all stored time-series data while preserving component schemas and metadata.</p>
-<p>Use this to control the freshness of the database and ensure reliable data from a known tick. Common use case: clearing warmup data before starting the actual simulation run.</p>
-<p>After <code>truncate()</code>, any subsequent <code>write_component()</code> calls in the same callback will write at the start timestamp (tick 0), preventing <code>TimeTravel</code> errors on the next tick.</p>
-</li>
-<li>
 <p><code>stop_recipes()</code> -&gt; None</p>
 <p>Gracefully terminate all s10-managed recipes (external processes).</p>
 <p>This signals all processes managed by s10 (registered via <code>world.recipe()</code>) to shut down gracefully. The processes receive SIGTERM and have approximately 2 seconds to clean up before being force-killed.</p>
