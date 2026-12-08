@@ -385,10 +385,9 @@ pub fn pkt_handler(
     mut lines: ResMut<Assets<Line>>,
     earliest_timestamp: Res<EarliestTimestamp>,
     curve_compress: Res<CurveCompressSettings>,
-    selected_range: Res<SelectedTimeRange>,
 ) {
-    if let OwnedPacket::Table(table) = packet {
-        if let Err(err) = table.sink(
+    if let OwnedPacket::Table(table) = packet
+        && let Err(err) = table.sink(
             registry,
             &mut |component_id, view: ComponentView<'_>, timestamp: Option<Timestamp>| {
                 let Some(plot_data) = collected_graph_data.get_component_mut(&component_id) else {
@@ -404,18 +403,29 @@ pub fn pkt_handler(
                     );
                 }
             },
-        ) {
-            warn_once!(?err, "graph sink failed");
-        }
-        // Short windows draw every sample — do not rewrite the CPU LineTree via HC.
-        if !crate::is_short_accuracy_window(&selected_range.0) {
-            maybe_compress_all_graph_lines(
-                &mut collected_graph_data,
-                &mut lines,
-                earliest_timestamp.0,
-                &curve_compress,
-            );
-        }
+        )
+    {
+        warn_once!(?err, "graph sink failed");
+    }
+}
+
+/// Runs curve compression at most once per frame after live packet ingest rather
+/// than once per incoming table packet.
+pub fn compress_graph_lines(
+    mut collected_graph_data: ResMut<CollectedGraphData>,
+    mut lines: ResMut<Assets<Line>>,
+    earliest_timestamp: Res<EarliestTimestamp>,
+    curve_compress: Res<CurveCompressSettings>,
+    selected_range: Res<SelectedTimeRange>,
+) {
+    // Short windows draw every sample — do not rewrite the CPU LineTree via HC.
+    if !crate::is_short_accuracy_window(&selected_range.0) {
+        maybe_compress_all_graph_lines(
+            &mut collected_graph_data,
+            &mut lines,
+            earliest_timestamp.0,
+            &curve_compress,
+        );
     }
 }
 

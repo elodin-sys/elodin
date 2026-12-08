@@ -8,7 +8,7 @@ pub use hamann_chen_line::{
 pub use data::{
     BufferShardAlloc, CHUNK_COUNT, CHUNK_LEN, CollectedGraphData, CurveCompressSettings, Line,
     OVERVIEW_MAX_POINTS, PlotDataComponent, PlotGpuAllocationPause, PlotGpuBufferPool,
-    PlotGpuPoolTrim, PlotLineKey, PlotLineUsers, PlotSyncState, XYLine,
+    PlotGpuPoolTrim, PlotLineKey, PlotLineUsers, PlotSyncState, XYLine, compress_graph_lines,
     maybe_compress_all_graph_lines, queue_timestamp_read, setup_pkt_handler,
     update_series_fetch_priority,
 };
@@ -48,6 +48,7 @@ impl Plugin for PlotPlugin {
             .init_resource::<PlotSyncState>()
             .init_resource::<crate::ui::plot::data::VisiblePrefetchState>()
             .add_systems(Startup, setup_pkt_handler)
+            .add_systems(Update, compress_graph_lines.before(queue_timestamp_read))
             .add_systems(Update, zoom_graph.in_set(UiInputConsumerSet))
             .add_systems(Update, graph_touch.in_set(UiInputConsumerSet))
             .add_systems(Update, pan_graph.in_set(UiInputConsumerSet))

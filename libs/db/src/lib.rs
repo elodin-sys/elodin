@@ -92,7 +92,6 @@ pub mod time_align;
 pub(crate) mod time_series;
 pub mod time_shift;
 pub mod trim;
-pub mod truncate;
 pub mod utils;
 #[cfg(feature = "video-export")]
 pub mod video_assets;
@@ -654,18 +653,6 @@ impl DB {
             File::open(&db_state_path)?.sync_all()?;
         }
         File::open(&self.path)?.sync_all()?;
-        Ok(())
-    }
-
-    /// Truncate all component data and message logs, clearing all data while preserving schemas and metadata.
-    ///
-    /// This effectively resets the database to an empty state, ready for fresh data.
-    /// The vtable generation is incremented to signal that clients should refresh their views.
-    pub fn truncate(&self) -> Result<(), Error> {
-        self.ensure_writable()?;
-        self.with_state_mut(|state| state.truncate_all())?;
-        self.last_updated.store(Timestamp(i64::MIN));
-        self.vtable_gen.fetch_add(1, atomic::Ordering::SeqCst);
         Ok(())
     }
 
@@ -1556,25 +1543,6 @@ impl State {
         msg_log.set_metadata(metadata)?;
         Ok(())
     }
-
-    /// Truncate all components and message logs, clearing all data while preserving schemas and metadata.
-    pub fn truncate_all(&self) -> Result<(), Error> {
-        // Persist every new log identity before clearing any component or log.
-        // A preparation failure may invalidate follow cursors, but must leave
-        // all samples intact and let the caller retain its simulation clock.
-        let prepared = self
-            .msg_logs
-            .values()
-            .map(|log| log.prepare_truncate())
-            .collect::<Result<Vec<_>, _>>()?;
-        for component in self.components.values() {
-            component.truncate();
-        }
-        for log in prepared {
-            log.commit();
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1792,11 +1760,6 @@ impl Component {
         self.time_series.index_extra()
     }
 
-    /// Truncate the component, clearing all time-series data while preserving the schema.
-    pub fn truncate(&self) {
-        self.time_series.truncate();
-    }
-
     /// Update the human-readable name for this component.
     ///
     /// This is used to provide better context in warning messages.
@@ -1995,7 +1958,7 @@ impl Server {
         let (rx, tx) = socket.split();
         let rx = PacketStream::new(rx).with_max_len(MAX_PACKET_LEN);
         let tx = Arc::new(Mutex::new(PacketSink::new(tx)));
-        handle_conn_inner(tx, rx, db).await?;
+        handle_conn_inner(tx, rx, db, None).await?;
         Ok(())
     }
 }
@@ -2006,23 +1969,78 @@ impl Server {
 /// memory and reject malformed/hostile length prefixes.
 const MAX_PACKET_LEN: usize = 256 * 1024 * 1024;
 
+async fn run_until_cancelled<F, T>(
+    cancel: Option<&stellarator::util::CancelToken>,
+    fut: F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    match cancel {
+        Some(cancel) => {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            futures_lite::future::race(async { Some(fut.await) }, async {
+                cancel.wait().await;
+                None
+            })
+            .await
+        }
+        None => Some(fut.await),
+    }
+}
+
+fn finish_stream_result(
+    result: Result<(), Error>,
+    conn_cancel: Option<&stellarator::util::CancelToken>,
+    stream_name: &'static str,
+) {
+    match result {
+        Ok(()) => {}
+        Err(Error::WriteTimeout) => {
+            warn!(
+                stream = stream_name,
+                "stream write timed out; closing connection"
+            );
+            if let Some(cancel) = conn_cancel {
+                cancel.cancel();
+            }
+        }
+        Err(err) if err.is_stream_closed() => {
+            if let Some(cancel) = conn_cancel {
+                cancel.cancel();
+            }
+        }
+        Err(err) => {
+            warn!(?err, stream = stream_name, "error streaming data");
+        }
+    }
+}
+
 pub async fn handle_conn(stream: TcpStream, db: Arc<DB>) {
     let (rx, tx) = stream.split();
+    let tcp = rx.inner().clone();
     let rx = PacketStream::new(rx).with_max_len(MAX_PACKET_LEN);
     let tx = Arc::new(Mutex::new(PacketSink::new(tx)));
-    match handle_conn_inner(tx, rx, db).await {
+    let conn_cancel = stellarator::util::CancelToken::new();
+    let _conn_cancel_guard = conn_cancel.clone().drop_guard();
+    match handle_conn_inner(tx, rx, db, Some(conn_cancel.clone())).await {
         Ok(_) => {}
         Err(err) if err.is_stream_closed() => {}
         Err(err) => {
             warn!(?err, "error handling stream")
         }
     }
+    conn_cancel.cancel();
+    let _ = tcp.shutdown(std::net::Shutdown::Both);
 }
 
 async fn handle_conn_inner<A: AsyncRead + AsyncWrite + Send + Sync + 'static>(
     mut tx: Arc<Mutex<PacketSink<OwnedWriter<A>>>>,
     mut rx: PacketStream<OwnedReader<A>>,
     db: Arc<DB>,
+    conn_cancel: Option<stellarator::util::CancelToken>,
 ) -> Result<(), Error> {
     let _conn_span = tracing::info_span!("handle_conn").entered();
     let mut buf = vec![0u8; 8 * 1024 * 1024];
@@ -2031,7 +2049,10 @@ async fn handle_conn_inner<A: AsyncRead + AsyncWrite + Send + Sync + 'static>(
     loop {
         // `next_grow` lets the buffer grow past its initial 8 MiB for large
         // asset uploads; `with_max_len` above bounds that growth.
-        let pkt = rx.next_grow(buf).await?;
+        let Some(pkt) = run_until_cancelled(conn_cancel.as_ref(), rx.next_grow(buf)).await else {
+            return Ok(());
+        };
+        let pkt = pkt?;
         let req_id = pkt.req_id();
         let mut pkt_tx = PacketTx {
             req_id,
@@ -2039,7 +2060,7 @@ async fn handle_conn_inner<A: AsyncRead + AsyncWrite + Send + Sync + 'static>(
             pkt: Some(resp_pkt),
             silent,
         };
-        let result = handle_packet(&pkt, &db, &mut pkt_tx, silent).await;
+        let result = handle_packet(&pkt, &db, &mut pkt_tx, silent, conn_cancel.clone()).await;
         buf = pkt.into_buf().into_inner();
         match result {
             Ok(PacketAction::Continue) => {}
@@ -2258,6 +2279,7 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
     db: &Arc<DB>,
     tx: &mut PacketTx<A>,
     silent: bool,
+    conn_cancel: Option<stellarator::util::CancelToken>,
 ) -> Result<PacketAction, Error> {
     let _pkt_span = tracing::info_span!("handle_packet").entered();
     trace!(?pkt, "handling pkt");
@@ -2298,7 +2320,7 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
             let stream = m.parse::<Stream>()?;
             let tx = tx.tx.clone();
             let db = db.clone();
-            handle_stream(tx, stream, db, m.req_id);
+            handle_stream(tx, stream, db, m.req_id, conn_cancel);
         }
         Packet::Msg(m) if m.id == SetStreamFilter::ID => {
             let filter = m.parse::<SetStreamFilter>()?;
@@ -2462,44 +2484,34 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
             let mut tx = tx.clone();
             let db = db.clone();
             stellarator::spawn(async move {
-                let mut last_config_gen = db.db_config_gen.latest();
-                loop {
-                    let last_updated = db.last_updated.latest();
-                    // Push a fresh DbConfig whenever it changed (metadata patch
-                    // or asset write) so passive clients reload/re-mirror without
-                    // polling — asset bytes can change under an unchanged
-                    // `schematic.active` (RFD #724).
-                    let config_gen = db.db_config_gen.latest();
-                    if config_gen != last_config_gen {
-                        last_config_gen = config_gen;
-                        match tx.send_msg(&db.client_db_config()).await {
-                            Err(err) if err.is_stream_closed() => return,
-                            Err(err) => {
-                                warn!(?err, "failed to send db config");
-                                return;
-                            }
-                            _ => (),
+                let result = run_until_cancelled(conn_cancel.as_ref(), async {
+                    let mut last_config_gen = db.db_config_gen.latest();
+                    loop {
+                        let last_updated = db.last_updated.latest();
+                        // Push a fresh DbConfig whenever it changed (metadata patch
+                        // or asset write) so passive clients reload/re-mirror without
+                        // polling — asset bytes can change under an unchanged
+                        // `schematic.active` (RFD #724).
+                        let config_gen = db.db_config_gen.latest();
+                        if config_gen != last_config_gen {
+                            last_config_gen = config_gen;
+                            tx.send_msg(&db.client_db_config()).await?;
                         }
+                        tx.send_msg(&LastUpdated(last_updated)).await?;
+                        // Wake on any change (not only increase) so rolling windows
+                        // track correctly, or on a config change so the push above
+                        // fires without waiting for the next data tick.
+                        let last_seen_gen = last_config_gen;
+                        futures_lite::future::race(
+                            db.last_updated.wait_for(|time| time != last_updated),
+                            db.db_config_gen.wait_for(move |cur| cur != last_seen_gen),
+                        )
+                        .await;
                     }
-                    {
-                        match tx.send_msg(&LastUpdated(last_updated)).await {
-                            Err(err) if err.is_stream_closed() => return,
-                            Err(err) => {
-                                warn!(?err, "failed to send packet");
-                                return;
-                            }
-                            _ => (),
-                        }
-                    }
-                    // Wake on any change (not only increase) so rolling windows
-                    // track correctly, or on a config change so the push above
-                    // fires without waiting for the next data tick.
-                    let last_seen_gen = last_config_gen;
-                    futures_lite::future::race(
-                        db.last_updated.wait_for(|time| time != last_updated),
-                        db.db_config_gen.wait_for(move |cur| cur != last_seen_gen),
-                    )
-                    .await;
+                })
+                .await;
+                if let Some(result) = result {
+                    finish_stream_result(result, conn_cancel.as_ref(), "subscribe_last_updated");
                 }
             });
         }
@@ -2841,7 +2853,17 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
             let MsgStream { msg_id } = m.parse::<MsgStream>()?;
             let msg_log = db.msg_log_for_stream(msg_id)?;
             let req_id = m.req_id;
-            stellarator::spawn(handle_msg_stream(msg_id, req_id, msg_log, tx.tx.clone()));
+            let tx = tx.tx.clone();
+            stellarator::spawn(async move {
+                let result = run_until_cancelled(
+                    conn_cancel.as_ref(),
+                    handle_msg_stream(msg_id, req_id, msg_log, tx),
+                )
+                .await;
+                if let Some(result) = result {
+                    finish_stream_result(result, conn_cancel.as_ref(), "msg_stream");
+                }
+            });
         }
         Packet::Msg(m) if m.id == FixedRateMsgStream::ID => {
             let FixedRateMsgStream { msg_id, fixed_rate } = m.parse::<FixedRateMsgStream>()?;
@@ -2851,8 +2873,15 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
             {
                 let req_id = m.req_id;
                 let tx = tx.tx.clone();
-                stellarator::struc_con::stellar(move || {
-                    handle_fixed_rate_msg_stream(msg_id, req_id, msg_log, tx, stream_state)
+                stellarator::struc_con::stellar(move || async move {
+                    let result = run_until_cancelled(
+                        conn_cancel.as_ref(),
+                        handle_fixed_rate_msg_stream(msg_id, req_id, msg_log, tx, stream_state),
+                    )
+                    .await;
+                    if let Some(result) = result {
+                        finish_stream_result(result, conn_cancel.as_ref(), "fixed_rate_msg_stream");
+                    }
                 });
             }
         }
@@ -2896,13 +2925,19 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
             let vtable = db
                 .with_state(|state| state.vtable_registry.get(&id).cloned())
                 .ok_or(Error::InvalidMsgId)?;
-            stellarator::spawn(handle_vtable_stream(
-                id,
-                vtable,
-                db.clone(),
-                tx.tx.clone(),
-                m.req_id,
-            ));
+            let db = db.clone();
+            let tx = tx.tx.clone();
+            let req_id = m.req_id;
+            stellarator::spawn(async move {
+                let result = run_until_cancelled(
+                    conn_cancel.as_ref(),
+                    handle_vtable_stream(id, vtable, db, tx, req_id),
+                )
+                .await;
+                if let Some(result) = result {
+                    finish_stream_result(result, conn_cancel.as_ref(), "vtable_stream");
+                }
+            });
         }
         Packet::Msg(m) if m.id == UdpVTableStream::ID => {
             let UdpVTableStream { id, addr } = m.parse::<UdpVTableStream>()?;
@@ -2953,12 +2988,17 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
             let stream = m.parse::<TimestampedMsgStream>()?;
             let msg_log = db.msg_log_for_stream(stream.msg_id)?;
             let req_id = m.req_id;
-            stellarator::spawn(handle_timestamped_msg_stream(
-                stream.msg_id,
-                req_id,
-                msg_log,
-                tx.tx.clone(),
-            ));
+            let tx = tx.tx.clone();
+            stellarator::spawn(async move {
+                let result = run_until_cancelled(
+                    conn_cancel.as_ref(),
+                    handle_timestamped_msg_stream(stream.msg_id, req_id, msg_log, tx),
+                )
+                .await;
+                if let Some(result) = result {
+                    finish_stream_result(result, conn_cancel.as_ref(), "timestamped_msg_stream");
+                }
+            });
         }
         Packet::Msg(m) => {
             let timestamp = m.timestamp.unwrap_or_else(|| db.apply_implicit_timestamp());
@@ -3219,7 +3259,7 @@ fn handle_unicast_stream(addr: SocketAddr, stream: Stream, db: Arc<DB>) {
         socket.connect(addr);
         let (_, tx) = socket.split();
         let tx = Arc::new(Mutex::new(PacketSink::new(tx)));
-        handle_stream(tx.clone(), stream.clone(), db.clone(), 0)
+        handle_stream(tx.clone(), stream.clone(), db.clone(), 0, None)
             .await
             .unwrap();
         Ok::<_, Error>(())
@@ -3231,15 +3271,17 @@ fn handle_stream<A: AsyncWrite + 'static>(
     stream: Stream,
     db: Arc<DB>,
     req_id: RequestId,
+    conn_cancel: Option<stellarator::util::CancelToken>,
 ) -> stellarator::JoinHandle<()> {
     match stream.behavior {
         StreamBehavior::RealTime => stellarator::spawn(async move {
-            match handle_real_time_stream(tx, req_id, db).await {
-                Ok(_) => {}
-                Err(err) if err.is_stream_closed() => {}
-                Err(err) => {
-                    warn!(?err, "error streaming data");
-                }
+            let result = run_until_cancelled(
+                conn_cancel.as_ref(),
+                handle_real_time_stream(tx, req_id, db, conn_cancel.clone()),
+            )
+            .await;
+            if let Some(result) = result {
+                finish_stream_result(result, conn_cancel.as_ref(), "real_time");
             }
         }),
         StreamBehavior::FixedRate(fixed_rate) => {
@@ -3261,12 +3303,13 @@ fn handle_stream<A: AsyncWrite + 'static>(
                 stellarator::struc_con::stellar(move || run_tick_driver(driver_state));
             }
             stellarator::spawn(async move {
-                match handle_fixed_stream(tx, req_id, state, db).await {
-                    Ok(_) => {}
-                    Err(err) if err.is_stream_closed() => {}
-                    Err(err) => {
-                        warn!(?err, "error streaming data");
-                    }
+                let result = run_until_cancelled(
+                    conn_cancel.as_ref(),
+                    handle_fixed_stream(tx, req_id, state, db),
+                )
+                .await;
+                if let Some(result) = result {
+                    finish_stream_result(result, conn_cancel.as_ref(), "fixed_rate");
                 }
             })
         }
@@ -3284,8 +3327,11 @@ fn handle_stream<A: AsyncWrite + 'static>(
                     .insert(stream_id, filter.clone());
             });
             stellarator::spawn(async move {
-                let result =
-                    handle_real_time_stream_batched(tx, req_id, db.clone(), filter.clone()).await;
+                let result = run_until_cancelled(
+                    conn_cancel.as_ref(),
+                    handle_real_time_stream_batched(tx, req_id, db.clone(), filter.clone()),
+                )
+                .await;
                 db.with_state_mut(
                     |state| match state.real_time_stream_filters.get(&stream_id) {
                         Some(current) if Arc::ptr_eq(current, &filter) => {
@@ -3294,12 +3340,8 @@ fn handle_stream<A: AsyncWrite + 'static>(
                         _ => {}
                     },
                 );
-                match result {
-                    Ok(_) => {}
-                    Err(err) if err.is_stream_closed() => {}
-                    Err(err) => {
-                        warn!(?err, "error streaming data");
-                    }
+                if let Some(result) = result {
+                    finish_stream_result(result, conn_cancel.as_ref(), "real_time_batched");
                 }
             })
         }
@@ -3310,6 +3352,7 @@ async fn handle_real_time_stream<A: AsyncWrite + 'static>(
     sink: Arc<Mutex<PacketSink<A>>>,
     req_id: RequestId,
     db: Arc<DB>,
+    conn_cancel: Option<stellarator::util::CancelToken>,
 ) -> Result<(), Error> {
     let mut visited_ids = HashSet::new();
     loop {
@@ -3351,11 +3394,17 @@ async fn handle_real_time_stream<A: AsyncWrite + 'static>(
             // Spawn the data handler for this component
             let sink_clone = sink.clone();
             let component_clone = component.clone();
-            stellarator::spawn(handle_real_time_component(
-                sink_clone,
-                component_clone,
-                req_id,
-            ));
+            let component_cancel = conn_cancel.clone();
+            stellarator::spawn(async move {
+                let result = run_until_cancelled(
+                    component_cancel.as_ref(),
+                    handle_real_time_component(sink_clone, component_clone, req_id),
+                )
+                .await;
+                if let Some(result) = result {
+                    finish_stream_result(result, component_cancel.as_ref(), "real_time_component");
+                }
+            });
         }
 
         db.vtable_gen.wait().await;
@@ -3374,7 +3423,7 @@ async fn handle_real_time_component<A: AsyncWrite>(
         component.schema.size() as u16,
         timestamp(timestamp_loc, component.as_vtable_op()),
     )]);
-    let waiter = component.time_series.waiter();
+    let mut seen = component.time_series.cursor();
     let vtable_id: PacketId = fastrand::u16(..).to_le_bytes();
     {
         let pkt = VTableMsg {
@@ -3387,10 +3436,7 @@ async fn handle_real_time_component<A: AsyncWrite>(
 
     let mut table = LenPacket::table(vtable_id, 2048 - 16);
     loop {
-        let _ = waiter.wait().await;
-        let Some((&timestamp, buf)) = component.time_series.latest() else {
-            continue;
-        };
+        let (&timestamp, buf) = component.time_series.next_latest(&mut seen).await;
         table.push_aligned(timestamp);
         table.pad_for_type(prim_type);
         table.extend_from_slice(buf);
@@ -3831,73 +3877,6 @@ impl AtomicTimestampExt for AtomicCell<Timestamp> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn failed_truncate_preserves_all_components_logs_and_clock() {
-        let directory = tempfile::tempdir().unwrap();
-        let db = DB::create(directory.path().join("db")).unwrap();
-        let component_id = ComponentId::new("truncate.component");
-        db.with_state_mut(|state| {
-            state
-                .insert_component_with_start_timestamp(
-                    component_id,
-                    ComponentSchema::new(PrimType::F64, &[]),
-                    Timestamp(0),
-                    &db.path,
-                )
-                .unwrap();
-            state.components[&component_id]
-                .time_series
-                .push_buf(Timestamp(10), &42.0_f64.to_le_bytes())
-                .unwrap();
-        });
-        for id in [[71, 1], [71, 2], [71, 3]] {
-            db.push_msg(Timestamp(100), id, b"keep").unwrap();
-        }
-        // Fail on the last log, after earlier identities have been prepared.
-        let last_id = db.with_state(|state| *state.msg_logs.keys().last().unwrap());
-        let pending = db
-            .path
-            .join("msgs")
-            .join(u16::from_le_bytes(last_id).to_string())
-            .join("follow_generation.pending");
-        std::fs::create_dir(&pending).unwrap();
-        let generation = db.vtable_gen.latest();
-        let last_updated = db.last_updated.latest();
-        assert!(db.truncate().is_err());
-        assert_eq!(db.vtable_gen.latest(), generation);
-        assert_eq!(db.last_updated.latest(), last_updated);
-        db.with_state(|state| {
-            let (timestamp, value) = state.components[&component_id]
-                .time_series
-                .latest()
-                .unwrap();
-            assert_eq!(*timestamp, Timestamp(10));
-            assert_eq!(value, &42.0_f64.to_le_bytes());
-            for log in state.msg_logs.values() {
-                assert_eq!(log.get_index(0).unwrap().1.as_ref(), b"keep");
-            }
-        });
-
-        std::fs::remove_dir(pending).unwrap();
-        db.truncate().unwrap();
-        assert_eq!(db.last_updated.latest(), Timestamp(i64::MIN));
-        assert_eq!(db.vtable_gen.latest(), generation + 1);
-        db.with_state(|state| {
-            assert!(
-                state.components[&component_id]
-                    .time_series
-                    .latest()
-                    .is_none()
-            );
-            assert!(
-                state
-                    .msg_logs
-                    .values()
-                    .all(|log| log.timestamps().is_empty())
-            );
-        });
-    }
-
     fn stream_layout_component(
         path: &Path,
         name: &str,
@@ -4061,7 +4040,8 @@ mod tests {
             let layout = DBVisitor::snapshot(components.clone());
             let advertised = layout.vtable().unwrap();
             for index in [0, 2, 4] {
-                components[index].time_series.truncate();
+                components[index].time_series.index().truncate();
+                components[index].time_series.data().truncate();
             }
             // Caching must compare frozen membership too: re-reading both
             // snapshots' current emptiness would incorrectly call this equal.
@@ -4457,6 +4437,156 @@ mod tests {
         assert!(
             delivered,
             "the message pushed during the first send never arrived"
+        );
+    }
+
+    /// Pushes `second_value` onto `series` while the first table packet is being written.
+    struct PushSeriesDuringFirstTableWrite {
+        series: TimeSeries,
+        second_ts: Timestamp,
+        second_value: [u8; 8],
+        writes: std::sync::atomic::AtomicUsize,
+        written: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl AsyncWrite for PushSeriesDuringFirstTableWrite {
+        async fn write<B: stellarator::buf::IoBuf>(
+            &self,
+            buf: B,
+        ) -> stellarator::BufResult<usize, B> {
+            let bytes = stellarator::buf::deref(&buf).to_vec();
+            let write_idx = self.writes.fetch_add(1, atomic::Ordering::SeqCst);
+            // Write 0 is the initial VTableMsg; write 1 is the first table sample.
+            if write_idx == 1 {
+                self.series
+                    .push_buf(self.second_ts, &self.second_value)
+                    .unwrap();
+            }
+            self.written.lock().unwrap().push(bytes);
+            (Ok(buf.init_len()), buf)
+        }
+    }
+
+    #[stellarator::test]
+    async fn vtable_stream_sends_a_push_made_during_a_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+        let component_id = ComponentId::new("imu.sample");
+        db.with_state_mut(|state| {
+            state
+                .insert_component(
+                    component_id,
+                    ComponentSchema::new(PrimType::U64, &[]),
+                    &db.path,
+                )
+                .unwrap();
+        });
+        let series = db.with_state(|state| state.components[&component_id].time_series.clone());
+        let first_val = 0x1111_2222_3333_4444u64.to_le_bytes();
+        let second_val = 0x5555_6666_7777_8888u64.to_le_bytes();
+        let vtable_id = [0x12, 0x34];
+        let vtable_def = vtable([raw_field(
+            0,
+            8,
+            impeller::vtable::builder::schema(
+                PrimType::U64,
+                &[],
+                impeller::vtable::builder::component("imu.sample"),
+            ),
+        )]);
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tx = Arc::new(Mutex::new(PacketSink::new(
+            PushSeriesDuringFirstTableWrite {
+                series: series.clone(),
+                second_ts: Timestamp(2000),
+                second_value: second_val,
+                writes: std::sync::atomic::AtomicUsize::new(0),
+                written: written.clone(),
+            },
+        )));
+
+        let stream = handle_vtable_stream(vtable_id, vtable_def, db.clone(), tx, 0);
+        let delivered = async {
+            stellarator::sleep(Duration::from_millis(20)).await;
+            series.push_buf(Timestamp(1000), &first_val).unwrap();
+            for _ in 0..100 {
+                if written
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|pkt| pkt.ends_with(&second_val))
+                {
+                    return true;
+                }
+                stellarator::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let stream = async {
+            let _ = stream.await;
+            false
+        };
+        let delivered = futures_lite::future::race(stream, delivered).await;
+        assert!(
+            delivered,
+            "the sample pushed during the first VTableStream send never arrived"
+        );
+    }
+
+    #[stellarator::test]
+    async fn real_time_component_sends_a_push_made_during_a_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+        let component_id = ComponentId::new("imu.single");
+        db.with_state_mut(|state| {
+            state
+                .insert_component(
+                    component_id,
+                    ComponentSchema::new(PrimType::U64, &[]),
+                    &db.path,
+                )
+                .unwrap();
+        });
+        let component = db.with_state(|state| state.components[&component_id].clone());
+        let series = component.time_series.clone();
+        let first_val = 0xaaaa_bbbb_cccc_ddddu64.to_le_bytes();
+        let second_val = 0x9999_8888_7777_6666u64.to_le_bytes();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tx = Arc::new(Mutex::new(PacketSink::new(
+            PushSeriesDuringFirstTableWrite {
+                series: series.clone(),
+                second_ts: Timestamp(2000),
+                second_value: second_val,
+                writes: std::sync::atomic::AtomicUsize::new(0),
+                written: written.clone(),
+            },
+        )));
+
+        let stream = handle_real_time_component(tx, component, 0);
+        let delivered = async {
+            stellarator::sleep(Duration::from_millis(20)).await;
+            series.push_buf(Timestamp(1000), &first_val).unwrap();
+            for _ in 0..100 {
+                if written
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|pkt| pkt.ends_with(&second_val))
+                {
+                    return true;
+                }
+                stellarator::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let stream = async {
+            let _ = stream.await;
+            false
+        };
+        let delivered = futures_lite::future::race(stream, delivered).await;
+        assert!(
+            delivered,
+            "the sample pushed during the first RealTime component send never arrived"
         );
     }
 
@@ -5010,5 +5140,179 @@ mod tests {
         assert_eq!(open(), "");
         std::fs::write(path.join(entity.to_string()).join("index"), []).unwrap();
         assert!(open().contains("Skipping component without schema"));
+    }
+
+    #[stellarator::test]
+    async fn stalled_real_time_batched_client_closes_connection_on_write_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+        let component_id = ComponentId::new("blob.payload");
+        let payload_len = 64 * 1024;
+        db.with_state_mut(|state| {
+            state
+                .insert_component(
+                    component_id,
+                    ComponentSchema::new(PrimType::U8, &[payload_len]),
+                    &db.path,
+                )
+                .unwrap();
+        });
+        let sample = vec![0x5au8; payload_len];
+        let push_sample = |ts: i64| {
+            db.with_state(|state| {
+                state.components[&component_id]
+                    .time_series
+                    .push_buf(Timestamp(ts), &sample)
+                    .unwrap();
+            });
+            db.last_updated.update_max(Timestamp(ts));
+        };
+        push_sample(1);
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_db = db.clone();
+        let server = stellarator::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_conn(stream, server_db).await;
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (client_rx, client_tx) = client.split();
+        let client_tx = PacketSink::new(client_tx);
+        let stream_id = 42;
+        client_tx
+            .send(
+                Stream {
+                    behavior: StreamBehavior::RealTimeBatched,
+                    id: stream_id,
+                }
+                .into_len_packet(),
+            )
+            .await
+            .0
+            .unwrap();
+        client_tx
+            .send(SubscribeLastUpdated.into_len_packet())
+            .await
+            .0
+            .unwrap();
+
+        // Wait for the server to register the batched stream filter, then stop reading
+        // on the client socket while continuously writing large samples.
+        for _ in 0..100 {
+            if db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)) {
+                break;
+            }
+            stellarator::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)));
+
+        let stop_writing = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop_writing.clone();
+        let writer_db = db.clone();
+        let writer = stellarator::spawn(async move {
+            let payload = vec![0x5au8; payload_len];
+            let mut ts = 2i64;
+            while !stop_flag.load(atomic::Ordering::Acquire) {
+                writer_db.with_state(|state| {
+                    state.components[&component_id]
+                        .time_series
+                        .push_buf(Timestamp(ts), &payload)
+                        .unwrap();
+                });
+                writer_db.last_updated.update_max(Timestamp(ts));
+                ts += 1;
+                stellarator::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        enum Outcome {
+            Closed,
+            TimedOut,
+        }
+        let outcome = futures_lite::future::race(
+            async {
+                server.await.unwrap();
+                Outcome::Closed
+            },
+            async {
+                stellarator::sleep(TX_WRITE_TIMEOUT + Duration::from_secs(5)).await;
+                Outcome::TimedOut
+            },
+        )
+        .await;
+        stop_writing.store(true, atomic::Ordering::Release);
+        writer.await.unwrap();
+
+        assert!(
+            matches!(outcome, Outcome::Closed),
+            "handle_conn did not close connection after real-time stream WriteTimeout"
+        );
+        // Yield briefly so the cancelled stream task finishes removing its filter.
+        for _ in 0..50 {
+            if !db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)) {
+                break;
+            }
+            stellarator::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)),
+            "stream filter leaked after WriteTimeout teardown"
+        );
+        // Keep client socket alive until after the server tears down the connection.
+        drop((client_rx, client_tx));
+    }
+
+    #[stellarator::test]
+    async fn disconnecting_idle_real_time_batched_client_cleans_up_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_db = db.clone();
+        let server = stellarator::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_conn(stream, server_db).await;
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (_client_rx, client_tx) = client.split();
+        let client_tx = PacketSink::new(client_tx);
+        let stream_id = 77;
+        client_tx
+            .send(
+                Stream {
+                    behavior: StreamBehavior::RealTimeBatched,
+                    id: stream_id,
+                }
+                .into_len_packet(),
+            )
+            .await
+            .0
+            .unwrap();
+
+        for _ in 0..100 {
+            if db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)) {
+                break;
+            }
+            stellarator::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)));
+
+        // Close the client socket while the DB receives zero further writes.
+        drop((_client_rx, client_tx));
+        server.await.unwrap();
+
+        for _ in 0..50 {
+            if !db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)) {
+                break;
+            }
+            stellarator::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)),
+            "idle RealTimeBatched stream filter was not cleaned up on disconnect"
+        );
     }
 }

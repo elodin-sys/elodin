@@ -46,7 +46,6 @@ def callback(tick: int, ctx: el.StepContext):
         reads=["drone.accel", "drone.gyro"],
         writes={"drone.motor_cmd": motor_array},
     )
-    ctx.truncate()                                   # Clear all data, reset tick to 0
     ctx.stop_recipes()                               # Gracefully stop s10 processes
 ```
 

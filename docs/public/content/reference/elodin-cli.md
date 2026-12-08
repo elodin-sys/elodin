@@ -33,7 +33,6 @@ This document contains the help content for the Elodin command-line programs.
 * [`elodin-db merge`↴](#elodin-db-merge)
 * [`elodin-db prune`↴](#elodin-db-prune)
 * [`elodin-db compact`↴](#elodin-db-compact)
-* [`elodin-db truncate`↴](#elodin-db-truncate)
 * [`elodin-db time-align`↴](#elodin-db-time-align)
 * [`elodin-db time-shift`↴](#elodin-db-time-shift)
 * [`elodin-db drop`↴](#elodin-db-drop)
@@ -775,48 +774,6 @@ elodin-db compact --dry-run ./my-database
 
 # Truncate preallocated files to their real size
 elodin-db compact ./my-database
-```
-
-
-## `elodin-db truncate`
-
-Clear all data from a database while preserving component schemas and metadata. This effectively resets the database to an empty state, ready for fresh data collection.
-
-**Usage:** `elodin-db truncate [OPTIONS] <PATH>`
-
-###### **Arguments**
-
-* `<PATH>` — Path to the database directory
-
-###### **Options**
-
-* `--dry-run` — Show what would be truncated without modifying the database
-
-* `-y`, `--yes` — Skip the confirmation prompt
-
-###### **What is Preserved**
-
-When truncating a database, the following are preserved:
-- Component schemas (data type definitions)
-- Component metadata (names, IDs)
-- Message log metadata
-
-###### **What is Removed**
-
-- All time-series data entries
-- All message log entries
-
-###### **Example**
-
-```bash
-# Preview what would be truncated
-elodin-db truncate --dry-run ./my-database
-
-# Truncate all data (requires confirmation)
-elodin-db truncate ./my-database
-
-# Truncate without confirmation prompt
-elodin-db truncate -y ./my-database
 ```
 
 
