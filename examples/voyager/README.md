@@ -122,3 +122,35 @@ python chapter2.py run
 
 The remaining error against SPICE, about 1 km, comes from the model
 (only the Sun and Jupiter), not the integration.
+
+## Mission demo
+
+The mission demo starts each probe at its first SPICE state after launch. It
+integrates through Jupiter and Saturn for both probes, and through Uranus and
+Neptune for Voyager 2. The gravity model includes moons and planet shape.
+
+With the Elodin Python environment active, run from `examples/voyager`:
+
+```bash
+uv pip install spiceypy matplotlib
+bash download_spice_data.sh --mission
+python mission_demo.py
+```
+
+The kernels take about 2 GB. Use `--kernels /path/to/kernels` to reuse a download
+or `--probe 2` to run just Voyager 2.
+
+The script writes `voyager-demo/voyager-flybys.png` with the incoming and outgoing
+tracks overlaid on SPICE. `voyager-demo/voyager-mission.json` reports position and
+heading errors for three cases with the same gravity model.
+
+- **Gravity only** runs from Earth departure.
+- **Maneuver replay** also applies burns estimated from local SPICE velocity
+  changes after subtracting gravity.
+- **Cruise fit** adds two synthetic velocity corrections per cruise, fitted to
+  SPICE tracking through 30 days before the encounter. The position carries
+  forward through each correction. Individual maneuver estimates can also use
+  SPICE velocities after the cutoff.
+
+The close passes depend on the cruise fit. With maneuver replay alone, the
+probes are still millions of kilometers off at the time of the Saturn flybys.
