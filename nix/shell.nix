@@ -1,5 +1,4 @@
 {
-  config,
   pkgs,
   rustToolchain,
   ...
@@ -71,7 +70,6 @@ with pkgs; let
         gst_all_1.gst-plugins-good
         gst_all_1.gst-plugins-bad # For h264parse and hardware encoders
         gst_all_1.gst-plugins-ugly # For portable x264 H.264 encoding
-        config.packages.elodinsink # GStreamer plugin for Elodin-DB video streaming
         flip-link
 
         # Python tools
@@ -143,11 +141,10 @@ with pkgs; let
     # the surplus so Python can import the extension without ENOMEM.
     GLIBC_TUNABLES = "glibc.rtld.optional_static_tls=16384";
 
-    # GStreamer + elodinsink for video-stream and capture. Example scripts
-    # inherit this; do not prepend cargo `target/` (see makeGstPluginPath).
+    # GStreamer plugins for video-stream and capture. `just install elodinsink`
+    # stages libgstelodin into the shell's own lib/gstreamer-1.0 dir below.
     GST_PLUGIN_PATH = common.makeGstPluginPath {
       inherit pkgs;
-      extra = [config.packages.elodinsink];
     };
 
     LLDB_DEBUGSERVER_PATH = lib.optionalString pkgs.stdenv.isDarwin "/Applications/Xcode.app/Contents/SharedFrameworks/LLDB.framework/Versions/A/Resources/debugserver";
@@ -190,6 +187,11 @@ with pkgs; let
       shell_dir="$ELODIN_ROOT/target/shells/$ELODIN_SHELL_ID"
       export ELODIN_SHELL_BIN="$shell_dir/bin"
       mkdir -p "$ELODIN_SHELL_BIN"
+      # Isolated plugin dir for `just install elodinsink` (never point GST_PLUGIN_PATH at target/).
+      if [ -n "''${GST_PLUGIN_PATH:-}" ]; then
+        mkdir -p "$shell_dir/lib/gstreamer-1.0"
+        export GST_PLUGIN_PATH="$shell_dir/lib/gstreamer-1.0:$GST_PLUGIN_PATH"
+      fi
       if [ -n "$shell_is_collectable" ]; then
         touch "$shell_dir/garbage-collectable"
       else
@@ -311,10 +313,9 @@ with pkgs; let
 in {
   # Unified shell that combines all development environments
   elodin = mkShell (shellAttrs // linuxShellAttrs);
-  # Browser builds need neither Cesium Native nor the native GStreamer plugin.
+  # Browser builds need neither Cesium Native nor GStreamer plugins.
   web = mkShell (
     builtins.removeAttrs shellAttrs ["CESIUM_NATIVE_DIR" "GST_PLUGIN_PATH"]
     // linuxShellAttrs
-    // {buildInputs = lib.remove config.packages.elodinsink shellAttrs.buildInputs;}
   );
 }

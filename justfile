@@ -150,6 +150,16 @@ install target="all":
     db)
       just _install-bin elodin-db "$ELODIN_SHELL_BIN"
       ;;
+    elodinsink)
+      cargo build --release -p gst-elodin-plugin
+      case "$(uname -s)" in
+        Darwin) ext=dylib ;;
+        *) ext=so ;;
+      esac
+      dest="$(dirname "$ELODIN_SHELL_BIN")/lib/gstreamer-1.0"
+      mkdir -p "$dest"
+      install -m 755 "${CARGO_TARGET_DIR:-target}/release/libgstelodin.$ext" "$dest/"
+      ;;
     tracy)
       if [ "$(uname -s)" = "Darwin" ]; then
         echo "error: Tracy profiling is only supported on Linux." >&2
@@ -174,9 +184,10 @@ install target="all":
       just install py
       just install editor
       just install db
+      just install elodinsink
       ;;
     *)
-      echo "usage: just install [py|editor|db|tracy|web|all]" >&2
+      echo "usage: just install [py|editor|db|elodinsink|tracy|web|all]" >&2
       exit 1;;
   esac
 

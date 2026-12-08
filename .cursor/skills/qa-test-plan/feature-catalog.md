@@ -11,7 +11,7 @@
 - **Nix development shell (`nix develop`)** — Reproducible unified dev environment (Rust, Python, C/C++, GStreamer, docs tooling, git-lfs) used for all development; also `nix develop .#run` (run-focused shell) and one-off `nix develop --command ...` invocations.
 - **Determinate Systems Nix install** — Recommended Nix installation path for dev machines and Aleph development.
 - **Elodin S3 binary cache** — `elodin-nix-cache.s3.us-west-2.amazonaws.com` substituter with `trusted-users` configuration to speed up builds; misconfiguration produces the documented "ignoring untrusted substituter" FAQ symptom.
-- **Just task runner** — `just install [py|editor|db|tracy|all]` builds and installs the Python SDK wheel (uv + maturin 1.12.6), `elodin` editor binary, and `elodin-db` binary into `$ELODIN_SHELL_BIN`; `just install tracy` builds all with Tracy profiling enabled (Linux only).
+- **Just task runner** — `just install [py|editor|db|elodinsink|tracy|web|all]` builds and installs the Python SDK wheel (uv + maturin 1.12.6), `elodin` editor binary, `elodin-db` binary into `$ELODIN_SHELL_BIN`, and the `elodinsink` GStreamer plugin into the shell's `lib/gstreamer-1.0` directory; `just install tracy` builds all with Tracy profiling enabled (Linux only).
 - **uv-based Python management** — All Python work uses `uv` inside the Nix shell; `just install py` installs into the nix-shell venv (Python 3.13).
 - **git-lfs assets** — Large binary assets (GLBs, terrain) are LFS-tracked; `git lfs install` required at clone time.
 - **Manual (non-Nix) setups** — Documented but discouraged alternatives: macOS via Homebrew (gstreamer, gfortran, openblas, uv, rust) and Ubuntu via apt (just, git-lfs, libasound2-dev, cmake, gfortran, patchelf), followed by `uvx maturin develop` and `cargo build`.
@@ -200,7 +200,7 @@
 
 ## 17. Video Streaming & Decoding
 
-- **`elodinsink` GStreamer element** — Streams Annex-B H.264 NAL units to the DB (`db-address`, `msg-name`/`msg-id`); keyframe guidance (~12-frame interval, SPS/PPS with every IDR via `h264parse config-interval=-1`); documented pipelines: `videotestsrc`, file playback, V4L2 webcams (JPEG/raw + `nvv4l2h264enc`), macOS `avfvideosrc ! vtenc_h264_hw`, GenICam via `aravissrc`; `GST_PLUGIN_PATH` is set by `nix develop` / `nix develop .#run` (and the Aleph `elodinsink` module).
+- **`elodinsink` GStreamer element** — Streams Annex-B H.264 NAL units to the DB (`db-address`, `msg-name`/`msg-id`); keyframe guidance (~12-frame interval, SPS/PPS with every IDR via `h264parse config-interval=-1`); documented pipelines: `videotestsrc`, file playback, V4L2 webcams (JPEG/raw + `nvv4l2h264enc`), macOS `avfvideosrc ! vtenc_h264_hw`, GenICam via `aravissrc`; `GST_PLUGIN_PATH` is set by `nix develop` (with `elodinsink` installed via `just install` / `just install elodinsink`), `nix develop .#run` (packaged `elodinsink`), and the Aleph `elodinsink` module.
 - **OBS ingestion** — SRT listener pipeline (port 9000, OBS in caller mode; recommended H.264 CBR settings) or obs-gstreamer direct-to-elodinsink; H.264 only (no HEVC).
 - **RTSP ingestion** — `rtsp-streamer` standalone Rust producer (`RTSP_URL`, auto-reconnect, Nix-packaged).
 - **File streaming** — `video-streamer` FFmpeg utility re-encodes files to AV1 OBUs into the DB (bitrate/keyframe/speed-preset options); ffmpeg-based live-or-preserved timestamp modes.

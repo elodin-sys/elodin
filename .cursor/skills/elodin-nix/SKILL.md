@@ -32,7 +32,7 @@ Each `nix develop` is self-contained so parallel worktrees and agent shells do n
   ELODIN_SHELL_ID=XXX nix develop
   ```
 - **`ELODIN_SHELL_BIN`** is `<worktree>/target/shells/$ELODIN_SHELL_ID/bin`. Automatically named numeric shells contain a `garbage-collectable` marker and are pruned after their process dies. Explicitly named shells are retained.
-- **`just install`** builds `elodin` / `elodin-db` into `$ELODIN_SHELL_BIN` (this shell only).
+- **`just install`** builds `elodin` / `elodin-db` into `$ELODIN_SHELL_BIN` and the `elodinsink` GStreamer plugin into `<worktree>/target/shells/$ELODIN_SHELL_ID/lib/gstreamer-1.0` (prepended to `GST_PLUGIN_PATH`, this shell only; `just install elodinsink` builds only the plugin).
 - **`ELODIN_SHELL`** defaults to `auto`, which walks parent processes for `zsh` or `bash` (`nix develop` overwrites `$SHELL` with bash). If none is found, bash is used. `ELODIN_SHELL=zsh` / `ELODIN_SHELL=bash` override. zsh sets `SHELL` to nix zsh and writes a wrapper `ZDOTDIR` `.zshrc` that sources `~/.zshrc` then re-prepends the nix PATH; bash stays in the hook environment (no exec). Both define `zar='gtar --zstd --sparse'`.
 
 ## Nix Installation
