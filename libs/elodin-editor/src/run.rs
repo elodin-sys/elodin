@@ -172,7 +172,10 @@ pub async fn run_recipe_at_with_execution(
                 .is_some_and(|retry| !retry.exists() && std::fs::write(retry, []).is_ok());
         if !relaunch {
             // A recipe of a stale plan can fail before the sim gets to check it.
-            if result.is_err() && sim_path.is_some() {
+            let sim_failed = result.as_ref().is_err_and(|err| {
+                matches!(err.downcast_ref(), Some(s10::Error::SimBuildFailed(_)))
+            });
+            if result.is_err() && !sim_failed && sim_path.is_some() {
                 let _ = std::fs::remove_file(&path);
             }
             break result;
