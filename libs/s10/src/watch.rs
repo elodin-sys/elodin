@@ -83,6 +83,7 @@ where
                     {
                         return Ok(());
                     }
+                    Some(Ok(Err(Error::Replan))) => return Err(Error::Replan),
                     Some(Ok(result)) => {
                         if let Err(err) = result {
                             error!(?err, "error running watched process");
@@ -306,5 +307,22 @@ mod tests {
             .expect("watch did not exit after cancel")
             .expect("watch task panicked");
         assert!(result.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replan_leaves_the_watch_loop() {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            watch(
+                Duration::from_millis(50),
+                |_| async { Err(Error::Replan) },
+                CancelToken::new(),
+                std::iter::empty(),
+                WatchExitPolicy::ReturnOnSuccess,
+            ),
+        )
+        .await
+        .expect("watch waited for a change instead of returning the replan");
+        assert!(matches!(result, Err(Error::Replan)));
     }
 }

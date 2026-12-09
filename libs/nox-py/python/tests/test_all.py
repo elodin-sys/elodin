@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import types
 import typing as ty
 from dataclasses import dataclass
 
@@ -544,6 +545,57 @@ def test_systems_carry_their_names_into_compiled_code(tmp_path):
     subprocess.run([sys.executable, str(script)], env=env, check=True, capture_output=True)
     mlir = (tmp_path / "debug" / "stablehlo.mlir").read_text()
     assert "@__main__.drift" in mlir and "@custom" in mlir
+
+
+def test_sim_launched_under_a_stale_plan_rewrites_it_and_exits(tmp_path):
+    script = tmp_path / "sidecar.py"
+    script.write_text(
+        textwrap.dedent(
+            """\
+            import elodin as el
+
+            world = el.World()
+            world.spawn(el.Body(), name="body")
+            world.recipe(el.s10.PyRecipe.process(name="sidecar", cmd="true"))
+            world.run(el.six_dof())
+            """
+        )
+    )
+    plan = tmp_path / "plan.toml"
+    env = {**os.environ, "ELODIN_PLAN": str(plan)}
+    launch = [sys.executable, str(script), "run", "127.0.0.1:0", "--no-s10"]
+    assert subprocess.run(launch, env=env, capture_output=True).returncode == 75
+    assert "sidecar" in plan.read_text()
+
+
+def test_lowering_is_reused_until_a_source_or_a_read_file_changes(monkeypatch, tmp_path):
+    from elodin import stablehlo
+
+    source = tmp_path / "probe.py"
+    source.write_text("SCALE = 2.0\n")
+    data = tmp_path / "table.txt"
+    data.write_text("1.0\n")
+    data.read_text()
+    monkeypatch.setitem(sys.modules, "probe", types.SimpleNamespace(__file__=str(source)))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    lowerings = []
+    lower = stablehlo.lower_to_stablehlo
+    monkeypatch.setattr(
+        stablehlo, "lower_to_stablehlo", lambda *args: lowerings.append(args) or lower(*args)
+    )
+    args = (lambda x: x * 2.0, [np.zeros(3)])
+
+    first = stablehlo.lower_system_to_stablehlo(*args)
+    assert stablehlo.lower_system_to_stablehlo(*args) == first
+    assert len(lowerings) == 1
+
+    source.write_text("SCALE = 3.0\n")
+    stablehlo.lower_system_to_stablehlo(*args)
+    assert len(lowerings) == 2
+
+    data.write_text("10.0\n")
+    stablehlo.lower_system_to_stablehlo(*args)
+    assert len(lowerings) == 3
 
 
 def test_typed_recording_rejects_conflicting_metadata():

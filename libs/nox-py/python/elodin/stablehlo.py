@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import sys
+from pathlib import Path
 from typing import Any
 
 
@@ -34,6 +37,87 @@ def lower_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
             json.dump({"inputs": input_summaries}, handle, indent=2)
         print(f"[elodin-cranelift] dumped StableHLO to {debug_dir}", file=__import__("sys").stderr)
 
+    return stablehlo_mlir
+
+
+def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
+    """`lower_to_stablehlo` for a simulation's systems, reusing the previous launch's text.
+
+    The text is reused while the loaded modules, the files the script opened for reading, the
+    environment and the input shapes are unchanged. Files read by native code and values that
+    differ per launch without passing through those, such as unseeded randomness, are not
+    tracked. `ELODIN_LOWER_CACHE=0` turns reuse off; `verify` lowers anyway and fails on a
+    difference.
+    """
+    mode = os.environ.get("ELODIN_LOWER_CACHE") or "1"
+    if mode == "0":
+        return lower_to_stablehlo(func, input_arrays)
+
+    import elodin
+    import jax
+
+    # Lowering sets JAX_ENABLE_X64 itself, so neither variable can change the text.
+    untracked = ("ELODIN_LOWER_CACHE", "JAX_ENABLE_X64")
+    modules = {
+        file
+        for module in list(sys.modules.values())
+        if isinstance(file := getattr(module, "__file__", None), str) and os.path.exists(file)
+    }
+    sources = sorted(
+        file
+        for file in modules
+        if file.endswith(".py") and "/site-packages/" not in file and "/dist-packages/" not in file
+    )
+    # Cache entries are read during the run itself, and pseudo-files change every launch.
+    skipped = tuple(
+        os.path.join(directory, "")
+        for directory in (elodin._get_cache_dir(), jax.config.jax_compilation_cache_dir)
+        if directory
+    ) + ("/proc/", "/sys/", "/dev/")
+    read = {
+        file
+        for file in list(elodin._world_inputs)
+        if not file.endswith((".py", ".pyc")) and not file.startswith(skipped)
+    }
+    stamps = []
+    for file in sorted((modules - set(sources)) | read):
+        try:
+            stat = os.stat(file)
+        except OSError:
+            continue
+        stamps.append((file, stat.st_size, stat.st_mtime_ns))
+    digest = hashlib.sha256()
+    for part in (
+        sorted(item for item in os.environ.items() if item[0] not in untracked),
+        [(array.shape, str(array.dtype)) for array in input_arrays],
+        sources,
+        stamps,
+    ):
+        digest.update(repr(part).encode())
+    for source in sources:
+        with open(source, "rb") as handle:
+            digest.update(handle.read())
+    key = digest.hexdigest()
+
+    entry = hashlib.sha256(os.path.abspath(sys.argv[0]).encode()).hexdigest()[:16]
+    slot = Path(elodin._get_cache_dir(), "stablehlo", entry)
+    try:
+        cached_key, _, cached = slot.read_text().partition("\n")
+    except OSError:
+        cached_key, cached = "", ""
+    if cached_key == key and mode != "verify":
+        print("[elodin-cranelift] reusing the previous launch's StableHLO", file=sys.stderr)
+        return cached
+
+    stablehlo_mlir = lower_to_stablehlo(func, input_arrays)
+    if cached_key == key and cached != stablehlo_mlir:
+        raise RuntimeError(
+            "ELODIN_LOWER_CACHE=verify: a fresh lowering differs from the cached one"
+        )
+    slot.parent.mkdir(parents=True, exist_ok=True)
+    scratch = slot.with_suffix(f".{os.getpid()}")
+    scratch.write_text(f"{key}\n{stablehlo_mlir}")
+    os.replace(scratch, slot)
     return stablehlo_mlir
 
 

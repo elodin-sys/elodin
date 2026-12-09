@@ -55,6 +55,13 @@ fn default_addr() -> SocketAddr {
     SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 2240)
 }
 
+/// Path of the plan a sim was launched under. A sim whose own recipes differ writes them there
+/// and exits with `REPLAN_EXIT_CODE`.
+pub const PLAN_ENV: &str = "ELODIN_PLAN";
+/// Set on the relaunch after a replan, where the sim runs whatever its recipes are.
+pub const PLAN_RETRY_ENV: &str = "ELODIN_PLAN_RETRY";
+pub const REPLAN_EXIT_CODE: i32 = 75;
+
 #[cfg(target_os = "linux")]
 fn collect_process_tree(root_pid: nix::unistd::Pid) -> Vec<nix::unistd::Pid> {
     let mut stack = vec![root_pid];
@@ -237,10 +244,10 @@ impl SimRecipe {
                     };
                     crate::recipe::append_log_line(log_path, "sim", &line).await?;
                 }
-                if !status.success() {
-                    Err(Error::SimBuildFailed(status.code()))
-                } else {
-                    Ok(())
+                match status.code() {
+                    Some(0) => Ok(()),
+                    Some(REPLAN_EXIT_CODE) => Err(Error::Replan),
+                    code => Err(Error::SimBuildFailed(code)),
                 }
             }
         }

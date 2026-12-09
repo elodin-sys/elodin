@@ -25,7 +25,7 @@ use impeller_kdl::FromKdl;
 use impeller_wkt::{BloomConfig, ComponentMetadata, EntityMetadata, EnvironmentConfig, Schematic};
 use miette::miette;
 use numpy::{PyArray, PyArrayMethods, ndarray::IntoDimension};
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PySystemExit, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::{
     IntoPyObjectExt, Py, PyAny,
@@ -287,6 +287,35 @@ impl WorldBuilder {
             refs: vec![],
             recipes,
         })
+    }
+
+    /// The launcher started this sim from the plan at `plan`, or alone when there is none. A
+    /// world whose recipes differ writes its own plan there and exits for a relaunch.
+    fn check_plan(
+        &mut self,
+        plan: &Path,
+        sim: &Path,
+        addr: SocketAddr,
+        optimize: bool,
+    ) -> Result<(), Error> {
+        let sim = std::fs::canonicalize(sim).unwrap_or_else(|_| sim.to_path_buf());
+        let recipe = self.sim_recipe(sim, addr, optimize);
+        let mine = toml::to_string_pretty(&recipe)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let matches = match std::fs::read_to_string(plan) {
+            Ok(launched) => launched.parse::<toml::Table>().ok() == mine.parse().ok(),
+            Err(_) => matches!(&recipe, ::s10::Recipe::Group(group) if group.recipes.len() == 1),
+        };
+        if matches {
+            return Ok(());
+        }
+        if std::env::var_os(::s10::PLAN_RETRY_ENV).is_some() {
+            // Recipes that differ on every launch: stop launching this sim from a saved plan.
+            let _ = std::fs::remove_file(plan);
+            return Ok(());
+        }
+        std::fs::write(plan, mine)?;
+        Err(PySystemExit::new_err(::s10::REPLAN_EXIT_CODE).into())
     }
 }
 
@@ -1035,6 +1064,9 @@ impl WorldBuilder {
                 liveness_port,
                 optimize: _,
             } => {
+                if let Some(plan) = std::env::var_os(::s10::PLAN_ENV) {
+                    self.check_plan(Path::new(&plan), &path, addr, optimize)?;
+                }
                 // Safety: set before the sim runtime thread starts; used only by this process's
                 // final `ELODIN_SIM_SUMMARY_JSON` emission.
                 unsafe {
@@ -1054,6 +1086,7 @@ impl WorldBuilder {
                     backend,
                     workers,
                     timing.unwrap_or_default(),
+                    true,
                 )?;
                 if pre_commit.is_some() {
                     self.reject_shared_writes(&exec)?;
@@ -1471,6 +1504,7 @@ impl WorldBuilder {
                         backend,
                         workers,
                         Timing::Summary,
+                        false,
                     )?;
 
                     let build_time_ms = exec.profiler_mut().build.mean();
@@ -2007,6 +2041,7 @@ impl WorldBuilder {
             backend,
             workers,
             timing.unwrap_or_default(),
+            false,
         )?;
         let db_path = match db_path {
             Some(p) => PathBuf::from(p),
@@ -2378,6 +2413,7 @@ impl WorldBuilder {
         backend: &str,
         workers: usize,
         timing: Timing,
+        reuse_lowering: bool,
     ) -> Result<WorldExec, Error> {
         let (engine, _device, jax_gpu) = parse_backend_config(backend)?;
         let mut start = time::Instant::now();
@@ -2406,8 +2442,12 @@ impl WorldBuilder {
                 Ok(WorldExec::Jax(Box::new(exec)))
             }
             BackendEngine::Cranelift => {
-                let tick_exec =
-                    crate::cranelift_compile::compile_cranelift_module(py, &compiled_sys, &world)?;
+                let tick_exec = crate::cranelift_compile::compile_cranelift_module(
+                    py,
+                    &compiled_sys,
+                    &world,
+                    reuse_lowering,
+                )?;
                 let mut exec = crate::cranelift_exec::CraneliftWorldExec::new(world, tick_exec);
                 exec.profiler.build.observe(&mut start);
                 Ok(WorldExec::Cranelift(Box::new(exec)))

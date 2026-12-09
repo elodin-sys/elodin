@@ -1,9 +1,12 @@
 #[cfg(not(target_os = "windows"))]
 use bevy::prelude::*;
 #[cfg(not(target_os = "windows"))]
+use bevy::tasks::futures_lite::future;
+#[cfg(not(target_os = "windows"))]
 use miette::{Context, IntoDiagnostic, miette};
 #[cfg(not(target_os = "windows"))]
 use std::{
+    hash::{Hash, Hasher},
     net::{Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
 };
@@ -82,29 +85,15 @@ pub async fn run_recipe_at_with_execution(
         path.clone()
     };
 
-    // If python file, generate s10.toml
-    if path.extension().and_then(|ext| ext.to_str()) == Some("py") {
-        let date_time = hifitime::Epoch::now().unwrap().to_string();
-        let out_dir = cache_dir.join(date_time);
-        std::fs::create_dir_all(&out_dir).into_diagnostic()?;
-        let output = s10::python_command()?
-            .env(
-                "ELODIN_TERRAIN_OFFLINE",
-                if terrain_offline { "1" } else { "0" },
-            )
-            .arg(path.clone())
-            .arg("plan")
-            .arg(&out_dir)
-            .arg(addr.to_string())
-            .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::inherit())
-            .output()
-            .into_diagnostic()?;
-        if output.status.code() != Some(0) {
-            return Err(miette!("error generating s10 plan from python file"));
-        }
-        path = out_dir.join("s10.toml");
-        debug!("Generated s10 plan: {}", path.display());
+    // A Python sim launches under the plan its last launch left, and checks it on startup.
+    let sim_path =
+        (path.extension().and_then(|ext| ext.to_str()) == Some("py")).then(|| path.clone());
+    if let Some(sim_path) = &sim_path {
+        let plans = cache_dir.join("plans");
+        std::fs::create_dir_all(&plans).into_diagnostic()?;
+        let mut hasher = std::hash::DefaultHasher::new();
+        (sim_path.canonicalize().into_diagnostic()?, addr).hash(&mut hasher);
+        path = plans.join(format!("{:016x}.toml", hasher.finish()));
     }
 
     // If not a s10 plan file, bail out
@@ -114,17 +103,7 @@ pub async fn run_recipe_at_with_execution(
         ));
     }
 
-    let contents = std::fs::read_to_string(&path).into_diagnostic()?;
-    let mut recipe: s10::Recipe = toml::from_str(&contents)
-        .into_diagnostic()
-        .with_context(|| format!("failed to parse s10 recipe from file: {}", path.display()))?;
-    if let Ok(exe) = std::env::current_exe() {
-        pin_render_server_recipe(&mut recipe, &exe);
-    }
-    if interactive {
-        hold_sim_for_editor(&mut recipe);
-    }
-    set_launch_environment(&mut recipe, interactive, terrain_offline);
+    let mut recipe = load_recipe(&path, sim_path.as_deref(), addr)?;
 
     // Run the whole sim stack (sim + Betaflight/controller/render-server) inside
     // one prioritized cgroup so it is scheduled promptly under contention
@@ -148,15 +127,55 @@ pub async fn run_recipe_at_with_execution(
         None
     };
 
-    let result = s10::cli::execute_recipe_with_token_in_cgroup(
-        "sim".to_string(),
-        recipe,
-        execution,
-        false,
-        cancel_token.clone(),
-        cgroup.clone(),
-    )
-    .await;
+    let mut retry = false;
+    let result = loop {
+        if let Ok(exe) = std::env::current_exe() {
+            pin_render_server_recipe(&mut recipe, &exe);
+        }
+        if interactive {
+            hold_sim_for_editor(&mut recipe);
+        }
+        set_launch_environment(&mut recipe, interactive, terrain_offline);
+        if sim_path.is_some()
+            && let s10::Recipe::Group(group) = &mut recipe
+            && let Some(s10::Recipe::Sim(sim)) = group.recipes.get_mut("sim")
+        {
+            sim.env
+                .insert(s10::PLAN_ENV.to_string(), path.display().to_string());
+            if retry {
+                sim.env
+                    .insert(s10::PLAN_RETRY_ENV.to_string(), "1".to_string());
+            }
+        }
+        // A group that ends cancels its token, and a replan must not end the launch.
+        let attempt = CancelToken::new();
+        let run = s10::cli::execute_recipe_with_token_in_cgroup(
+            "sim".to_string(),
+            recipe,
+            execution,
+            false,
+            attempt.clone(),
+            cgroup.clone(),
+        );
+        let stop = async {
+            cancel_token.wait().await;
+            attempt.cancel();
+            std::future::pending().await
+        };
+        let result = future::or(run, stop).await;
+        let replan = result
+            .as_ref()
+            .is_err_and(|err| matches!(err.downcast_ref(), Some(s10::Error::Replan)));
+        if !replan || retry {
+            break result;
+        }
+        info!("relaunching under the simulation's recipes");
+        retry = true;
+        recipe = match load_recipe(&path, sim_path.as_deref(), addr) {
+            Ok(recipe) => recipe,
+            Err(err) => break Err(err),
+        };
+    };
     cancel_token.cancel();
     if let Some(scope) = cgroup {
         let _ = scope.kill();
@@ -164,6 +183,41 @@ pub async fn run_recipe_at_with_execution(
     }
     result?;
     Ok(())
+}
+
+/// The plan at `plan`. A Python sim without a usable one launches alone and reports its recipes.
+#[cfg(not(target_os = "windows"))]
+fn load_recipe(plan: &Path, sim: Option<&Path>, addr: SocketAddr) -> miette::Result<s10::Recipe> {
+    let recipe = std::fs::read_to_string(plan)
+        .into_diagnostic()
+        .and_then(|contents| {
+            toml::from_str(&contents)
+                .into_diagnostic()
+                .with_context(|| {
+                    format!("failed to parse s10 recipe from file: {}", plan.display())
+                })
+        });
+    match (recipe, sim) {
+        (Err(_), Some(sim)) => Ok(s10::Recipe::Group(s10::GroupRecipe {
+            refs: vec![],
+            recipes: [(
+                "sim".to_string(),
+                s10::Recipe::Sim(s10::SimRecipe {
+                    path: sim.to_path_buf(),
+                    addr,
+                    optimize: false,
+                    env: Default::default(),
+                    log_path: None,
+                    depends_on: vec![],
+                    ready: None,
+                    ready_timeout: None,
+                    own_process_group: false,
+                }),
+            )]
+            .into(),
+        })),
+        (recipe, _) => recipe,
+    }
 }
 
 /// PID of the `elodin` process that launched the render server, which exits when it is gone.
