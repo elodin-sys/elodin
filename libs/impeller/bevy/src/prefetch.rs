@@ -90,6 +90,10 @@ impl VisiblePrefetchState {
 
     pub fn begin(&mut self, key: PrefetchKey) -> Option<u64> {
         self.drop_superseded_retries(key);
+        self.begin_request(key)
+    }
+
+    fn begin_request(&mut self, key: PrefetchKey) -> Option<u64> {
         let now = Instant::now();
         if self.requests.iter().any(|(existing, state)| {
             existing.same_slot(key) && matches!(state, PrefetchRequestState::InFlight(_))
@@ -316,7 +320,12 @@ pub fn request_block(
         start,
         end,
     };
-    let Some(attempt) = prefetch.begin(key) else {
+    // Fixed blocks have independent retry deadlines, even within one component.
+    let now = Instant::now();
+    prefetch.requests.retain(
+        |_, state| !matches!(state, PrefetchRequestState::RetryAt(deadline) if *deadline <= now),
+    );
+    let Some(attempt) = prefetch.begin_request(key) else {
         return;
     };
     send_series_page(
@@ -392,6 +401,28 @@ fn prefetch_visible_blocks(
             .get(&id)
             .map(Vec::as_slice)
             .unwrap_or_default();
+        // Treat cooling-down blocks as covered for this selection only.
+        let now = Instant::now();
+        let mut excluded = Vec::new();
+        for (key, state) in &prefetch.requests {
+            if let PrefetchKey::Window {
+                component_id,
+                start,
+                end,
+            } = *key
+                && component_id == id
+                && matches!(state, PrefetchRequestState::RetryAt(deadline) if *deadline > now)
+            {
+                excluded.push((start, end));
+            }
+        }
+        let coverage = if excluded.is_empty() {
+            coverage
+        } else {
+            excluded.extend_from_slice(coverage);
+            super::merge_intervals(&mut excluded);
+            &excluded
+        };
         if let Some(start) = nearest_missing_block(coverage, first, center, last) {
             candidates.push((id, start));
         }
@@ -794,6 +825,45 @@ mod coverage_tests {
             start: seek,
             end: seek + block
         }));
+    }
+
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    fn visible_prefetch_skips_block_in_backoff() {
+        let b = playback::BLOCK_US;
+        let id = ComponentId(7);
+        let window = |start| PrefetchKey::Window {
+            component_id: id,
+            start,
+            end: start + b,
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut prefetch = VisiblePrefetchState::default();
+        prefetch
+            .requests
+            .insert(window(0), PrefetchRequestState::RetryAt(deadline));
+        let mut schemas = ComponentSchemaRegistry::default();
+        schemas.0.insert(
+            id,
+            impeller::schema::Schema::new(impeller::types::PrimType::F64, [0usize; 0]).unwrap(),
+        );
+        let mut world = bevy::prelude::World::new();
+        prefetch_visible_blocks(
+            &(Timestamp(0)..Timestamp(3 * b)),
+            &HashSet::from([id]),
+            &TelemetryCache::default(),
+            &schemas,
+            &mut prefetch,
+            &mut world.commands(),
+        );
+        assert_eq!(
+            prefetch.requests[&window(0)],
+            PrefetchRequestState::RetryAt(deadline)
+        );
+        assert!(matches!(
+            prefetch.requests[&window(b)],
+            PrefetchRequestState::InFlight(_)
+        ));
     }
 
     #[test]
