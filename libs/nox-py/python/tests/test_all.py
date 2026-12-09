@@ -598,6 +598,17 @@ def test_lowering_is_reused_until_a_source_or_a_read_file_changes(monkeypatch, t
     assert len(lowerings) == 3
 
 
+def test_lowering_succeeds_when_the_cache_cannot_be_written(monkeypatch, tmp_path):
+    from elodin import stablehlo
+
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(blocked))
+    assert "func.func public @main" in stablehlo.lower_system_to_stablehlo(
+        lambda x: x * 2.0, [np.zeros(3)]
+    )
+
+
 def test_typed_recording_rejects_conflicting_metadata():
     with pytest.raises(ValueError, match="record_every_tick"):
         el.Component(

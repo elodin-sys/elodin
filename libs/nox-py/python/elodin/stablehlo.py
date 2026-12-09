@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -56,8 +57,17 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
     import elodin
     import jax
 
-    # Lowering sets JAX_ENABLE_X64 itself, so neither variable can change the text.
-    untracked = ("ELODIN_LOWER_CACHE", "JAX_ENABLE_X64")
+    # Variables that cannot change the text: lowering sets JAX_ENABLE_X64 itself, the launch
+    # timestamps differ every run, and the rest is shell bookkeeping.
+    untracked = (
+        "ELODIN_LOWER_CACHE",
+        "JAX_ENABLE_X64",
+        "ELODIN_SIM_ENTRY_UNIX_NS",
+        "ELODIN_SIM_COMPILE_DONE_UNIX_NS",
+        "OLDPWD",
+        "SHLVL",
+        "_",
+    )
     modules = {
         file
         for module in list(sys.modules.values())
@@ -114,10 +124,14 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
         raise RuntimeError(
             "ELODIN_LOWER_CACHE=verify: a fresh lowering differs from the cached one"
         )
-    slot.parent.mkdir(parents=True, exist_ok=True)
     scratch = slot.with_suffix(f".{os.getpid()}")
-    scratch.write_text(f"{key}\n{stablehlo_mlir}")
-    os.replace(scratch, slot)
+    try:
+        slot.parent.mkdir(parents=True, exist_ok=True)
+        scratch.write_text(f"{key}\n{stablehlo_mlir}")
+        os.replace(scratch, slot)
+    except OSError:
+        with contextlib.suppress(OSError):
+            scratch.unlink()
     return stablehlo_mlir
 
 

@@ -167,6 +167,10 @@ pub async fn run_recipe_at_with_execution(
             .as_ref()
             .is_err_and(|err| matches!(err.downcast_ref(), Some(s10::Error::Replan)));
         if !replan || retry {
+            // A recipe of a stale plan can fail before the sim gets to check it.
+            if result.is_err() && sim_path.is_some() {
+                let _ = std::fs::remove_file(&path);
+            }
             break result;
         }
         info!("relaunching under the simulation's recipes");
