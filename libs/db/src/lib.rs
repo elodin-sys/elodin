@@ -2256,6 +2256,7 @@ fn silent_connection_ignores_msg(id: PacketId) -> bool {
         GetComponentMetadata::ID,
         DumpMetadata::ID,
         DumpSchema::ID,
+        DumpTimeRanges::ID,
         SubscribeLastUpdated::ID,
         GetEarliestTimestamp::ID,
         GetDbSettings::ID,
@@ -2477,6 +2478,28 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
                 }
             });
 
+            tx.send_msg(&msg).await?;
+        }
+        Packet::Msg(m) if m.id == DumpTimeRanges::ID => {
+            let msg = db.with_state(|state| {
+                let ranges = state
+                    .components
+                    .values()
+                    .filter_map(|c| {
+                        let timestamps = c.time_series.timestamps();
+                        let (&min, &max) = (timestamps.first()?, timestamps.last()?);
+                        Some((
+                            c.component_id,
+                            ComponentTimeRange {
+                                min,
+                                max,
+                                count: timestamps.len() as u64,
+                            },
+                        ))
+                    })
+                    .collect();
+                DumpTimeRangesResp { ranges }
+            });
             tx.send_msg(&msg).await?;
         }
 

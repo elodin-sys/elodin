@@ -1377,6 +1377,66 @@ mod tests {
     }
 
     #[test]
+    async fn test_dump_time_ranges() {
+        let (addr, _db) = setup_test_db().await.unwrap();
+        let mut client = Client::connect(addr).await.unwrap();
+
+        let populated_id = ComponentId::new("populated_metric");
+        let empty_id = ComponentId::new("empty_metric");
+
+        let populated_vtable = vtable([raw_field(
+            8,
+            8,
+            timestamp(
+                raw_table(0, 8),
+                schema(PrimType::F64, &[1], component(populated_id)),
+            ),
+        )]);
+        client
+            .send(&VTableMsg {
+                id: 1u16.to_le_bytes(),
+                vtable: populated_vtable,
+            })
+            .await
+            .0
+            .unwrap();
+
+        let empty_vtable = vtable([raw_field(
+            0,
+            8,
+            schema(PrimType::F64, &[1], component(empty_id)),
+        )]);
+        client
+            .send(&VTableMsg {
+                id: 2u16.to_le_bytes(),
+                vtable: empty_vtable,
+            })
+            .await
+            .0
+            .unwrap();
+
+        for (ts, val) in [(1_000i64, 1.0f64), (2_000, 2.0), (5_000, 3.0)] {
+            let mut table = LenPacket::table(1u16.to_le_bytes(), 16);
+            table.extend_from_slice(&ts.to_le_bytes());
+            table.extend_from_slice(&val.to_le_bytes());
+            client.send(table).await.0.unwrap();
+        }
+
+        sleep(Duration::from_millis(50)).await;
+
+        let resp = client.request(&DumpTimeRanges).await.unwrap();
+        assert_eq!(
+            resp.ranges.get(&populated_id),
+            Some(&ComponentTimeRange {
+                min: Timestamp(1_000),
+                max: Timestamp(5_000),
+                count: 3,
+            })
+        );
+        assert!(!resp.ranges.contains_key(&empty_id));
+    }
+
+    #[test]
     async fn test_msg_metadata_and_get_msgs() {
         let (addr, _db) = setup_test_db().await.unwrap();
         let mut client = Client::connect(addr).await.unwrap();
