@@ -268,7 +268,7 @@ pub fn prefetch_hold_anchor(
     let Some(attempt) = prefetch.begin(key) else {
         return false;
     };
-    commands.send_req_reply_raw(
+    commands.send_msg_req_reply_raw(
         GetTimeSeriesPredecessor {
             id: PacketId::default(),
             timestamp: start,
@@ -349,6 +349,15 @@ pub fn prefetch_visible_window(
         let first = playback::block_start(sync_range.start.0);
         let last = playback::block_start(sync_range.end.0.saturating_sub(1));
         for component_id in fetch_ids.iter().copied() {
+            if !schema_reg.0.contains_key(&component_id) {
+                continue;
+            }
+            if hold_anchor_decision(component_id, Timestamp(first), series_store, prefetch)
+                == HoldAnchorDecision::Request
+                && !prefetch.has_capacity()
+            {
+                return;
+            }
             prefetch_hold_anchor(
                 component_id,
                 Timestamp(first),
@@ -649,7 +658,7 @@ fn send_admitted_page(
     certify_empty_tail: bool,
     commands: &mut Commands,
 ) {
-    commands.send_req_reply_raw(
+    commands.send_msg_req_reply_raw(
         GetTimeSeries {
             id: PacketId::default(),
             range: query.clone(),

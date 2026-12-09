@@ -2250,6 +2250,7 @@ struct SeriesStoreReconnect<'w> {
     msg_handlers: ResMut<'w, MsgRequestIdHandlers>,
     req_handlers: ResMut<'w, RequestIdHandlers>,
     req_queue: Option<ResMut<'w, impeller_bevy::RequestQueue>>,
+    msg_queue: Option<ResMut<'w, impeller_bevy::MsgRequestQueue>>,
     packet_id_handlers: ResMut<'w, PacketIdHandlers>,
     telemetry_cache: ResMut<'w, impeller_bevy::TelemetryCache>,
     backfill_state: ResMut<'w, impeller_bevy::BackfillState>,
@@ -2295,6 +2296,9 @@ pub(crate) fn sync_series_store_session_from_db_config(
     if let Some(queue) = series.req_queue.as_mut() {
         queue.cancel(&mut editor_ui.commands);
     }
+    if let Some(queue) = series.msg_queue.as_mut() {
+        queue.cancel(&mut editor_ui.commands);
+    }
     hard_clear_series_store(
         &mut series.telemetry_cache,
         &mut series.backfill_state,
@@ -2337,6 +2341,9 @@ fn clear_state_new_connection(
         &mut series.visible_prefetch,
     );
     if let Some(queue) = series.req_queue.as_mut() {
+        queue.cancel(&mut editor_ui.commands);
+    }
+    if let Some(queue) = series.msg_queue.as_mut() {
         queue.cancel(&mut editor_ui.commands);
     }
 
