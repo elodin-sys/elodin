@@ -778,7 +778,7 @@
 <li><code>ctx.stop_recipes()</code> does nothing under the <code>elodin</code> CLI.</li>
 <li><code>cargo</code> recipes run <code>target/debug/&lt;package name&gt;</code>. Passing <code>bin=</code> changes what is built, not what is run, so keep the binary name equal to the package name.</li>
 <li><code>sim</code> and <code>render-server</code> are reserved recipe names. Elodin adds the render server automatically when the world has <a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/sensor-camera">sensor cameras</a>.</li>
-<li>In the editor, saving <code>main.py</code> restarts the simulation. The first save that changes its <code>world.recipe(...)</code> calls also restarts the recipes with the new plan; restart the editor for later recipe changes in the same session.</li>
+<li>In the editor, saving <code>main.py</code> restarts the simulation. A save that changes its <code>world.recipe(...)</code> calls also restarts the recipes with the new plan.</li>
 <li>s10 orchestration is not available on Windows.</li>
 </ul>
 <h2 id="debugging">Debugging</h2>
