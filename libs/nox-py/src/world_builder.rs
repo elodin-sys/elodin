@@ -298,6 +298,7 @@ impl WorldBuilder {
         addr: SocketAddr,
         optimize: bool,
     ) -> Result<(), Error> {
+        let retrying = std::fs::remove_file(::s10::plan_retry_marker(plan)).is_ok();
         let sim = std::fs::canonicalize(sim).unwrap_or_else(|_| sim.to_path_buf());
         let recipe = self.sim_recipe(sim, addr, optimize);
         let mine = toml::to_string_pretty(&recipe)
@@ -309,7 +310,7 @@ impl WorldBuilder {
         if matches {
             return Ok(());
         }
-        if std::env::var_os(::s10::PLAN_RETRY_ENV).is_some() {
+        if retrying {
             // Recipes that differ on every launch: stop launching this sim from a saved plan.
             let _ = std::fs::remove_file(plan);
             return Ok(());

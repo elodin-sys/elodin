@@ -127,7 +127,10 @@ pub async fn run_recipe_at_with_execution(
         None
     };
 
-    let mut retry = false;
+    let retry = sim_path.is_some().then(|| s10::plan_retry_marker(&path));
+    if let Some(retry) = &retry {
+        let _ = std::fs::remove_file(retry);
+    }
     let result = loop {
         if let Ok(exe) = std::env::current_exe() {
             pin_render_server_recipe(&mut recipe, &exe);
@@ -142,10 +145,6 @@ pub async fn run_recipe_at_with_execution(
         {
             sim.env
                 .insert(s10::PLAN_ENV.to_string(), path.display().to_string());
-            if retry {
-                sim.env
-                    .insert(s10::PLAN_RETRY_ENV.to_string(), "1".to_string());
-            }
         }
         // A group that ends cancels its token, and a replan must not end the launch.
         let attempt = CancelToken::new();
@@ -166,7 +165,12 @@ pub async fn run_recipe_at_with_execution(
         let replan = result
             .as_ref()
             .is_err_and(|err| matches!(err.downcast_ref(), Some(s10::Error::Replan)));
-        if !replan || retry {
+        // A marker still present means the sim never consumed it, so relaunching would loop.
+        let relaunch = replan
+            && retry
+                .as_ref()
+                .is_some_and(|retry| !retry.exists() && std::fs::write(retry, []).is_ok());
+        if !relaunch {
             // A recipe of a stale plan can fail before the sim gets to check it.
             if result.is_err() && sim_path.is_some() {
                 let _ = std::fs::remove_file(&path);
@@ -174,7 +178,6 @@ pub async fn run_recipe_at_with_execution(
             break result;
         }
         info!("relaunching under the simulation's recipes");
-        retry = true;
         recipe = match load_recipe(&path, sim_path.as_deref(), addr) {
             Ok(recipe) => recipe,
             Err(err) => break Err(err),

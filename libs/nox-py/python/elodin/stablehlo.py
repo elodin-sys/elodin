@@ -41,17 +41,24 @@ def lower_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
     return stablehlo_mlir
 
 
+# The first callable a process lowers owns the cache slot; a later World.run may lower others.
+_first_lowered: Any = None
+
+
 def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
     """`lower_to_stablehlo` for a simulation's systems, reusing the previous launch's text.
 
     The text is reused while the loaded modules, the files the script opened for reading, the
-    environment and the input shapes are unchanged. Files read by native code and values that
-    differ per launch without passing through those, such as unseeded randomness, are not
-    tracked. `ELODIN_LOWER_CACHE=0` turns reuse off; `verify` lowers anyway and fails on a
-    difference.
+    environment, the arguments and the input shapes are unchanged. Files read by native code and
+    values that differ per launch without passing through those, such as unseeded randomness,
+    are not tracked. `ELODIN_LOWER_CACHE=0` turns reuse off; `verify` lowers anyway and fails
+    on a difference.
     """
+    global _first_lowered
+    if _first_lowered is None:
+        _first_lowered = func
     mode = os.environ.get("ELODIN_LOWER_CACHE") or "1"
-    if mode == "0":
+    if mode == "0" or func is not _first_lowered:
         return lower_to_stablehlo(func, input_arrays)
 
     import elodin
@@ -96,8 +103,13 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
         except OSError:
             continue
         stamps.append((file, stat.st_size, stat.st_mtime_ns))
+    # s10 picks a free liveness port for every launch.
+    argv = list(sys.argv)
+    if "--liveness-port" in argv:
+        del argv[argv.index("--liveness-port") : argv.index("--liveness-port") + 2]
     digest = hashlib.sha256()
     for part in (
+        argv,
         sorted(item for item in os.environ.items() if item[0] not in untracked),
         [(array.shape, str(array.dtype)) for array in input_arrays],
         sources,

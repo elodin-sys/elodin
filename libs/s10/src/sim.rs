@@ -58,9 +58,13 @@ fn default_addr() -> SocketAddr {
 /// Path of the plan a sim was launched under. A sim whose own recipes differ writes them there
 /// and exits with `REPLAN_EXIT_CODE`.
 pub const PLAN_ENV: &str = "ELODIN_PLAN";
-/// Set on the relaunch after a replan, where the sim runs whatever its recipes are.
-pub const PLAN_RETRY_ENV: &str = "ELODIN_PLAN_RETRY";
 pub const REPLAN_EXIT_CODE: i32 = 75;
+
+/// Created when a launcher relaunches after a replan. The next sim to check the plan removes
+/// it and runs whatever its recipes are, so recipes that differ every launch cannot loop.
+pub fn plan_retry_marker(plan: &std::path::Path) -> PathBuf {
+    plan.with_extension("retry")
+}
 
 #[cfg(target_os = "linux")]
 fn collect_process_tree(root_pid: nix::unistd::Pid) -> Vec<nix::unistd::Pid> {

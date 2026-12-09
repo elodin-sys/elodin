@@ -578,12 +578,13 @@ def test_lowering_is_reused_until_a_source_or_a_read_file_changes(monkeypatch, t
     data.read_text()
     monkeypatch.setitem(sys.modules, "probe", types.SimpleNamespace(__file__=str(source)))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    args = (lambda x: x * 2.0, [np.zeros(3)])
+    monkeypatch.setattr(stablehlo, "_first_lowered", args[0])
     lowerings = []
     lower = stablehlo.lower_to_stablehlo
     monkeypatch.setattr(
         stablehlo, "lower_to_stablehlo", lambda *args: lowerings.append(args) or lower(*args)
     )
-    args = (lambda x: x * 2.0, [np.zeros(3)])
 
     first = stablehlo.lower_system_to_stablehlo(*args)
     assert stablehlo.lower_system_to_stablehlo(*args) == first
@@ -597,6 +598,10 @@ def test_lowering_is_reused_until_a_source_or_a_read_file_changes(monkeypatch, t
     stablehlo.lower_system_to_stablehlo(*args)
     assert len(lowerings) == 3
 
+    other = lambda x: x * 3.0  # noqa: E731
+    assert stablehlo.lower_system_to_stablehlo(other, args[1]) != first
+    assert len(lowerings) == 4
+
 
 def test_lowering_succeeds_when_the_cache_cannot_be_written(monkeypatch, tmp_path):
     from elodin import stablehlo
@@ -604,9 +609,9 @@ def test_lowering_succeeds_when_the_cache_cannot_be_written(monkeypatch, tmp_pat
     blocked = tmp_path / "not-a-directory"
     blocked.write_text("")
     monkeypatch.setenv("XDG_CACHE_HOME", str(blocked))
-    assert "func.func public @main" in stablehlo.lower_system_to_stablehlo(
-        lambda x: x * 2.0, [np.zeros(3)]
-    )
+    func = lambda x: x * 2.0  # noqa: E731
+    monkeypatch.setattr(stablehlo, "_first_lowered", func)
+    assert "func.func public @main" in stablehlo.lower_system_to_stablehlo(func, [np.zeros(3)])
 
 
 def test_typed_recording_rejects_conflicting_metadata():
