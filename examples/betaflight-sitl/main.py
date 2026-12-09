@@ -6,23 +6,32 @@ This is the main entry point for the Betaflight Software-In-The-Loop (SITL)
 drone simulation integrating:
 - Elodin physics simulation (rigid body dynamics, forces, sensors)
 - Betaflight flight controller (running as SITL with GYROPID_SYNC)
-- Lockstep time synchronization via post_step callback
+- Lockstep time synchronization via pre_commit hooks (native Rust NativeStepHook
+  off the Python GIL by default, with Python pre_commit and legacy post_step
+  selectable via ELODIN_BF_BRIDGE)
+- Optional BLAKE3 deterministic witnesses (el.DeterminismTrace) and offline
+  hook replay (world.replay_pre_commit / elodin determinism replay-hook)
 - s10 process orchestration for Betaflight lifecycle management
 
 Usage:
-    python3 examples/betaflight-sitl/main.py run    # Headless simulation
+    python3 examples/betaflight-sitl/hook/build.py  # Build native pre_commit hook
     elodin run examples/betaflight-sitl/main.py     # Headless with s10
     elodin editor examples/betaflight-sitl/main.py  # With 3D visualization
+    python3 examples/betaflight-sitl/main.py run    # Direct Python execution
 
 Prerequisites:
     1. Build Betaflight SITL with GYROPID_SYNC: ./build.sh
-    2. (Optional) Configure Betaflight via CLI: socat + screen
+    2. Build the native pre_commit hook: python3 hook/build.py
+    3. Initialize EEPROM (ARM/ANGLE): ./init_eeprom.py
 """
 
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,7 +101,9 @@ from sim import Drone, create_physics_system
 from sensors import IMU, create_sensor_system, SensorDataBuffer
 from comms import (
     BetaflightSyncBridge,
+    FDMPacket,
     RCPacket,
+    ServoPacket,
     MAX_RC_CHANNELS,
 )
 
@@ -153,7 +164,83 @@ if referee_audit_requested:
     config.initial_position = np.array(initial_position)
     config.initial_velocity = np.array(initial_velocity)
     config.simulation_time = simulation_time
+
+_sim_time_override = os.environ.get("ELODIN_BF_SIM_TIME_S", "").strip()
+if _sim_time_override:
+    try:
+        parsed_sim_time = float(_sim_time_override)
+        if not np.isfinite(parsed_sim_time) or parsed_sim_time <= 0.0:
+            raise ValueError("must be positive and finite")
+        config.simulation_time = parsed_sim_time
+    except ValueError as exc:
+        print(f"ERROR: invalid ELODIN_BF_SIM_TIME_S={_sim_time_override!r}: {exc}", file=sys.stderr)
+        sys.exit(2)
+
 config.set_as_global()
+
+# --- Bridge & Witness Options ---
+ROOT = Path(__file__).resolve().parent
+HOOK_LIBRARY = Path(
+    os.environ.get(
+        "ELODIN_BF_HOOK_LIB",
+        str(
+            ROOT
+            / "hook/build/release"
+            / (
+                "libbetaflight_sitl_hook.dylib"
+                if sys.platform == "darwin"
+                else "libbetaflight_sitl_hook.so"
+            )
+        ),
+    )
+).resolve()
+
+_bridge_raw = os.environ.get("ELODIN_BF_BRIDGE", "auto").strip().lower()
+_BRIDGE_ALIASES = {
+    "auto": "auto",
+    "native": "pre-commit-native",
+    "pre-commit-native": "pre-commit-native",
+    "python": "pre-commit-python",
+    "pre-commit-python": "pre-commit-python",
+    "pre-commit": "auto",
+    "post-step": "post-step",
+    "post_step": "post-step",
+}
+if _bridge_raw not in _BRIDGE_ALIASES:
+    print(
+        f"ERROR: unknown ELODIN_BF_BRIDGE={_bridge_raw!r}; expected auto, pre-commit-native, "
+        "pre-commit-python, or post-step",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+BRIDGE_MODE = _BRIDGE_ALIASES[_bridge_raw]
+if BRIDGE_MODE == "auto":
+    BRIDGE_MODE = "pre-commit-native" if HOOK_LIBRARY.is_file() else "pre-commit-python"
+if BRIDGE_MODE == "pre-commit-native" and not HOOK_LIBRARY.is_file():
+    print(
+        f"ERROR: native hook library missing at {HOOK_LIBRARY}; "
+        "build it with: python3 examples/betaflight-sitl/hook/build.py",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+REAL_TIME = os.environ.get("ELODIN_BF_REALTIME", "1").strip() != "0"
+FAIL_FAST = os.environ.get("ELODIN_BF_FAIL_FAST", "1").strip() != "0"
+WITNESS_PATH = os.environ.get("ELODIN_BF_WITNESS_PATH", "").strip() or None
+WITNESS_RAW = os.environ.get("ELODIN_BF_WITNESS_RAW", "0").strip()
+WITNESS_REFERENCE = os.environ.get("ELODIN_BF_WITNESS_REFERENCE", "").strip() or None
+REPLAY_PATH = os.environ.get("ELODIN_BF_REPLAY", "").strip() or None
+REPLAY_RESULT_PATH = os.environ.get("ELODIN_BF_REPLAY_RESULT_JSON", "").strip() or None
+START_TIMESTAMP_ENV = os.environ.get("ELODIN_BF_START_TIMESTAMP", "").strip()
+START_TIMESTAMP = int(START_TIMESTAMP_ENV) if START_TIMESTAMP_ENV else (0 if WITNESS_PATH else None)
+BOOT_WAIT_MS = int(os.environ.get("ELODIN_BF_BOOT_WAIT_MS", "2000"))
+WARMUP_S = float(os.environ.get("ELODIN_BF_WARMUP_S", "0.5"))
+BRIDGE_TIMEOUT_MS = int(os.environ.get("ELODIN_BF_TIMEOUT_MS", "100"))
+STATE_PORT = int(os.environ.get("ELODIN_BF_STATE_PORT", "9003"))
+RC_PORT = int(os.environ.get("ELODIN_BF_RC_PORT", "9004"))
+PWM_PORT = int(os.environ.get("ELODIN_BF_PWM_PORT", "9002"))
+BF_HOST = os.environ.get("ELODIN_BF_HOST", "127.0.0.1")
 
 if guidance_mode is GuidanceMode.SCRIPTED:
     command_source = ScriptedGuidance()
@@ -168,37 +255,51 @@ else:
     command_source = ManualGuidance()
     initial_control = SemanticControl.safe()
 
+# Pure scripted runs without courses, camera, recording, or audits can run the
+# 8 kHz hot path completely inside a single pre_commit exchange hook (zero Python
+# calls per tick when BRIDGE_MODE == "pre-commit-native").
+PURE_SCRIPTED = (
+    guidance_mode is GuidanceMode.SCRIPTED
+    and race_course.name == "none"
+    and not CAMERA_ENABLED
+    and RECORD_DIR is None
+    and not audit_requested
+    and not referee_audit_requested
+)
+
 
 # --- Betaflight Binary Path ---
-BETAFLIGHT_PATH = Path(__file__).parent / "betaflight" / "obj" / "main" / "betaflight_SITL.elf"
+BETAFLIGHT_PATH = Path(
+    os.environ.get(
+        "ELODIN_BF_BIN",
+        str(ROOT / "betaflight" / "obj" / "main" / "betaflight_SITL.elf"),
+    )
+)
 
-if not BETAFLIGHT_PATH.exists():
+if not REPLAY_PATH and not BETAFLIGHT_PATH.exists():
     print(f"ERROR: Betaflight SITL not found at {BETAFLIGHT_PATH}")
     print("Run ./build.sh in examples/betaflight-sitl to build it")
     sys.exit(1)
 
 
 # --- Clean up stale processes from previous runs ---
-# This runs BEFORE s10 starts, so it only affects leftover processes from
-# previous interrupted simulations, not the current run's Betaflight.
 def cleanup_stale_betaflight():
     """Kill any stale Betaflight SITL processes from previous runs."""
     try:
         subprocess.run(["pkill", "-f", "betaflight_SITL"], capture_output=True, timeout=5)
-        time.sleep(0.1)  # Brief pause to let the process terminate
+        time.sleep(0.1)
     except Exception:
         pass
 
 
-# Only cleanup when running with s10 (without --no-s10 flag)
-# s10 will start a fresh Betaflight after world.run() begins
-if "--no-s10" not in sys.argv:
+if "--no-s10" not in sys.argv and not REPLAY_PATH and os.environ.get("ELODIN_BF_NO_CLEANUP") != "1":
     cleanup_stale_betaflight()
 
 
 # --- World Creation ---
 world = el.World()
 
+initial_rc_array = semantic_to_rc(initial_control).as_array()
 drone = world.spawn(
     [
         el.Body(
@@ -215,7 +316,7 @@ drone = world.spawn(
                 inertia=jnp.array(config.inertia_diagonal),
             ),
         ),
-        Drone(),
+        Drone(rc_command=jnp.array(initial_rc_array, dtype=jnp.uint16)),
         IMU(),
         RaceTelemetry(),
     ],
@@ -252,9 +353,6 @@ if CAMERA_ENABLED:
         fps=FPS,
     )
 
-# Editor schematic for visualization. Procedural gate boxes use the editor's
-# standard non-emissive material; their constant poses supply the gate yaw.
-# The FPV pane, hidden drone mesh, and ground plane are injected only when enabled.
 world.schematic(
     build_schematic(
         race_course,
@@ -271,20 +369,76 @@ sensors = create_sensor_system(config)
 system = physics | sensors
 
 
-# --- Betaflight Process Management via s10 ---
-# Register Betaflight SITL as an s10 process recipe
-# s10 will manage the process lifecycle (start/stop) in all execution contexts
-betaflight_recipe = el.s10.PyRecipe.process(
-    name="Betaflight SITL",
-    cmd=str(BETAFLIGHT_PATH),
-    cwd=str(Path(__file__).parent),
+# --- Prepared Handles for pre_commit & Deterministic Witnesses ---
+exchange_batch = world.prepare_batch(
+    {
+        "accel": world.prepare_component("accel", [drone]),
+        "gyro": world.prepare_component("gyro", [drone]),
+        "world_pos": world.prepare_component("world_pos", [drone]),
+        "world_vel": world.prepare_component("world_vel", [drone]),
+        "rc_command": world.prepare_component("rc_command", [drone], access="write"),
+        "motor_command": world.prepare_component("motor_command", [drone], access="write"),
+    }
 )
-world.recipe(betaflight_recipe)
 
-# Manual input is deliberately a separate s10-supervised process. The default
-# scripted example and simulation-time automated audit neither build nor start it.
-if guidance_mode is GuidanceMode.MANUAL and not audit_requested:
-    controller_path = Path(__file__).parent / "controller"
+mission_batch = None
+debug_batch = None
+fpv_history = None
+if not PURE_SCRIPTED or BRIDGE_MODE == "pre-commit-python":
+    mission_batch = world.prepare_batch(
+        {
+            "baro": world.prepare_component("baro", [drone]),
+            "mag": world.prepare_component("mag", [drone]),
+            "manual_control": world.prepare_component("manual_control", [drone]),
+            "guidance_mode": world.prepare_component("guidance_mode", [drone], access="write"),
+            "last_gate_passed": world.prepare_component(
+                "last_gate_passed", [drone], access="write"
+            ),
+            "gate_pass_times": world.prepare_component("gate_pass_times", [drone], access="write"),
+        }
+    )
+    debug_batch = world.prepare_batch(
+        {
+            "motor_thrust": world.prepare_component("motor_thrust", [drone]),
+            "body_thrust": world.prepare_component("body_thrust", [drone]),
+            "force": world.prepare_component("force", [drone]),
+        }
+    )
+
+# Only prepare message history when camera is enabled so non-camera runs keep
+# Elodin's background write-behind DB commits off the 8 kHz simulation thread.
+if CAMERA_ENABLED and BRIDGE_MODE != "post-step":
+    fpv_history = world.prepare_message_history(MSG)
+
+witness_plan = None
+if WITNESS_PATH or REPLAY_PATH:
+    witness_plan = world.prepare_witness(
+        {"exchange": exchange_batch},
+        channels={
+            "betaflight.fdm": (exchange_batch, FDMPacket.SIZE),
+            "betaflight.rc": (exchange_batch, RCPacket.SIZE),
+            "betaflight.motors": (exchange_batch, 4 * 8),
+        },
+        external={"betaflight.servo_reply": (exchange_batch, ServoPacket.SIZE)},
+        stages=(
+            ["after_systems", "after_hook:0", "after_commit"]
+            if PURE_SCRIPTED or CAMERA_ENABLED
+            else None
+        ),
+    )
+
+
+# --- Betaflight Process Management via s10 ---
+if not REPLAY_PATH:
+    betaflight_recipe = el.s10.PyRecipe.process(
+        name="Betaflight SITL",
+        cmd=str(BETAFLIGHT_PATH),
+        cwd=str(ROOT),
+    )
+    world.recipe(betaflight_recipe)
+
+if guidance_mode is GuidanceMode.MANUAL and not audit_requested and not REPLAY_PATH:
+    controller_path = ROOT / "controller"
     stick_mode = os.environ.get("RACE_STICK_MODE", "2")
     if stick_mode not in ("1", "2"):
         raise ValueError("RACE_STICK_MODE must be '1' or '2'")
@@ -317,6 +471,7 @@ if guidance_mode is GuidanceMode.MANUAL and not audit_requested:
     world.recipe(manual_controller_recipe)
 
 print(f"Betaflight SITL: {BETAFLIGHT_PATH.name}")
+print(f"Bridge style: {BRIDGE_MODE} (realtime={REAL_TIME})")
 print(f"Guidance: {'audit (simulation time)' if audit_requested else guidance_mode.value}")
 if guidance_mode is GuidanceMode.TRUTH:
     print(f"Truth guidance cadence: {float(guidance_cadence.hz):g}Hz (simulation ticks)")
@@ -332,7 +487,8 @@ if race_course.gates:
     )
 print(f"Simulation: {config.simulation_time}s at {config.pid_rate:.0f}Hz PID loop")
 print(
-    f"Requested sensor rates: gyro={config.gyro_rate:.0f}Hz, accel={config.accel_rate:.0f}Hz, baro={config.baro_rate:.0f}Hz, mag={config.mag_rate:.0f}Hz"
+    f"Requested sensor rates: gyro={config.gyro_rate:.0f}Hz, accel={config.accel_rate:.0f}Hz, "
+    f"baro={config.baro_rate:.0f}Hz, mag={config.mag_rate:.0f}Hz"
 )
 if CAMERA_ENABLED:
     print(
@@ -376,12 +532,10 @@ class SITLState:
             self.selected_control = initial_control
 
 
-# Calculate max ticks for completion detection
 MAX_TICKS = int(config.simulation_time / config.dt)
 callback_execution = CallbackExecution(MAX_TICKS) if truth_course_requested else None
 simulation_started = [False]
 
-# Shared state (using lists for mutable closure)
 bridge = [None]
 sensor_buf = [None]
 state = [None]
@@ -390,8 +544,6 @@ last_print = [0.0]
 c0_result: list[C0Result | None] = [None]
 axis_audit = AxisAudit() if audit_requested else None
 referee = Referee(race_course)
-# Establish the pre-integration truth sample so even a first-tick segment has
-# a well-defined previous endpoint.
 referee.observe_truth(config.initial_position, 0.0)
 race_result_emitted = [False]
 race_result_line_count = [0]
@@ -424,6 +576,7 @@ fpv = FpvCamera() if CAMERA_ENABLED else None
 fpv_report = [None]
 recorder_box: list[ReplayRecorder | None] = [None]
 recording_failed = [False]
+run_receipt: list[dict | None] = [None]
 
 
 def _recorder() -> ReplayRecorder | None:
@@ -488,7 +641,6 @@ def emit_final_results() -> None:
         evidence = referee_audit_collector.evidence(
             race_result=referee.result(),
             race_line_count=race_result_line_count[0],
-            # This is the single line emitted immediately below.
             audit_line_count=1,
         )
         result = evaluate_referee_audit(evidence)
@@ -526,13 +678,548 @@ _component_reads = [
     "drone.world_pos",
     "drone.world_vel",
 ]
-# Manual packets arrive at about 100 Hz. Sampling the DB seam at 1 kHz keeps
-# control latency below 1 ms while avoiding an unnecessary array conversion on
-# every 125 microsecond physics tick. Freshness is still checked every tick.
 _manual_input_tick_interval = max(1, round(config.pid_rate / 1_000.0))
 _barometer_tick_interval = config.baro_tick_interval
 _magnetometer_tick_interval = config.mag_tick_interval
 
+
+def _ensure_python_bridge_initialized() -> None:
+    if bridge[0] is not None:
+        return
+    print("[SITL] Initializing bridge...")
+    bridge[0] = BetaflightSyncBridge(
+        host=BF_HOST,
+        state_port=STATE_PORT,
+        rc_port=RC_PORT,
+        pwm_port=PWM_PORT,
+        timeout_ms=BRIDGE_TIMEOUT_MS,
+    )
+    sensor_buf[0] = SensorDataBuffer()
+    state[0] = SITLState()
+    bridge[0].start()
+    print("[SITL] Waiting for Betaflight to initialize...")
+    if BOOT_WAIT_MS > 0:
+        time.sleep(BOOT_WAIT_MS / 1000.0)
+
+    print("[SITL] Sending warmup packets...")
+    warmup_buf = SensorDataBuffer()
+    warmup_fdm = warmup_buf.build_fdm()
+    warmup_channels = np.full(MAX_RC_CHANNELS, 1500, dtype=np.uint16)
+    semantic_to_rc(initial_control).fill_channels(warmup_channels)
+    warmup_rc = RCPacket(timestamp=0.0, channels=warmup_channels)
+
+    warmup_count = 0
+    warmup_packets = int(WARMUP_S / config.dt)
+    state[0].warmup_packets = warmup_packets
+    for i in range(warmup_packets):
+        try:
+            warmup_fdm.timestamp = i * config.dt
+            warmup_rc.timestamp = i * config.dt
+            bridge[0].step(warmup_fdm, warmup_rc)
+            warmup_count += 1
+        except TimeoutError:
+            pass
+    print(f"[SITL] Warmup complete ({warmup_count} responses at {config.pid_rate:.0f}Hz)")
+    print("[SITL] Bridge ready")
+
+
+def _print_c0_summary(
+    *,
+    sim_time: float,
+    elapsed: float,
+    total_ticks: int,
+    sync_steps: int,
+    max_motor: float,
+    max_altitude: float,
+    final_z: float,
+    final_vz: float,
+    lockstep_steps: int,
+) -> None:
+    print()
+    print("=" * 50)
+    print("Simulation complete!")
+    print(
+        f"  Simulated: {sim_time:.1f}s in {elapsed:.1f}s "
+        f"({sim_time / elapsed if elapsed > 0 else 0:.1f}x realtime)"
+    )
+    print(f"  Total ticks: {total_ticks}")
+    print(f"  Sync steps: {sync_steps}")
+    print(f"  Max motor: {max_motor:.3f}")
+    print(f"  Final position: z={final_z:.2f}m, vz={final_vz:.2f}m/s")
+    print()
+
+    result = evaluate_c0(
+        lockstep_steps=lockstep_steps,
+        max_motor=max_motor,
+        initial_altitude=float(config.initial_position[2]),
+        max_altitude=max_altitude,
+    )
+    c0_result[0] = result
+    if result.passed:
+        print("SUCCESS: SITL integration working! Drone took off!")
+    elif lockstep_steps <= 0:
+        print("WARNING: No lockstep motor responses received from Betaflight.")
+    elif result.motor_response:
+        print("WARNING: Motors responded but drone did not take off.")
+        print("  Check physics pipeline: motor_command -> thrust -> force")
+    elif max_motor > 0.02:
+        print("WARNING: Motors armed but no throttle response.")
+    else:
+        print("WARNING: No motor response. Check Betaflight configuration.")
+    print(result.format())
+
+
+# --- pre_commit Hooks (Default Path) ---
+
+def _sitl_pre_commit_exchange(tick: int, ctx: el.WorldStepContext) -> None:
+    """Python pre_commit exchange hook matching the native hook's wire and witness layout."""
+    simulation_started[0] = True
+    witness_active = WITNESS_PATH is not None or REPLAY_PATH is not None
+    replay_bytes = ctx.witness_replay("betaflight.servo_reply") if REPLAY_PATH else None
+    replaying = replay_bytes is not None
+
+    if state[0] is None:
+        if replaying:
+            sensor_buf[0] = SensorDataBuffer()
+            state[0] = SITLState(warmup_packets=int(WARMUP_S / config.dt))
+        else:
+            _ensure_python_bridge_initialized()
+    if start_time[0] is None:
+        start_time[0] = time.time()
+
+    s = state[0]
+    b = bridge[0]
+    buf = sensor_buf[0]
+    s.tick = tick
+    s.sim_time = tick * config.dt
+    packet_time = (s.warmup_packets + tick) * config.dt
+
+    with ctx.batch(exchange_batch) as view:
+        accel = view.accel[0]
+        gyro = view.gyro[0]
+        world_pos = view.world_pos[0]
+        world_vel = view.world_vel[0]
+        rc6 = view.rc_command[0]
+
+        s.max_altitude = max(s.max_altitude, float(world_pos[6]))
+        buf.update(
+            world_pos=world_pos,
+            world_vel=world_vel,
+            accel=accel,
+            gyro=gyro,
+            timestamp=packet_time,
+            copy=False,
+        )
+        fdm = buf.build_fdm()
+
+        if _rc_channels_command[0] is None or not np.array_equal(_rc_channels_buffer[:6], rc6):
+            _rc_channels_buffer.fill(1500)
+            _rc_channels_buffer[:6] = rc6
+            _rc_channels_command[0] = tuple(int(v) for v in rc6)
+        _rc_packet.timestamp = packet_time
+
+        if witness_active:
+            fdm_bytes = fdm.pack()
+            rc_bytes = _rc_packet.pack()
+            ctx.witness_bytes(
+                "betaflight.fdm", np.frombuffer(fdm_bytes, dtype=np.uint8).reshape(1, -1)
+            )
+            ctx.witness_bytes(
+                "betaflight.rc", np.frombuffer(rc_bytes, dtype=np.uint8).reshape(1, -1)
+            )
+
+        s.lockstep_response = False
+        s.motor_response = False
+        if replaying:
+            raw_reply = bytes(replay_bytes[0])
+            s.motors = ServoPacket.from_bytes(raw_reply).motor_speed.astype(np.float64, copy=False)
+            s.lockstep_response = True
+            s.lockstep_steps += 1
+            s.motor_response = bool(s.motors.shape == (4,) and np.all(np.isfinite(s.motors)))
+        else:
+            try:
+                steps_before = b.step_count
+                s.motors = b.step(fdm, _rc_packet).astype(np.float64, copy=False)
+                s.lockstep_response = b.step_count > steps_before
+                if s.lockstep_response:
+                    s.lockstep_steps += 1
+                    s.motor_response = bool(
+                        s.motors.shape == (4,) and np.all(np.isfinite(s.motors))
+                    )
+                if witness_active:
+                    raw_reply = ServoPacket(motor_speed=s.motors.astype(np.float32)).pack()
+                    ctx.witness_bytes(
+                        "betaflight.servo_reply",
+                        np.frombuffer(raw_reply, dtype=np.uint8).reshape(1, -1),
+                    )
+            except TimeoutError:
+                if FAIL_FAST and s.lockstep_steps > 0:
+                    raise
+
+        s.max_motor = max(s.max_motor, float(np.max(s.motors)))
+        view.motor_command[0] = s.motors
+        if witness_active:
+            ctx.witness_bytes(
+                "betaflight.motors",
+                np.asarray(s.motors, dtype="<f8").view(np.uint8).reshape(1, -1),
+            )
+
+        if PURE_SCRIPTED:
+            t_sim = s.sim_time
+            if t_sim < command_source.boot_grace:
+                command_source.phase = "boot"
+                next_control = SemanticControl(angle_mode=False)
+            elif t_sim < command_source.boot_grace + command_source.arm_duration:
+                command_source.phase = "arm"
+                next_control = SemanticControl(armed=True, angle_mode=False)
+            elif (
+                t_sim
+                < command_source.boot_grace
+                + command_source.arm_duration
+                + command_source.throttle_duration
+            ):
+                command_source.phase = "throttle"
+                next_control = SemanticControl(
+                    throttle=command_source.flight_throttle, armed=True, angle_mode=False
+                )
+            else:
+                command_source.phase = "disarm"
+                next_control = SemanticControl(angle_mode=False)
+            s.phase = command_source.phase
+            if next_control != s.selected_control:
+                s.selected_control = next_control
+                s.rc_latch.retain_for_next_tick(semantic_to_rc(next_control))
+            view.rc_command[0] = s.rc_latch.command_for_exchange().as_array()
+            if tick >= MAX_TICKS - 1:
+                if b is not None:
+                    b.stop()
+                ctx.stop_recipes()
+                _print_c0_summary(
+                    sim_time=s.sim_time,
+                    elapsed=time.time() - start_time[0],
+                    total_ticks=s.tick,
+                    sync_steps=b.step_count if b is not None else s.lockstep_steps,
+                    max_motor=s.max_motor,
+                    max_altitude=s.max_altitude,
+                    final_z=float(world_pos[6]),
+                    final_vz=float(world_vel[5]),
+                    lockstep_steps=s.lockstep_steps,
+                )
+
+
+def _sitl_pre_commit_mission(tick: int, ctx: el.WorldStepContext) -> None:
+    """Guidance, camera history, referee, and telemetry hook running after Hook 0."""
+    simulation_started[0] = True
+    if state[0] is None:
+        state[0] = SITLState(warmup_packets=int(WARMUP_S / config.dt))
+    if start_time[0] is None:
+        start_time[0] = time.time()
+
+    s = state[0]
+    s.tick = tick
+    s.sim_time = tick * config.dt
+    t = s.sim_time
+
+    barometer_fresh = tick % _barometer_tick_interval == 0
+    magnetometer_fresh = tick % _magnetometer_tick_interval == 0
+    manual_input_poll = isinstance(command_source, ManualGuidance) and (
+        tick % _manual_input_tick_interval == 0
+    )
+    audit_telemetry_poll = (
+        referee_audit_collector is not None and referee_audit_collector.telemetry_due(tick)
+    )
+
+    with ctx.batch(exchange_batch) as ex_view, ctx.batch(mission_batch) as m_view:
+        accel = ex_view.accel[0]
+        gyro = ex_view.gyro[0]
+        world_pos = ex_view.world_pos[0]
+        world_vel = ex_view.world_vel[0]
+        motors = ex_view.motor_command[0]
+        rc_sent_arr = ex_view.rc_command[0]
+
+        s.motors = motors.copy()
+        s.max_motor = max(s.max_motor, float(np.max(s.motors)))
+        s.max_altitude = max(s.max_altitude, float(world_pos[6]))
+        if BRIDGE_MODE == "pre-commit-native":
+            s.lockstep_response = True
+            s.lockstep_steps += 1
+            s.motor_response = bool(motors.shape == (4,) and np.all(np.isfinite(motors)))
+
+        command_sent = RcCommand(
+            roll=int(rc_sent_arr[0]),
+            pitch=int(rc_sent_arr[1]),
+            throttle=int(rc_sent_arr[2]),
+            yaw=int(rc_sent_arr[3]),
+            arm=int(rc_sent_arr[4]),
+            mode=int(rc_sent_arr[5]),
+        )
+        if axis_audit is not None:
+            axis_audit.observe(command_sent, gyro, s.motors)
+
+        current_truth_position = world_position_from_transform(world_pos)
+        if referee_audit_collector is not None:
+            referee_audit_collector.record_truth_read(current_truth_position)
+        if audit_telemetry_poll:
+            assert referee_audit_collector is not None
+            referee_audit_collector.record_telemetry(
+                int(m_view.last_gate_passed[0][0]),
+                tuple(float(v) for v in m_view.gate_pass_times[0]),
+            )
+
+        if barometer_fresh:
+            s.barometer = float(m_view.baro[0][0])
+        if magnetometer_fresh:
+            s.magnetometer = m_view.mag[0].copy()
+        if manual_input_poll:
+            s.manual_values = m_view.manual_control[0].copy()
+
+        frame = None
+        frame_time = None
+        frame_fresh = False
+        if fpv is not None and fpv_history is not None:
+            sample = fpv.poll(
+                lambda _name, ts: ctx.read_at(fpv_history, ts, "at_or_before"),
+                ctx.timestamp,
+                t,
+            )
+            frame = sample.frame
+            frame_time = sample.frame_time
+            frame_fresh = sample.fresh
+
+        recorder = _recorder()
+        if recorder is not None:
+            recorder.observe(
+                tick=tick,
+                sim_time=t,
+                gyro=gyro,
+                accel=accel,
+                world_pos=world_pos,
+                world_vel=world_vel,
+                barometer=s.barometer,
+                barometer_fresh=barometer_fresh,
+                magnetometer=s.magnetometer,
+                magnetometer_fresh=magnetometer_fresh,
+                frame=frame,
+                frame_time=frame_time,
+                frame_fresh=frame_fresh,
+            )
+
+        scheduled = guidance_cadence.due(tick) if guidance_mode is GuidanceMode.TRUTH else True
+        forced = (
+            guidance_mode is GuidanceMode.TRUTH
+            and not guidance_cadence.full_rate
+            and command_source.fast_update_required(
+                world_pos,
+                world_vel,
+                gyro,
+                last_gate_passed=s.last_gate_passed,
+            )
+        )
+        next_control = s.selected_control
+        if scheduled or forced:
+            if forced and not scheduled:
+                guidance_cadence.forced_updates += 1
+            progress = referee.progress()
+            update_values = {
+                "sim_time": t,
+                "tick": tick,
+                "gyro": gyro,
+                "accel": accel,
+                "barometer": s.barometer,
+                "barometer_fresh": barometer_fresh,
+                "magnetometer": s.magnetometer,
+                "magnetometer_fresh": magnetometer_fresh,
+                "frame": frame,
+                "frame_time": frame_time,
+                "frame_fresh": frame_fresh,
+                "last_gate_passed": progress.last_gate_passed,
+                "next_gate_index": progress.next_gate_index,
+                "gate_count": progress.gate_count,
+                "gate_inner_size": progress.gate_inner_size,
+            }
+            if guidance_mode is GuidanceMode.TRUTH:
+                try:
+                    truth_state = TruthState(
+                        position_enu=tuple(float(v) for v in world_pos[4:7]),
+                        velocity_enu=tuple(float(v) for v in world_vel[3:6]),
+                        orientation_xyzw=tuple(float(v) for v in world_pos[:4]),
+                    )
+                except (TypeError, ValueError, IndexError):
+                    truth_state = None
+                truth_update = TruthGuidanceUpdate(
+                    **update_values,
+                    truth_state=truth_state,
+                    gate_poses=truth_gate_poses,
+                )
+                next_control = command_source.update(truth_update)
+                s.phase = command_source.phase.name.lower()
+                phase_code = command_source.phase_code
+                if phase_code != s.guidance_phase_code:
+                    print(
+                        f"[GUIDANCE] t={t:.6f} phase={command_source.phase.name} "
+                        f"next_gate={progress.next_gate_index} "
+                        f"reason={command_source.failure_reason or 'none'}"
+                    )
+                    m_view.guidance_mode[0][0] = phase_code
+                    s.guidance_phase_code = phase_code
+            else:
+                update = GuidanceUpdate(**update_values)
+                if isinstance(command_source, (ScriptedGuidance, AuditGuidance)):
+                    next_control = command_source.update(update)
+                    s.phase = command_source.phase
+                else:
+                    command_source.accept_input(s.manual_values, time.monotonic())
+                    next_control = command_source.update(update)
+                    s.phase = "manual" if command_source.fresh else "failsafe"
+
+        if next_control != s.selected_control:
+            s.selected_control = next_control
+            s.rc_latch.retain_for_next_tick(semantic_to_rc(next_control))
+        next_command = s.rc_latch.command_for_exchange()
+        if next_command != s.rc_telemetry:
+            ex_view.rc_command[0] = next_command.as_array()
+            s.rc_telemetry = next_command
+
+        gate_event = None
+        if race_course.gates and current_truth_position is not None:
+            gate_event = referee.observe_truth(current_truth_position, t)
+            if referee_audit_collector is not None:
+                referee_audit_collector.record_scoring_tick(
+                    current_truth_position, tick, gate_event
+                )
+            if gate_event is not None:
+                s.last_gate_passed = gate_event.gate_index
+                m_view.last_gate_passed[0][0] = gate_event.gate_index
+                m_view.gate_pass_times[0] = np.array(
+                    referee.telemetry_pass_times(), dtype=np.float64
+                )
+
+        if truth_hold_referee is not None:
+            truth_hold_referee.observe_truth(
+                current_truth_position,
+                t,
+                HoldEligibility(
+                    phase_hold=command_source.phase is GuidancePhase.HOLD,
+                    armed=command_sent.arm >= RC_ARMED,
+                    angle_mode=command_sent.mode >= RC_ANGLE,
+                    lockstep_response=s.lockstep_response,
+                    motor_response=(
+                        s.motor_response and float(np.max(s.motors)) > MIN_MOTOR_RESPONSE
+                    ),
+                ),
+                gate_crossed=gate_event is not None,
+                phase_fault=command_source.phase is GuidancePhase.FAULT,
+            )
+
+        if truth_course_referee is not None:
+            truth_course_referee.observe_truth(
+                t,
+                world_pos,
+                world_vel,
+                command_sent,
+                s.motors,
+                lockstep_response=s.lockstep_response and s.motor_response,
+                race_complete=referee.progress().next_gate_index is None,
+                guidance_fault=command_source.phase is GuidancePhase.FAULT,
+            )
+
+        if t - last_print[0] >= 1.0:
+            armed = "ARMED" if np.any(s.motors > 0.02) else "DISARMED"
+            elapsed = time.time() - start_time[0]
+            rate = t / elapsed if elapsed > 0 else 0.0
+            pos_str = f"z={float(world_pos[6]):+.2f}m vz={float(world_vel[5]):+.2f}m/s"
+            with ctx.batch(debug_batch) as d_view:
+                mt = d_view.motor_thrust[0]
+                bt = d_view.body_thrust[0]
+                frc = d_view.force[0]
+                q = world_pos[:4]
+                debug_str = (
+                    f"\n    [DEBUG] motor_cmd={float(s.motors.sum()):.3f} thrust={float(mt.sum()):.2f}N"
+                    f"\n    [DEBUG] body_thrust=[{bt[3]:.1f},{bt[4]:.1f},{bt[5]:.1f}]N (linear xyz)"
+                    f"\n    [DEBUG] force=[{frc[3]:.1f},{frc[4]:.1f},{frc[5]:.1f}]N (linear xyz)"
+                    f"\n    [DEBUG] quat(xyzw)=[{q[0]:.3f},{q[1]:.3f},{q[2]:.3f},{q[3]:.3f}]"
+                )
+            print(
+                f"  t={t:5.1f}s | {s.phase:8} | {armed:8} | "
+                f"motors=[{s.motors[0]:.3f},{s.motors[1]:.3f},{s.motors[2]:.3f},{s.motors[3]:.3f}] | "
+                f"{pos_str} | {rate:.1f}x realtime{debug_str}"
+            )
+            last_print[0] = t
+
+        if tick >= MAX_TICKS - 1:
+            if bridge[0] is not None:
+                bridge[0].stop()
+            ctx.stop_recipes()
+            elapsed = time.time() - start_time[0]
+            final_z = float(world_pos[6])
+            final_vz = float(world_vel[5])
+            s.max_altitude = max(s.max_altitude, final_z)
+            print()
+            print("=" * 50)
+            print("Simulation complete!")
+            print(
+                f"  Simulated: {s.sim_time:.1f}s in {elapsed:.1f}s "
+                f"({s.sim_time / elapsed if elapsed > 0 else 0:.1f}x realtime)"
+            )
+            print(f"  Total ticks: {s.tick}")
+            print(
+                f"  Sync steps: {bridge[0].step_count if bridge[0] is not None else s.lockstep_steps}"
+            )
+            if guidance_mode is GuidanceMode.TRUTH:
+                updates = guidance_cadence.scheduled_updates + guidance_cadence.forced_updates
+                duration = (tick + 1) * config.dt
+                print(
+                    f"[GUIDANCE_RATE] hz={float(guidance_cadence.hz):g} "
+                    f"scheduled={guidance_cadence.scheduled_updates} "
+                    f"forced={guidance_cadence.forced_updates} updates={updates} "
+                    f"ticks={tick + 1} duration_s={duration:.6f} "
+                    f"effective_hz={updates / duration:.6f}"
+                )
+            print(f"  Max motor: {s.max_motor:.3f}")
+            print(f"  Final position: z={final_z:.2f}m, vz={final_vz:.2f}m/s")
+            print()
+            if fpv is not None and fpv_history is not None:
+                fpv_report[0] = fpv.finish(
+                    lambda _name, ts: ctx.read_at(fpv_history, ts, "at_or_before"),
+                    ctx.timestamp,
+                )
+                print(fpv_report[0].format())
+                print()
+            if guidance_mode is GuidanceMode.SCRIPTED and not referee_audit_requested:
+                result = evaluate_c0(
+                    lockstep_steps=s.lockstep_steps,
+                    max_motor=s.max_motor,
+                    initial_altitude=float(config.initial_position[2]),
+                    max_altitude=s.max_altitude,
+                )
+                c0_result[0] = result
+                print(result.format())
+            elif isinstance(command_source, ManualGuidance):
+                print(
+                    f"Manual input ended in {command_source.reason!r}; vehicle commanded disarmed on exit."
+                )
+            if axis_audit is not None:
+                print(axis_audit.format())
+
+
+def sitl_pre_commit_mission(tick: int, ctx: el.WorldStepContext) -> None:
+    """Track normal completion and fatal callback evidence in pre_commit mission runs."""
+    simulation_started[0] = True
+    try:
+        if callback_execution is not None:
+            callback_execution.begin(tick)
+        _sitl_pre_commit_mission(tick, ctx)
+        if callback_execution is not None:
+            callback_execution.completed(tick)
+        if tick >= MAX_TICKS - 1:
+            emit_final_results()
+    except BaseException as error:
+        if callback_execution is not None:
+            callback_execution.record_error(error)
+        raise
+
+
+# --- Legacy post_step Callback (ELODIN_BF_BRIDGE=post-step) ---
 
 def _sitl_post_step(tick: int, ctx: el.StepContext):
     """
@@ -542,20 +1229,15 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
     are exchanged first; only after the motor response does the selected source
     compute and retain the command that will be sent on tick N+1.
     """
-    # Lazy initialization - only start bridge when first tick runs
     if bridge[0] is None:
         print("[SITL] Initializing bridge...")
         bridge[0] = BetaflightSyncBridge(timeout_ms=100)
         sensor_buf[0] = SensorDataBuffer()
         state[0] = SITLState()
         bridge[0].start()
-        # Give Betaflight (started by s10) time to fully initialize
-        # Betaflight needs time to complete gyro calibration and internal setup
         print("[SITL] Waiting for Betaflight to initialize...")
         time.sleep(2)
 
-        # Warmup phase: Send some initial packets to prime Betaflight's RC processing
-        # This helps stabilize the throttle response on fresh starts
         print("[SITL] Sending warmup packets...")
         warmup_buf = SensorDataBuffer()
         warmup_fdm = warmup_buf.build_fdm()
@@ -564,7 +1246,7 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
         warmup_rc = RCPacket(timestamp=0.0, channels=warmup_channels)
 
         warmup_count = 0
-        warmup_packets = int(0.5 / config.dt)  # 500ms of warmup at PID rate
+        warmup_packets = int(0.5 / config.dt)
         state[0].warmup_packets = warmup_packets
         for i in range(warmup_packets):
             try:
@@ -573,7 +1255,7 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
                 bridge[0].step(warmup_fdm, warmup_rc)
                 warmup_count += 1
             except TimeoutError:
-                pass  # Expected during initial warmup
+                pass
         print(f"[SITL] Warmup complete ({warmup_count} responses at {config.pid_rate:.0f}Hz)")
         print("[SITL] Bridge ready")
 
@@ -584,17 +1266,11 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
     b = bridge[0]
     buf = sensor_buf[0]
 
-    # Update timing
     s.tick = tick
     s.sim_time = tick * config.dt
     t = s.sim_time
-    # The firmware rejects FDM packets older than the last warmup packet.
     packet_time = (s.warmup_packets + tick) * config.dt
 
-    # Read current state and due lower-rate samples in one DB transaction.
-    # component_batch_operation already returns fresh NumPy arrays, so the
-    # callback can transfer them to its short-lived FDM buffer without first
-    # making another copy.
     accel = _zero_sensor_vector
     gyro = _zero_sensor_vector
     barometer = s.barometer
@@ -648,9 +1324,6 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
         sensor_read_succeeded = True
         s.max_altitude = max(s.max_altitude, float(world_pos[6]))
 
-        # The batch operation returned new owned arrays. The FDM buffer keeps
-        # those arrays only until they are replaced on the next tick, so another
-        # copy here would just consume the 125 microsecond lockstep budget.
         buf.update(
             world_pos=world_pos,
             world_vel=world_vel,
@@ -664,9 +1337,6 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
             print(f"[SITL] Warning: Could not read sensor data: {e}")
         buf.timestamp = packet_time
 
-    # Send the command retained on the previous tick. A command change resets
-    # all sixteen channels, including the ten unused channels, to deterministic
-    # values; unchanged commands reuse that complete packet in the hot loop.
     command_sent = s.rc_latch.command_for_exchange()
     if command_sent != _rc_channels_command[0]:
         command_sent.fill_channels(_rc_channels_buffer)
@@ -677,8 +1347,6 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
     s.lockstep_response = False
     s.motor_response = False
     try:
-        # Synchronous lockstep: send FDM+RC, wait for motor response.
-        # Motor order is native Betaflight Quad-X: BR(0), FR(1), BL(2), FL(3).
         steps_before = b.step_count
         s.motors = b.step(fdm, _rc_packet)
         s.lockstep_response = b.step_count > steps_before
@@ -693,7 +1361,7 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
         if axis_audit is not None:
             axis_audit.observe(command_sent, gyro, s.motors)
     except TimeoutError:
-        pass  # Timeouts expected during bootgrace
+        pass
 
     frame = None
     frame_time = None
@@ -722,9 +1390,6 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
                 frame_fresh=frame_fresh,
             )
 
-    # Healthy held truth ticks do not build public progress, immutable guidance
-    # inputs, or run navigation/PD. The cheap raw guard preserves physics-rate
-    # invalid-input/crossing rejection; persistent FAULT feedback stays full-rate.
     scheduled = guidance_cadence.due(tick) if guidance_mode is GuidanceMode.TRUTH else True
     forced = (
         guidance_mode is GuidanceMode.TRUTH
@@ -795,22 +1460,14 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
                 next_control = command_source.update(update)
                 s.phase = "manual" if command_source.fresh else "failsafe"
 
-    # Most guidance ticks select the same command (manual input arrives at
-    # about 100 Hz). Preserve the one-tick latch while avoiding an 8 kHz stream
-    # of identical allocations and DB telemetry writes.
     if next_control != s.selected_control:
         s.selected_control = next_control
         s.rc_latch.retain_for_next_tick(semantic_to_rc(next_control))
-    # This is the command retained for the next lockstep exchange; hold grading
-    # below deliberately uses ``command_sent`` (the command actually exchanged).
     next_command = s.rc_latch.command_for_exchange()
     if next_command != s.rc_telemetry:
         ctx.write_component("drone.rc_command", next_command.as_array())
         s.rc_telemetry = next_command
 
-    # Referee scoring is the final post-step stage. It always consumes truth,
-    # independent of guidance mode, while guidance sees only the public progress
-    # snapshot constructed above (therefore a pass becomes visible next tick).
     gate_event = None
     if race_course.gates and current_truth_position is not None:
         gate_event = referee.observe_truth(current_truth_position, t)
@@ -854,31 +1511,25 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
             guidance_fault=command_source.phase is GuidancePhase.FAULT,
         )
 
-    # Print status every second
     if t - last_print[0] >= 1.0:
         armed = "ARMED" if np.any(s.motors > 0.02) else "DISARMED"
         elapsed = time.time() - start_time[0]
         rate = t / elapsed if elapsed > 0 else 0
-
-        # Get current position for debug output
         try:
             pos = np.array(ctx.read_component("drone.world_pos"))
-            z_pos = pos[6] if len(pos) > 6 else pos[2]  # world_pos is [qw,qx,qy,qz,x,y,z]
+            z_pos = pos[6] if len(pos) > 6 else pos[2]
             vel = np.array(ctx.read_component("drone.world_vel"))
-            z_vel = vel[5] if len(vel) > 5 else vel[2]  # world_vel is [wx,wy,wz,vx,vy,vz]
+            z_vel = vel[5] if len(vel) > 5 else vel[2]
             pos_str = f"z={z_pos:+.2f}m vz={z_vel:+.2f}m/s"
         except Exception:
             pos_str = "z=?.??m"
 
-        # DEBUG: Check what motor values the physics is seeing
         try:
             motor_cmd_db = np.array(ctx.read_component("drone.motor_command"))
             motor_thrust = np.array(ctx.read_component("drone.motor_thrust"))
             body_thrust = np.array(ctx.read_component("drone.body_thrust"))
             force = np.array(ctx.read_component("drone.force"))
             world_pos = np.array(ctx.read_component("drone.world_pos"))
-            # body_thrust layout: [τx, τy, τz, fx, fy, fz]
-            # world_pos layout: [qx, qy, qz, qw, x, y, z] (Elodin scalar-last format)
             quat_xyzw = world_pos[:4]
             debug_str = (
                 f"\n    [DEBUG] motor_cmd={motor_cmd_db.sum():.3f} thrust={motor_thrust.sum():.2f}N"
@@ -896,13 +1547,11 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
         )
         last_print[0] = t
 
-    # Check if simulation is complete - print summary and exit
     if tick >= MAX_TICKS - 1:
         b.stop()
         ctx.stop_recipes()
         elapsed = time.time() - start_time[0]
 
-        # Read final position
         try:
             final_pos = np.array(ctx.read_component("drone.world_pos"))
             final_z = final_pos[6] if len(final_pos) > 6 else final_pos[2]
@@ -949,9 +1598,6 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
                 max_altitude=s.max_altitude,
             )
             c0_result[0] = result
-
-            # C0 applies only to the default scripted source. Manual mode may
-            # legitimately remain disarmed for the entire run.
             if result.passed:
                 print("SUCCESS: SITL integration working! Drone took off!")
             elif s.lockstep_steps <= 0:
@@ -963,7 +1609,6 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
                 print("WARNING: Motors armed but no throttle response.")
             else:
                 print("WARNING: No motor response. Check Betaflight configuration.")
-
             print(result.format())
         elif isinstance(command_source, ManualGuidance):
             print(
@@ -990,18 +1635,11 @@ def sitl_post_step(tick: int, ctx: el.StepContext):
         if tick >= MAX_TICKS - 1:
             emit_final_results()
     except BaseException as error:
-        # KeyboardInterrupt/SystemExit are PyErr too: record before re-raising.
-        # The outer finally still emits the course result exactly once.
         if callback_execution is not None:
             callback_execution.record_error(error)
         raise
 
 
-# Return the next non-existent filename with auto-incremented
-# number if the pattern ends in Xs.
-#
-# e.g., `next_filename("sim_sitlXXX") -> "sim_sitl001"`
-# `next_filename("sim_sitl_mine") -> "sim_sitl_mine"`
 def next_filename(pattern: str) -> str:
     match = re.search(r"(X+)$", pattern)
     if not match:
@@ -1018,32 +1656,153 @@ def next_filename(pattern: str) -> str:
         i += 1
 
 
-# --- Run Simulation ---
-# world.run() creates a CLI - use with:
-#   python3 examples/betaflight-sitl/main.py run
-#   elodin run examples/betaflight-sitl/main.py
-#   elodin editor examples/betaflight-sitl/main.py
+def _witness_raw(value: str) -> bool | tuple[int, int]:
+    if ":" in value:
+        start, stop = value.split(":", 1)
+        return int(start), int(stop)
+    return value == "1"
 
-db_filename = next_filename("betaflight_dbXXX")
-try:
-    world.run(
-        system,
-        simulation_rate=config.pid_rate,
-        generate_real_time=True,
-        max_ticks=config.total_sim_ticks,
-        post_step=sitl_post_step,
-        db_path=db_filename,
-        interactive=False,
+
+def _build_pre_commit_hooks(native_stats_path: Path | None) -> list:
+    if BRIDGE_MODE == "pre-commit-native":
+        os.environ["ELODIN_BF_DT_S"] = f"{config.dt:.17g}"
+        os.environ["ELODIN_BF_WARMUP_S"] = f"{WARMUP_S:.17g}"
+        os.environ["ELODIN_BF_BOOT_WAIT_MS"] = str(BOOT_WAIT_MS)
+        os.environ["ELODIN_BF_TIMEOUT_MS"] = str(BRIDGE_TIMEOUT_MS)
+        os.environ["ELODIN_BF_FAIL_FAST"] = "1" if FAIL_FAST else "0"
+        os.environ["ELODIN_BF_SCRIPTED_NATIVE"] = "1" if PURE_SCRIPTED else "0"
+        os.environ["ELODIN_BF_INITIAL_ANGLE"] = "1" if initial_control.angle_mode else "0"
+        if isinstance(command_source, ScriptedGuidance):
+            os.environ["ELODIN_BF_BOOT_GRACE_S"] = f"{command_source.boot_grace:.17g}"
+            os.environ["ELODIN_BF_ARM_DURATION_S"] = f"{command_source.arm_duration:.17g}"
+            os.environ["ELODIN_BF_THROTTLE_DURATION_S"] = f"{command_source.throttle_duration:.17g}"
+            os.environ["ELODIN_BF_FLIGHT_THROTTLE"] = f"{command_source.flight_throttle:.17g}"
+        if native_stats_path is not None:
+            os.environ["ELODIN_BF_STATS_JSON"] = str(native_stats_path)
+        exchange_hook = el.NativeStepHook.load(
+            str(HOOK_LIBRARY),
+            input=exchange_batch,
+            symbol="betaflight_step",
+            workers=1,
+        )
+    else:
+        exchange_hook = _sitl_pre_commit_exchange
+
+    if PURE_SCRIPTED:
+        return [exchange_hook]
+    return [exchange_hook, sitl_pre_commit_mission]
+
+
+# --- Offline Witness Replay Mode ---
+if REPLAY_PATH:
+    replay_hooks = _build_pre_commit_hooks(None)
+    replay_result = world.replay_pre_commit(REPLAY_PATH, replay_hooks)
+    if REPLAY_RESULT_PATH:
+        out = Path(REPLAY_RESULT_PATH)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(replay_result, indent=2) + "\n", encoding="utf-8")
+    mismatch = replay_result["first_mismatch"]
+    print(
+        el.determinism.describe(mismatch)
+        if mismatch
+        else f"reproduced {replay_result['ticks']} ticks ({replay_result['bytes']} bytes)"
     )
+    sys.exit(1 if mismatch else 0)
+
+
+# --- Run Simulation ---
+_db_override = os.environ.get("ELODIN_BF_DB_PATH", "").strip()
+if _db_override:
+    db_filename = _db_override
+    if Path(db_filename).exists():
+        shutil.rmtree(db_filename) if Path(db_filename).is_dir() else Path(db_filename).unlink()
+else:
+    db_filename = next_filename("betaflight_dbXXX")
+
+_native_stats_tmp: Path | None = None
+_pre_commit_hooks = None
+if BRIDGE_MODE != "post-step":
+    if BRIDGE_MODE == "pre-commit-native" and PURE_SCRIPTED:
+        fd, tmp_name = tempfile.mkstemp(prefix="bf_native_stats_", suffix=".json")
+        os.close(fd)
+        Path(tmp_name).unlink(missing_ok=True)
+        _native_stats_tmp = Path(tmp_name)
+    _pre_commit_hooks = _build_pre_commit_hooks(_native_stats_tmp)
+
+_determinism_trace = (
+    el.DeterminismTrace(
+        WITNESS_PATH,
+        witness_plan,
+        raw=_witness_raw(WITNESS_RAW),
+        reference=WITNESS_REFERENCE,
+    )
+    if WITNESS_PATH and witness_plan is not None
+    else None
+)
+
+_run_wall_start = time.time()
+
+
+def _on_receipt(receipt: dict) -> None:
+    run_receipt[0] = receipt
+    if receipt.get("cycles", 0) > 0 or receipt.get("failed_hook") is not None:
+        simulation_started[0] = True
+
+
+try:
+    if BRIDGE_MODE == "post-step":
+        world.run(
+            system,
+            simulation_rate=config.pid_rate,
+            generate_real_time=REAL_TIME,
+            max_ticks=config.total_sim_ticks,
+            post_step=sitl_post_step,
+            db_path=db_filename,
+            interactive=False,
+            start_timestamp=START_TIMESTAMP,
+            on_receipt=_on_receipt,
+        )
+    else:
+        world.run(
+            system,
+            simulation_rate=config.pid_rate,
+            generate_real_time=REAL_TIME,
+            max_ticks=config.total_sim_ticks,
+            pre_commit=_pre_commit_hooks,
+            db_path=db_filename,
+            interactive=False,
+            start_timestamp=START_TIMESTAMP,
+            determinism_trace=_determinism_trace,
+            on_receipt=_on_receipt,
+        )
 finally:
-    # The CLI imports this file once to generate a recipe before starting the
-    # simulation child. Callback entry, not successful bridge initialization,
-    # proves execution started: even a swallowed first-tick setup error must
-    # produce one failing result rather than look like recipe generation.
+    if _native_stats_tmp is not None and _native_stats_tmp.is_file():
+        try:
+            native_stats = json.loads(_native_stats_tmp.read_text(encoding="utf-8"))
+            rows = native_stats.get("rows") or []
+            if rows:
+                row0 = rows[0]
+                if row0.get("lockstep_steps", 0) > 0 or row0.get("last_tick", 0) > 0:
+                    simulation_started[0] = True
+                if c0_result[0] is None and PURE_SCRIPTED:
+                    sim_wall = float(row0.get("sim_wall_s") or 0.0)
+                    _print_c0_summary(
+                        sim_time=(row0["last_tick"] + 1) * config.dt,
+                        elapsed=sim_wall if sim_wall > 0.0 else max(time.time() - _run_wall_start, 1e-6),
+                        total_ticks=int(row0["last_tick"]),
+                        sync_steps=int(row0["warmup_responses"]) + int(row0["lockstep_steps"]),
+                        max_motor=float(row0["max_motor"]),
+                        max_altitude=float(row0["max_altitude"]),
+                        final_z=float(row0["final_z"]),
+                        final_vz=float(row0["final_vz"]),
+                        lockstep_steps=int(row0["lockstep_steps"]),
+                    )
+        finally:
+            _native_stats_tmp.unlink(missing_ok=True)
     if simulation_started[0]:
         emit_final_results()
         finish_recording()
-# `world.run()` won't reach here unless `interactive` is false.
+
 print(f"Wrote database to: {db_filename}")
 
 if not simulation_started[0]:

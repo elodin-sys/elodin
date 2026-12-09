@@ -137,6 +137,13 @@ def shutdown_namespace(*, execution_started=True):
         "config": SimpleNamespace(pid_rate=8000, total_sim_ticks=480000),
         "sitl_post_step": None,
         "db_filename": "unused-test-db",
+        "BRIDGE_MODE": "post-step",
+        "REAL_TIME": True,
+        "START_TIMESTAMP": None,
+        "_pre_commit_hooks": None,
+        "_determinism_trace": None,
+        "_native_stats_tmp": None,
+        "_on_receipt": lambda *_args: None,
     }
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(MAIN), "exec"), ns)
     return ns, compile(ast.Module(body=[run_try], type_ignores=[]), str(MAIN), "exec")

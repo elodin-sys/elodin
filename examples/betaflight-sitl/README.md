@@ -2,9 +2,12 @@
 
 This is the reference SITL (Software-In-The-Loop) example: an Elodin physics
 simulation driving a real Betaflight flight controller in lockstep, recorded to
-a portable Elodin DB. The same integration pattern (`post_step` + `StepContext`)
-scales to HITL on the Aleph flight computer, where the on-board `elodin-db`
-service produces the same kind of self-contained recording.
+a portable Elodin DB. By default it uses Elodin's `pre_commit` hook style with
+a native Rust `el.NativeStepHook` (`hook/`) running off the Python GIL and
+background `write_behind` DB commits, with a Python `pre_commit` fallback and
+legacy `post_step` mode selectable via `ELODIN_BF_BRIDGE`. The same schema and
+external-control boundary scale to HITL on the Aleph flight computer, where the
+on-board `elodin-db` service produces the same kind of self-contained recording.
 
 ## Overview
 
@@ -158,6 +161,20 @@ and verifies the persisted settings. To do the same setup manually:
    (8kHz by default).
 
 4. **Exit screen**: Press `Ctrl+A` then `K` then `Y`
+
+### Build the Native `pre_commit` Hook
+
+```bash
+python3 examples/betaflight-sitl/hook/build.py
+```
+
+This compiles `examples/betaflight-sitl/hook` into `hook/build/release/libbetaflight_sitl_hook.{dylib,so}` implementing Elodin's `NativeStepHook` ABI v1 (`elodin_step_hook.h`). When built, `main.py` selects `pre-commit-native` automatically (`ELODIN_BF_BRIDGE=auto`); if absent, it falls back to `pre-commit-python`. Set `ELODIN_BF_BRIDGE=post-step` to compare against the legacy `post_step` bridge, or run the full 8 kHz comparison matrix:
+
+```bash
+python3 examples/betaflight-sitl/benchmark.py --sim-time 10.0
+```
+
+Set `ELODIN_BF_WITNESS_PATH=run.witness` (and optional `ELODIN_BF_WITNESS_RAW=1`) to record a BLAKE3 deterministic witness over `betaflight.fdm`, `betaflight.rc`, `betaflight.motors`, and external `betaflight.servo_reply`, then replay the hook offline without launching Betaflight via `ELODIN_BF_REPLAY=run.witness` or `elodin.determinism.replay_hook`.
 
 ### Run the Simulation
 
