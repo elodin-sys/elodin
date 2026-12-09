@@ -2611,33 +2611,71 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
         Packet::Msg(m) if m.id == SQLQuery::ID => {
             let SQLQuery(query) = m.parse::<SQLQuery>()?;
             let db = db.clone();
-            let (tokio_tx, rx) = thingbuf::mpsc::channel::<Vec<u8>>(4);
-            let res = stellarator::struc_con::tokio(move |_| async move {
-                let mut ctx = db.as_session_context()?;
-                db.insert_views(&mut ctx).await?;
-                let df = ctx.sql(&query).await?;
-                let mut stream = df.execute_stream().await?;
+            let mut tx = tx.clone();
+            stellarator::spawn(async move {
+                let Some(result) = run_until_cancelled(conn_cancel.as_ref(), async {
+                    let (tokio_tx, rx) = thingbuf::mpsc::channel::<Vec<u8>>(4);
+                    let res = stellarator::struc_con::tokio_spawn(move |_| async move {
+                        let mut ctx = db.as_session_context()?;
+                        db.insert_views(&mut ctx).await?;
+                        let df = ctx.sql(&query).await?;
+                        let mut stream = df.execute_stream().await?;
 
-                while let Some(batch) = stream.next().await {
-                    let batch = batch?;
-                    let mut buf = vec![];
-                    let mut writer =
-                        ::arrow::ipc::writer::StreamWriter::try_new(&mut buf, batch.schema_ref())?;
-                    writer.write(&batch)?;
-                    writer.finish()?;
-                    let _ = tokio_tx.send(buf).await;
-                }
-                Ok::<_, Error>(())
-            })
-            .join();
-            while let Some(batch) = rx.recv().await {
-                tx.send_msg(&ArrowIPC {
-                    batch: Some(Cow::Owned(batch)),
+                        while let Some(batch) = stream.next().await {
+                            let batch = batch?;
+                            let mut buf = vec![];
+                            let mut writer = ::arrow::ipc::writer::StreamWriter::try_new(
+                                &mut buf,
+                                batch.schema_ref(),
+                            )?;
+                            writer.write(&batch)?;
+                            writer.finish()?;
+                            if tokio_tx.send(buf).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok::<_, Error>(())
+                    })
+                    .join();
+                    while let Some(batch) = rx.recv().await {
+                        tx.send_msg(&ArrowIPC {
+                            batch: Some(Cow::Owned(batch)),
+                        })
+                        .await?;
+                    }
+                    res.await??;
+                    tx.send_msg(&ArrowIPC { batch: None }).await?;
+                    Ok::<_, Error>(())
                 })
-                .await?;
-            }
-            res.await??;
-            tx.send_msg(&ArrowIPC { batch: None }).await?;
+                .await
+                else {
+                    return;
+                };
+                match result {
+                    Ok(()) => {}
+                    Err(Error::WriteTimeout) => {
+                        finish_stream_result(
+                            Err(Error::WriteTimeout),
+                            conn_cancel.as_ref(),
+                            "sql_query",
+                        );
+                    }
+                    Err(err) if err.is_stream_closed() => {
+                        finish_stream_result(Err(err), conn_cancel.as_ref(), "sql_query");
+                    }
+                    Err(err) => {
+                        debug!(?err, "error handling sql query");
+                        if let Err(send_err) = tx
+                            .send_msg(&ErrorResponse {
+                                description: err.to_string(),
+                            })
+                            .await
+                        {
+                            finish_stream_result(Err(send_err), conn_cancel.as_ref(), "sql_query");
+                        }
+                    }
+                }
+            });
         }
         Packet::Msg(m) if m.id == SparklineQuery::ID => {
             let query = m.parse::<SparklineQuery>()?;

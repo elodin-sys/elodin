@@ -1437,6 +1437,138 @@ mod tests {
     }
 
     #[test]
+    async fn test_sql_query_non_blocking_and_lazy_schema() {
+        let (addr, _db) = setup_test_db().await.unwrap();
+        let mut client = Client::connect(addr).await.unwrap();
+
+        let metric_id = ComponentId::new("rocket.altitude");
+        client
+            .send(&SetComponentMetadata::new(metric_id, "rocket.altitude"))
+            .await
+            .0
+            .unwrap();
+        let metric_vtable = vtable([raw_field(
+            8,
+            8,
+            timestamp(
+                raw_table(0, 8),
+                schema(PrimType::F64, &[1], component(metric_id)),
+            ),
+        )]);
+        client
+            .send(&VTableMsg {
+                id: 1u16.to_le_bytes(),
+                vtable: metric_vtable,
+            })
+            .await
+            .0
+            .unwrap();
+
+        for (ts, val) in [(1_000i64, 10.0f64), (2_000, 20.0), (3_000, 30.0)] {
+            let mut table = LenPacket::table(1u16.to_le_bytes(), 16);
+            table.extend_from_slice(&ts.to_le_bytes());
+            table.extend_from_slice(&val.to_le_bytes());
+            client.send(table).await.0.unwrap();
+        }
+        sleep(Duration::from_millis(50)).await;
+
+        // Send a SQLQuery and a DumpTimeRanges back-to-back on the same connection
+        // with distinct request IDs and verify both succeed cleanly.
+        client
+            .send(
+                SQLQuery("SELECT count(*) AS n FROM rocket_altitude".to_string())
+                    .with_request_id(10),
+            )
+            .await
+            .0
+            .unwrap();
+        client
+            .send(DumpTimeRanges.with_request_id(11))
+            .await
+            .0
+            .unwrap();
+
+        let mut got_sql_batch = false;
+        let mut got_sql_done = false;
+        let mut got_ranges = false;
+        while !(got_sql_done && got_ranges) {
+            let pkt = client.rx.next_grow(vec![0_u8; 4096]).await.unwrap();
+            match pkt {
+                impeller::types::OwnedPacket::Msg(m) if m.req_id == 10 && m.id == ArrowIPC::ID => {
+                    let ipc = m.parse::<ArrowIPC<'static>>().unwrap();
+                    if ipc.batch.is_some() {
+                        got_sql_batch = true;
+                    } else {
+                        got_sql_done = true;
+                    }
+                }
+                impeller::types::OwnedPacket::Msg(m)
+                    if m.req_id == 11 && m.id == DumpTimeRangesResp::ID =>
+                {
+                    let resp = m.parse::<DumpTimeRangesResp>().unwrap();
+                    assert_eq!(resp.ranges.get(&metric_id).map(|r| r.count), Some(3));
+                    got_ranges = true;
+                }
+                other => panic!("unexpected packet: {other:?}"),
+            }
+        }
+        assert!(got_sql_batch);
+
+        // Verify information_schema.tables still exposes both the table and its _stream table.
+        client
+            .send(
+                SQLQuery(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+                        .to_string(),
+                )
+                .with_request_id(12),
+            )
+            .await
+            .0
+            .unwrap();
+        let mut table_names = Vec::new();
+        loop {
+            let pkt = client.rx.next_grow(vec![0_u8; 4096]).await.unwrap();
+            match pkt {
+                impeller::types::OwnedPacket::Msg(m) if m.req_id == 12 && m.id == ArrowIPC::ID => {
+                    let ipc = m.parse::<ArrowIPC<'static>>().unwrap();
+                    let Some(bytes) = ipc.batch else {
+                        break;
+                    };
+                    let mut decoder = arrow::ipc::reader::StreamDecoder::new();
+                    let mut buf = arrow::buffer::Buffer::from(bytes.into_owned());
+                    if let Some(batch) = decoder.decode(&mut buf).unwrap() {
+                        use arrow::array::Array;
+                        let col = batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<arrow::array::StringArray>()
+                            .unwrap();
+                        for i in 0..col.len() {
+                            table_names.push(col.value(i).to_string());
+                        }
+                    }
+                }
+                other => panic!("unexpected packet: {other:?}"),
+            }
+        }
+        assert!(table_names.iter().any(|n| n == "rocket_altitude"));
+        assert!(table_names.iter().any(|n| n == "rocket_altitude_stream"));
+
+        // Verify SQL errors still return an ErrorResponse with matching req_id.
+        client
+            .send(SQLQuery("SELECT * FROM does_not_exist".to_string()).with_request_id(13))
+            .await
+            .0
+            .unwrap();
+        match client.rx.next_grow(vec![0_u8; 4096]).await.unwrap() {
+            impeller::types::OwnedPacket::Msg(m) if m.req_id == 13 && m.id == ErrorResponse::ID => {
+            }
+            other => panic!("expected ErrorResponse for req_id 13, got {other:?}"),
+        }
+    }
+
+    #[test]
     async fn test_msg_metadata_and_get_msgs() {
         let (addr, _db) = setup_test_db().await.unwrap();
         let mut client = Client::connect(addr).await.unwrap();
