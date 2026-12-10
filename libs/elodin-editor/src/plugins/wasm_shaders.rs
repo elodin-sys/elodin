@@ -1,4 +1,4 @@
-//! Compatibility for Bevy 0.19's WebGL shaders on the WebGPU backend.
+//! Compatibility for Bevy shaders compiled for browser WebGPU.
 use super::gpu_info::GpuInfo;
 use bevy::{
     asset::AssetEventSystems,
@@ -8,45 +8,65 @@ use bevy::{
 
 pub(crate) fn plugin(app: &mut App) {
     // Patch newly loaded shaders before their asset events reach the renderer.
-    app.add_systems(PostUpdate, patch_shadow_sampling.before(AssetEventSystems));
+    app.add_systems(PostUpdate, patch_browser_shaders.before(AssetEventSystems));
 }
 
-fn patch_shadow_sampling(
+fn patch_browser_shaders(
     gpu: Option<Res<GpuInfo>>,
     mut shaders: ResMut<Assets<Shader>>,
     mut shadow_id: Local<Option<AssetId<Shader>>>,
+    mut bloom_id: Local<Option<AssetId<Shader>>>,
 ) {
-    if !gpu.is_some_and(|gpu| gpu.0.backend == wgpu::Backend::BrowserWebGpu) {
+    let Some(gpu) = gpu else { return };
+    if gpu.0.backend != wgpu::Backend::BrowserWebGpu || (!gpu.is_changed() && !shaders.is_changed())
+    {
         return;
     }
-    let Some(id) = (*shadow_id).or_else(|| {
-        shaders
+    // Shadow maps have one mip. Use explicit level zero to allow sampling in
+    // non-uniform control flow on WebGPU.
+    patch_wgsl(
+        &mut shaders,
+        &mut shadow_id,
+        |shader| matches!(&shader.import_path, ShaderImport::Custom(path) if path == "bevy_pbr::shadow_sampling"),
+        "textureSampleCompare(",
+        "textureSampleCompareLevel(",
+    );
+
+    // Naga emits the original upper bound as a 38-digit decimal literal
+    // that Safari rejects. The HDR input is rgba16float, so its largest
+    // finite channel value already bounds every finite sample.
+    patch_wgsl(
+        &mut shaders,
+        &mut bloom_id,
+        |shader| shader.path.ends_with("bevy_post_process/bloom/bloom.wgsl"),
+        "3.40282347E+37",
+        "65504.0",
+    );
+}
+
+fn patch_wgsl(
+    shaders: &mut Assets<Shader>,
+    cached_id: &mut Option<AssetId<Shader>>,
+    matches: impl Fn(&Shader) -> bool,
+    from: &str,
+    to: &str,
+) {
+    if cached_id.is_none_or(|id| !shaders.contains(id)) {
+        *cached_id = shaders
             .iter()
-            .find_map(|(id, shader)| {
-                matches!(&shader.import_path, ShaderImport::Custom(path) if path == "bevy_pbr::shadow_sampling")
-                    .then_some(id)
-            })
-    }) else {
-        return;
-    };
-    *shadow_id = Some(id);
-    let Some(shader) = shaders.get(id) else {
-        *shadow_id = None;
-        return;
-    };
-    let Source::Wgsl(source) = &shader.source else {
-        return;
-    };
-    if !source.contains("textureSampleCompare(") {
-        return;
+            .find_map(|(id, shader)| matches(shader).then_some(id));
     }
-    // The WebGL variants use implicit derivatives in non-uniform control flow.
-    // WebGPU rejects that. Shadow maps have one mip, so explicit level-zero
-    // comparisons preserve the result and satisfy WebGPU's uniformity rules.
-    // Keep WebGL unchanged: its GLSL backend needs the implicit variant.
-    let source = source.replace("textureSampleCompare(", "textureSampleCompareLevel(");
-    if let Some(mut shader) = shaders.get_mut(id) {
-        shader.source = Source::Wgsl(source.into());
+    let Some(id) = *cached_id else { return };
+    let Some(shader) = shaders.get(id) else {
+        return;
+    };
+    if let Source::Wgsl(source) = &shader.source
+        && source.contains(from)
+    {
+        let patched = source.replace(from, to);
+        if let Some(mut shader) = shaders.get_mut(id) {
+            shader.source = Source::Wgsl(patched.into());
+        }
     }
 }
 

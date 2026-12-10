@@ -801,7 +801,7 @@ impl Plugin for EditorPlugin {
             })
             .add_plugins(plugins::gpu_info::GpuInfoPlugin);
         #[cfg(target_arch = "wasm32")]
-        app.add_plugins(plugins::wasm_shadows::plugin);
+        app.add_plugins(plugins::wasm_shaders::plugin);
         // After DefaultPlugins so the render app exists for the external-texture upload.
         #[cfg(target_family = "wasm")]
         app.add_plugins(webcodecs_video::bevy::WebcodecsVideoPlugin)
