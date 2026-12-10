@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -51,30 +52,48 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
     The text is reused while the loaded modules, the files the script opened for reading, the
     environment, the arguments and the input shapes are unchanged. Files read by native code and
     values that differ per launch without passing through those, such as unseeded randomness,
-    are not tracked. `ELODIN_LOWER_CACHE=0` turns reuse off; `verify` lowers anyway and fails
-    on a difference.
+    are not tracked. Defaults off inside Monte Carlo (`ELODIN_MONTE_CARLO_CONTEXT`).
+    `ELODIN_LOWER_CACHE=0` turns reuse off; `verify` lowers anyway and fails on a difference.
+    `ELODIN_LOWER_CACHE_IGNORE_ENV` takes comma-separated env var names to omit from the key.
     """
     global _first_lowered
     if _first_lowered is None:
         _first_lowered = func
-    mode = os.environ.get("ELODIN_LOWER_CACHE") or "1"
+    default = "0" if os.environ.get("ELODIN_MONTE_CARLO_CONTEXT") else "1"
+    mode = os.environ.get("ELODIN_LOWER_CACHE") or default
     if mode == "0" or func is not _first_lowered:
         return lower_to_stablehlo(func, input_arrays)
 
     import elodin
     import jax
 
-    # Variables that cannot change the text: lowering sets JAX_ENABLE_X64 itself, the launch
-    # timestamps differ every run, and the rest is shell bookkeeping.
-    untracked = (
+    # Runtime/output and shell variables that cannot change the lowered StableHLO.
+    untracked = {
         "ELODIN_LOWER_CACHE",
-        "JAX_ENABLE_X64",
+        "ELODIN_LOWER_CACHE_IGNORE_ENV",
+        "ELODIN_DB_PATH",
+        "ELODIN_SIM_SUMMARY_JSON",
+        "ELODIN_SIM_WARMUP_TICKS",
+        "ELODIN_PLAN",
+        "ELODIN_PLAN_CACHE",
+        "ELODIN_INTERACTIVE",
+        "ELODIN_TERRAIN_OFFLINE",
+        "ELODIN_PACING_LEAD_US",
+        "ELODIN_PACING_TRACE",
         "ELODIN_SIM_ENTRY_UNIX_NS",
         "ELODIN_SIM_COMPILE_DONE_UNIX_NS",
+        "JAX_ENABLE_X64",
+        "TF_CPP_MIN_LOG_LEVEL",
+        "INVOCATION_ID",
+        "JOURNAL_STREAM",
+        "SYSTEMD_EXEC_PID",
         "OLDPWD",
         "SHLVL",
         "_",
-    )
+    }
+    for name in os.environ.get("ELODIN_LOWER_CACHE_IGNORE_ENV", "").split(","):
+        if stripped := name.strip():
+            untracked.add(stripped)
     modules = {
         file
         for module in list(sys.modules.values())
@@ -123,9 +142,15 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
 
     entry = hashlib.sha256(os.path.abspath(sys.argv[0]).encode()).hexdigest()[:16]
     slot = Path(elodin._get_cache_dir(), "stablehlo", entry)
+    cached_key, cached = "", ""
     try:
-        cached_key, _, cached = slot.read_text().partition("\n")
-    except OSError:
+        # Read only the key line on a miss so multi-GB MLIR files stay off disk and RAM.
+        with slot.open("rb") as raw:
+            cached_key = raw.readline().rstrip(b"\r\n").decode("ascii", "replace")
+            if cached_key == key:
+                with io.TextIOWrapper(raw, encoding="utf-8") as text:
+                    cached = text.read()
+    except (OSError, UnicodeDecodeError):
         cached_key, cached = "", ""
     if cached_key == key and mode != "verify":
         print("[elodin-cranelift] reusing the previous launch's StableHLO", file=sys.stderr)
@@ -139,7 +164,10 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
     scratch = slot.with_suffix(f".{os.getpid()}")
     try:
         slot.parent.mkdir(parents=True, exist_ok=True)
-        scratch.write_text(f"{key}\n{stablehlo_mlir}")
+        with scratch.open("w", encoding="utf-8") as handle:
+            handle.write(key)
+            handle.write("\n")
+            handle.write(stablehlo_mlir)
         os.replace(scratch, slot)
     except OSError:
         with contextlib.suppress(OSError):
