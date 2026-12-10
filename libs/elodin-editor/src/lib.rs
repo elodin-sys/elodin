@@ -2538,6 +2538,14 @@ fn resolve_time_range_anchors(
     } else {
         full_latest
     };
+    // At the first sample, a playhead-relative half-open window would be
+    // empty. Include that one timestamp so a rewind replaces the previous
+    // display and fetch ranges, even while playback is paused.
+    let selected_latest = if selected_latest == earliest && earliest < db_latest {
+        Timestamp(earliest.0 + 1)
+    } else {
+        selected_latest
+    };
     let selected = behavior.calculate_selected_range(earliest, selected_latest);
     (full_range, selected)
 }
@@ -2905,6 +2913,23 @@ mod time_range_tests {
         let selected = selected.expect("valid last_5s window");
         assert_eq!(selected.start, earliest);
         assert_eq!(selected.end, playhead);
+    }
+
+    #[test]
+    fn rewind_to_first_sample_selects_a_nonempty_window() {
+        let first = timestamp_secs(100);
+        let last = timestamp_secs(200);
+        for (behavior, replay) in [
+            (TimeRangeBehavior::LAST_30S, false),
+            (TimeRangeBehavior::LAST_30S, true),
+            (TimeRangeBehavior::FULL, true),
+        ] {
+            let (_, selected) = resolve_time_range_anchors(first, last, first, behavior, replay);
+            assert_eq!(selected, Ok(first..Timestamp(first.0 + 1)));
+        }
+        let (_, full) =
+            resolve_time_range_anchors(first, last, first, TimeRangeBehavior::FULL, false);
+        assert_eq!(full, Ok(first..last));
     }
 
     #[test]
