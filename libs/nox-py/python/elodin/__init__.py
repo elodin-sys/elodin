@@ -85,12 +85,14 @@ def _record_world_input(event: str, args: tuple) -> None:
             return
         resolved = os.path.abspath(os.fsdecode(path))
         if isinstance(mode, str):
-            replacing = "w" in mode or "x" in mode or ("a" in mode and not os.path.exists(resolved))
+            replacing = "w" in mode or (
+                ("x" in mode or "a" in mode) and not os.path.exists(resolved)
+            )
             reading = "r" in mode
         else:
             acc = flags & os.O_ACCMODE
-            replacing = bool(flags & (os.O_TRUNC | os.O_EXCL)) or (
-                bool(flags & os.O_CREAT) and not os.path.exists(resolved)
+            replacing = bool(flags & os.O_TRUNC) or (
+                bool(flags & (os.O_CREAT | os.O_EXCL)) and not os.path.exists(resolved)
             )
             reading = acc != os.O_WRONLY
         if replacing:
@@ -102,8 +104,7 @@ def _record_world_input(event: str, args: tuple) -> None:
         pass
 
 
-_lower_cache_default = "0" if os.environ.get("ELODIN_MONTE_CARLO_CONTEXT") else "1"
-if (os.environ.get("ELODIN_LOWER_CACHE") or _lower_cache_default) != "0":
+if os.environ.get("ELODIN_LOWER_CACHE") != "0":
     sys.addaudithook(_record_world_input)
 
 Self = TypeVar("Self")
