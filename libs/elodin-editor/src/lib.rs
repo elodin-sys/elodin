@@ -73,6 +73,7 @@ pub struct Coordinate(pub Option<GeoFrame>);
 
 /// `navigator.gpu` is not a usable adapter. Brave defines the property and
 /// still returns null from `requestAdapter()`, and wgpu then refuses WebGL.
+/// Linux Chrome does the same until Vulkan is enabled.
 #[cfg(target_arch = "wasm32")]
 static WASM_WEBGPU_ADAPTER: AtomicBool = AtomicBool::new(false);
 
@@ -84,12 +85,26 @@ static WASM_WEBGPU_ADAPTER: AtomicBool = AtomicBool::new(false);
 pub async fn prepare_wasm_graphics() {
     let available = wgpu::util::is_browser_webgpu_supported().await;
     WASM_WEBGPU_ADAPTER.store(available, Ordering::Relaxed);
-    let message: &str = if available {
-        "elodin-web: graphics backends WebGPU | WebGL"
+    let message = wasm_graphics_probe_message(available, browser_defines_navigator_gpu());
+    if available {
+        web_sys::console::log_1(&message.into());
     } else {
-        "elodin-web: no WebGPU adapter; graphics backend WebGL"
+        web_sys::console::warn_1(&message.into());
+    }
+}
+
+/// `navigator.gpu` exists. A null `requestAdapter()` is a different failure
+/// from a browser that never defined the property.
+#[cfg(target_arch = "wasm32")]
+fn browser_defines_navigator_gpu() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
     };
-    web_sys::console::log_1(&message.into());
+    let navigator = window.navigator();
+    let key = wasm_bindgen::JsValue::from_str("gpu");
+    js_sys::Reflect::get(navigator.as_ref(), &key)
+        .ok()
+        .is_some_and(|gpu| !gpu.is_undefined() && !gpu.is_null())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -103,6 +118,27 @@ pub(crate) fn wasm_render_backends(webgpu_adapter: bool) -> wgpu::Backends {
         wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL
     } else {
         wgpu::Backends::GL
+    }
+}
+
+/// Console line for the wasm graphics probe.
+///
+/// `navigator_gpu` is whether the browser defined `navigator.gpu`. Linux Chrome
+/// and Brave define it and still return null from `requestAdapter()` until
+/// Vulkan and ANGLE share one device.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+pub(crate) fn wasm_graphics_probe_message(
+    adapter_available: bool,
+    navigator_gpu: bool,
+) -> &'static str {
+    if adapter_available {
+        "elodin-web: graphics backends WebGPU | WebGL"
+    } else if navigator_gpu {
+        "elodin-web: navigator.gpu is present but requestAdapter() returned null; graphics backend WebGL. \
+         Linux Chrome and Brave need Vulkan, Default ANGLE Vulkan, and Vulkan from ANGLE \
+         (--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE). Thruster particles require WebGPU."
+    } else {
+        "elodin-web: no navigator.gpu; graphics backend WebGL. Thruster particles require WebGPU."
     }
 }
 
@@ -148,6 +184,22 @@ mod wasm_backend_tests {
     #[test]
     fn missing_adapter_is_webgl_only() {
         assert_eq!(wasm_render_backends(false), wgpu::Backends::GL);
+    }
+
+    #[test]
+    fn probe_message_names_the_linux_null_adapter_case() {
+        use super::wasm_graphics_probe_message;
+
+        assert_eq!(
+            wasm_graphics_probe_message(true, true),
+            "elodin-web: graphics backends WebGPU | WebGL"
+        );
+        let null_adapter = wasm_graphics_probe_message(false, true);
+        assert!(null_adapter.contains("requestAdapter() returned null"));
+        assert!(null_adapter.contains("Vulkan,DefaultANGLEVulkan,VulkanFromANGLE"));
+        let missing = wasm_graphics_probe_message(false, false);
+        assert!(missing.contains("no navigator.gpu"));
+        assert!(!missing.contains("requestAdapter()"));
     }
 }
 
