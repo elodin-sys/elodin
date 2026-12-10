@@ -1,6 +1,7 @@
 # Changelog
 
 ## unreleased
+- **(fix)** Stream StableHLO cache reads and writes so key mismatches on multi-GB MLIRs only read the key line instead of the whole file, disable StableHLO reuse by default inside Monte Carlo campaigns, exclude self-written files and `ELODIN_LOWER_CACHE_IGNORE_ENV` entries from the key, and default `TF_CPP_MIN_LOG_LEVEL=3` for sim launches to silence spurious XLA:CPU AOT feature warnings on Sapphire Rapids hosts.
 - **(perf)** `elodin run` and `elodin editor` reach the first tick sooner on a repeat launch. The simulation script runs once instead of twice while its recipes are unchanged, the kernels JAX compiles while building the world are kept in the Elodin cache directory, and the lowered StableHLO is reused while the loaded modules, the files the script read and the environment are unchanged. Set `ELODIN_LOWER_CACHE=0` to always lower.
 - **(breaking)** Remove the unused whole-database `truncate` feature (`elodin-db truncate`, `DB::truncate()`, and `StepContext.truncate()`). Single-log `truncate_msg_log` for camera overflow is unchanged. Removing whole-DB truncate also removes `DbSync`/`WriteBehind`'s `vtable_gen` check, fixing silent commit drops and `copy_db_to_world` world-state rewinds when external clients register tables ([#1053](https://github.com/elodin-sys/elodin/issues/1053)).
 - **(fix)** Live component streams (`VTableStream` and `StreamBehavior::RealTime`) track a monotonic `TimeSeries` write cursor (`next_latest`), so samples appended while sending the previous packet never lose a wakeup.

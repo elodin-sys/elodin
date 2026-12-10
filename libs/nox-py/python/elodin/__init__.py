@@ -30,18 +30,21 @@ from typing import (
     Union,
 )
 
-import jax
-import numpy
-from jax.tree_util import tree_flatten, tree_unflatten
-from typing_extensions import TypeVarTuple, Unpack
+# XLA:CPU AOT cache loads emit spurious feature-mismatch errors on Sapphire Rapids.
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 
-import elodin.jaxsim
+import jax  # noqa: E402
+import numpy  # noqa: E402
+from jax.tree_util import tree_flatten, tree_unflatten  # noqa: E402
+from typing_extensions import TypeVarTuple, Unpack  # noqa: E402
 
-from .elodin import *
-from . import determinism as determinism
-from . import monte_carlo as monte_carlo
-from . import ui as ui
-from .terrain import (
+import elodin.jaxsim  # noqa: E402
+
+from .elodin import *  # noqa: E402
+from . import determinism as determinism  # noqa: E402
+from . import monte_carlo as monte_carlo  # noqa: E402
+from . import ui as ui  # noqa: E402
+from .terrain import (  # noqa: E402
     Terrain as Terrain,
     TerrainRegion as TerrainRegion,
     TerrainHeightmap as TerrainHeightmap,
@@ -67,7 +70,9 @@ if jax.config.jax_compilation_cache_dir is None:
 logging.getLogger("jax._src.xla_bridge").setLevel(logging.ERROR)
 
 # Files the script opens for reading, which elodin.stablehlo adds to its reuse key.
+# Files created or truncated by this process before any read are outputs, not inputs.
 _world_inputs: set[str] = set()
+_world_outputs: set[str] = set()
 
 
 def _record_world_input(event: str, args: tuple) -> None:
@@ -76,14 +81,27 @@ def _record_world_input(event: str, args: tuple) -> None:
     # An audit hook that raises would fail the open itself.
     try:
         path, mode, flags = args
-        reading = "r" in mode if isinstance(mode, str) else flags & os.O_ACCMODE == os.O_RDONLY
-        if reading and not isinstance(path, int):
-            _world_inputs.add(os.path.abspath(os.fsdecode(path)))
+        if isinstance(path, int):
+            return
+        resolved = os.path.abspath(os.fsdecode(path))
+        if isinstance(mode, str):
+            creating = any(ch in mode for ch in ("w", "a", "x"))
+            reading = "r" in mode
+        else:
+            acc = flags & os.O_ACCMODE
+            creating = acc == os.O_WRONLY or bool(flags & (os.O_CREAT | os.O_TRUNC))
+            reading = acc != os.O_WRONLY
+        if creating:
+            if resolved not in _world_inputs:
+                _world_outputs.add(resolved)
+        elif reading and resolved not in _world_outputs:
+            _world_inputs.add(resolved)
     except Exception:
         pass
 
 
-if os.environ.get("ELODIN_LOWER_CACHE") != "0":
+_lower_cache_default = "0" if os.environ.get("ELODIN_MONTE_CARLO_CONTEXT") else "1"
+if (os.environ.get("ELODIN_LOWER_CACHE") or _lower_cache_default) != "0":
     sys.addaudithook(_record_world_input)
 
 Self = TypeVar("Self")

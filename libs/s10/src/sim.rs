@@ -157,6 +157,12 @@ impl SimRecipe {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         cmd.env("TRACY_PORT", "8089");
+        // XLA:CPU AOT cache loads emit spurious feature-mismatch errors on Sapphire Rapids.
+        if std::env::var_os("TF_CPP_MIN_LOG_LEVEL").is_none()
+            && !self.env.contains_key("TF_CPP_MIN_LOG_LEVEL")
+        {
+            cmd.env("TF_CPP_MIN_LOG_LEVEL", "3");
+        }
         cmd.envs(self.env.iter());
         let port = crate::liveness::serve_tokio().await?;
         let child = cmd

@@ -254,12 +254,12 @@ The launch plan is checked as the simulation starts. If the script's recipes cha
 The StableHLO is reused while all of these are unchanged:
 
 - the contents of the loaded Python modules outside `site-packages`, and the size and modification time of every other loaded module, so installing a different package version counts as a change;
-- the size and modification time of every file the script opened for reading after `import elodin`, such as a weights file loaded with `np.load` or a table loaded with `json.load`;
-- the environment variables, the command-line arguments, and the shapes and types of the world's components.
+- the size and modification time of every file the script opened for reading after `import elodin` (excluding files created or truncated by the same process first), such as a weights file loaded with `np.load` or a table loaded with `json.load`;
+- the environment variables (excluding Elodin runtime/output variables and any comma-separated names listed in `ELODIN_LOWER_CACHE_IGNORE_ENV`), the command-line arguments, and the shapes and types of the world's components.
 
 A reuse prints `reusing the previous launch's StableHLO`. Values that change between launches without passing through those inputs are not noticed: files read before `import elodin` or by native code, and unseeded randomness or the wall clock baked into a system. Set `ELODIN_LOWER_CACHE=0` for a script that depends on them. `ELODIN_LOWER_CACHE=verify` lowers anyway and fails if the result differs from the saved StableHLO, which checks that a script is safe to reuse.
 
-`build()`, the `bench` command and any `run()` after the first in a process always lower. Kernels and StableHLO live in the Elodin cache directory (`~/.cache/elodin-cli` on Linux). If `JAX_COMPILATION_CACHE_DIR` is set, JAX's own settings are left alone.
+`build()`, the `bench` command, Monte Carlo runs (`ELODIN_MONTE_CARLO_CONTEXT`), and any `run()` after the first in a process always lower unless `ELODIN_LOWER_CACHE` is set explicitly. Kernels and StableHLO live in the Elodin cache directory (`~/.cache/elodin-cli` on Linux). If `JAX_COMPILATION_CACHE_DIR` is set, JAX's own settings are left alone.
 
 ### _class_ `elodin.jaxsim.JaxSim`
 
