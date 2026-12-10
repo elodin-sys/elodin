@@ -576,6 +576,9 @@ def test_lowering_is_reused_until_a_source_or_a_read_file_changes(monkeypatch, t
     data = tmp_path / "table.txt"
     data.write_text("1.0\n")
     el._world_outputs.discard(os.path.abspath(str(data)))
+    # Opening an existing file in append mode preserves its prior content, so a later read tracks it.
+    with data.open("a"):
+        pass
     data.read_text()
     generated = tmp_path / "generated.toml"
     generated.write_text("v = 1\n")

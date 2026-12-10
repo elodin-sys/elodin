@@ -94,6 +94,9 @@ pub async fn run_recipe_at_with_execution(
         let mut hasher = std::hash::DefaultHasher::new();
         (sim_path.canonicalize().into_diagnostic()?, addr).hash(&mut hasher);
         path = plans.join(format!("{:016x}.toml", hasher.finish()));
+        if std::env::var_os("ELODIN_PLAN_CACHE").is_some_and(|value| value == "0") {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     // If not a s10 plan file, bail out
@@ -103,6 +106,7 @@ pub async fn run_recipe_at_with_execution(
         ));
     }
 
+    let mut from_cache = sim_path.is_some() && path.exists();
     let mut recipe = load_recipe(&path, sim_path.as_deref(), addr)?;
 
     // Run the whole sim stack (sim + Betaflight/controller/render-server) inside
@@ -177,10 +181,20 @@ pub async fn run_recipe_at_with_execution(
             });
             if result.is_err() && !sim_failed && sim_path.is_some() {
                 let _ = std::fs::remove_file(&path);
+                if from_cache && !cancel_token.is_cancelled() {
+                    info!("cached plan failed; rediscovering simulation recipes");
+                    from_cache = false;
+                    recipe = match load_recipe(&path, sim_path.as_deref(), addr) {
+                        Ok(recipe) => recipe,
+                        Err(err) => break Err(err),
+                    };
+                    continue;
+                }
             }
             break result;
         }
         info!("relaunching under the simulation's recipes");
+        from_cache = false;
         recipe = match load_recipe(&path, sim_path.as_deref(), addr) {
             Ok(recipe) => recipe,
             Err(err) => break Err(err),

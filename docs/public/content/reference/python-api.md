@@ -245,11 +245,11 @@ ELODIN_BACKEND=jax-gpu python main.py
 
 | What is reused | Reused while | Turn it off |
 |---|---|---|
-| The launch plan: the simulation and its [s10 recipes](/reference/s10) | The script declares the same recipes | Not configurable |
+| The launch plan: the simulation and its [s10 recipes](/reference/s10) | The script declares the same recipes | `ELODIN_PLAN_CACHE=0` |
 | XLA kernels JAX compiles for eager `jax.numpy` calls while the world is built | Always; JAX keys each kernel on its content | `JAX_ENABLE_COMPILATION_CACHE=false` |
 | The StableHLO that `run()` lowers the systems to, on the Cranelift backend | The inputs listed below are unchanged | `ELODIN_LOWER_CACHE=0` |
 
-The launch plan is checked as the simulation starts. If the script's recipes changed, it exits before compiling and the CLI relaunches it once with the new plan, so a recipe change costs one extra start of the script.
+The launch plan is checked as the simulation starts. If the script's recipes changed, it exits before compiling and the CLI relaunches it once with the new plan, so a recipe change costs one extra start of the script. Set `ELODIN_PLAN_CACHE=0` for a script that generates config files read by its sidecars before `world.run()`.
 
 The StableHLO is reused while all of these are unchanged:
 

@@ -75,6 +75,7 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
         "ELODIN_SIM_SUMMARY_JSON",
         "ELODIN_SIM_WARMUP_TICKS",
         "ELODIN_PLAN",
+        "ELODIN_PLAN_CACHE",
         "ELODIN_INTERACTIVE",
         "ELODIN_TERRAIN_OFFLINE",
         "ELODIN_PACING_LEAD_US",

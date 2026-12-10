@@ -85,13 +85,15 @@ def _record_world_input(event: str, args: tuple) -> None:
             return
         resolved = os.path.abspath(os.fsdecode(path))
         if isinstance(mode, str):
-            creating = any(ch in mode for ch in ("w", "a", "x"))
+            replacing = "w" in mode or "x" in mode or ("a" in mode and not os.path.exists(resolved))
             reading = "r" in mode
         else:
             acc = flags & os.O_ACCMODE
-            creating = acc == os.O_WRONLY or bool(flags & (os.O_CREAT | os.O_TRUNC))
+            replacing = bool(flags & (os.O_TRUNC | os.O_EXCL)) or (
+                bool(flags & os.O_CREAT) and not os.path.exists(resolved)
+            )
             reading = acc != os.O_WRONLY
-        if creating:
+        if replacing:
             if resolved not in _world_inputs:
                 _world_outputs.add(resolved)
         elif reading and resolved not in _world_outputs:
