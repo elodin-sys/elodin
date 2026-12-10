@@ -32,7 +32,8 @@ fn patch_browser_shaders(
         "textureSampleCompareLevel(",
     );
 
-    // Naga emits the original upper bound as a 38-digit decimal literal
+    // Match the literal in Bevy’s bloom.wgsl before Naga rewrites it.
+    // Naga emits that upper bound as a 38-digit decimal literal
     // that Safari rejects. The HDR input is rgba16float, so its largest
     // finite channel value already bounds every finite sample.
     patch_wgsl(
@@ -81,6 +82,37 @@ mod tests {
              fn shadow() { textureSampleCompare(map, sampler, uv, depth); }",
             "shadow_sampling.wgsl",
         )
+    }
+
+    #[test]
+    fn webgpu_rewrites_the_embedded_bevy_bloom_shader() {
+        use bevy::asset::io::embedded::EmbeddedAssetRegistry;
+        use bevy::post_process::bloom::BloomPlugin;
+
+        let mut app = App::new();
+        app.init_resource::<EmbeddedAssetRegistry>()
+            .init_resource::<Assets<Shader>>()
+            .insert_resource(backend(
+                wgpu::Backend::BrowserWebGpu,
+                wgpu::DeviceType::Other,
+            ))
+            .add_plugins((BloomPlugin, plugin));
+        let key = "bevy_post_process/bloom/bloom.wgsl";
+        let embedded = app
+            .world()
+            .resource::<EmbeddedAssetRegistry>()
+            .remove_asset(key.as_ref())
+            .unwrap();
+        let source = std::str::from_utf8(embedded.value()).unwrap();
+        let shader = app
+            .world_mut()
+            .resource_mut::<Assets<Shader>>()
+            .add(Shader::from_wgsl(source.to_owned(), key));
+        app.update();
+        assert!(matches!(
+            &app.world().resource::<Assets<Shader>>().get(&shader).unwrap().source,
+            Source::Wgsl(source) if source.contains("clamp(sample, vec3<f32>(0.0001), vec3<f32>(65504.0))")
+        ));
     }
 
     #[test]
