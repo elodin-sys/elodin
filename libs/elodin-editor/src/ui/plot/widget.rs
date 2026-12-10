@@ -126,20 +126,6 @@ impl WidgetSystem for PlotWidget<'_, '_> {
             ui.max_rect(),
             get_inner_rect(ui.max_rect(), telemetry),
         );
-        // The stored y window can settle on a 1-unit band that contains none of
-        // the samples (fin axis at −29 while the series is −20..0). The stroke
-        // is then clipped off the plot. Re-fit from the samples the GPU draws.
-        #[cfg(target_family = "wasm")]
-        let mut bounds = bounds;
-        #[cfg(target_family = "wasm")]
-        if graph_state.auto_y_range
-            && let Some((min_y, max_y)) = wasm_sample_y_bounds(&graph_state, &lines, &line_query)
-        {
-            graph_state.y_range = min_y..max_y;
-            bounds.min_y = min_y;
-            bounds.max_y = max_y;
-        }
-
         let line_visible_range = bounds.timestamp_range(earliest_timestamp.0);
         graph_state.visible_range = LineVisibleRange(line_visible_range.clone());
         graph_state.widget_width = ui.max_rect().width() as f64;
@@ -1547,41 +1533,6 @@ pub fn draw_tick_mark(
     );
 }
 
-/// Padded y span of the samples `visible_plot_strips` will upload.
-#[cfg(target_family = "wasm")]
-fn wasm_sample_y_bounds(
-    graph_state: &GraphState,
-    lines: &Assets<Line>,
-    handles: &Query<&LineHandle>,
-) -> Option<(f64, f64)> {
-    let full = Timestamp(i64::MIN)..Timestamp(i64::MAX);
-    let mut ymin = f32::INFINITY;
-    let mut ymax = f32::NEG_INFINITY;
-    for (entity, _) in graph_state.enabled_lines.values() {
-        let Ok(LineHandle::Timeseries(handle)) = handles.get(*entity) else {
-            continue;
-        };
-        let Some(line) = lines.get(handle) else {
-            continue;
-        };
-        for strip in line
-            .data
-            .visible_plot_strips(full.clone(), Timestamp(0), false)
-        {
-            for (_, y) in strip {
-                if y.is_finite() {
-                    ymin = ymin.min(y);
-                    ymax = ymax.max(y);
-                }
-            }
-        }
-    }
-    if !ymin.is_finite() || !ymax.is_finite() {
-        return None;
-    }
-    Some(calculate_padded_y_bounds(ymin as f64, ymax as f64))
-}
-
 pub fn sync_bounds(
     graph_state: &mut GraphState,
     selected_range: Range<Timestamp>,
@@ -1675,13 +1626,18 @@ pub fn auto_y_bounds(
             let data_range =
                 gpu::timeseries_data_range(line, selected_range.0.clone(), graph_state.graph_type);
             let summary = line.data.range_summary(data_range.clone());
-            let (line_min, line_max) = if summary.len > OVERVIEW_MAX_POINTS {
-                line.data
-                    .percentile_bounds(data_range, 1.0, 99.0)
-                    .unwrap_or((summary.min.unwrap_or(0.0), summary.max.unwrap_or(1.0)))
-            } else {
-                (summary.min.unwrap_or(0.0), summary.max.unwrap_or(1.0))
+            let (Some(min), Some(max)) = (summary.min, summary.max) else {
+                continue;
             };
+            // WASM renders the sampled strips directly, including extrema.
+            let (line_min, line_max) =
+                if !cfg!(target_family = "wasm") && summary.len > OVERVIEW_MAX_POINTS {
+                    line.data
+                        .percentile_bounds(data_range, 1.0, 99.0)
+                        .unwrap_or((min, max))
+                } else {
+                    (min, max)
+                };
 
             if line_min.is_finite() {
                 y_min = Some(y_min.map_or(line_min, |v| v.min(line_min)));
