@@ -479,6 +479,11 @@
                         </li>
                         
                         <li>
+                            <a href="/reference/python-api/#startup-caching">Startup caching</a>
+                            
+                        </li>
+                        
+                        <li>
                             <a href="/reference/python-api/#class-elodin-jaxsim-jaxsim">class elodin.jaxsim.JaxSim</a>
                             
                         </li>
@@ -1062,6 +1067,7 @@ and running the simulation. The <code>World</code> object also provides helper m
 <li><code>determinism_trace</code> : [elodin.DeterminismTrace], optional, records the run's <a href="/reference/python-api/#deterministic-witnesses">deterministic witness</a>.</li>
 </ul>
 <p>When neither <code>pre_step</code> nor <code>post_step</code> is given, no component sets <code>wait_for_write</code>, no history handle or timestamped writer was prepared, and <code>synchronous_commits</code> is <code>False</code>, a writer thread appends each commit to the DB, so DB stalls stay off the simulation thread. Clients then see a commit, and <code>last_updated</code> move past it, up to a few cycles later. The receipt's <code>sync.commits</code> says which way the run committed: <code>write_behind</code> or <code>synchronous</code>.</p>
+<p>A repeat launch reuses work from the previous one; see <a href="/reference/python-api/#startup-caching">startup caching</a>.</p>
 </li>
 <li>
 <p><code>build(system, simulation_rate, generate_real_time, telemetry_rate, default_playback_speed, max_ticks, optimize, db_path, backend, start_timestamp, workers, timing)</code> -&gt; <code>elodin.Exec</code></p>
@@ -1166,7 +1172,23 @@ and running the simulation. The <code>World</code> object also provides helper m
 <tr><td><code>jax-gpu</code></td><td>JAX</td><td><code>gpu</code></td><td>JAX GPU target</td></tr>
 </tbody></table>
 <pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> Force GPU backend regardless of backend= passed in Python</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">ELODIN_BACKEND</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#2AA198, #2AA198);">j</span><span style="color: light-dark(#2AA198, #2AA198);">a</span><span style="color: light-dark(#2AA198, #2AA198);">x</span><span style="color: light-dark(#2AA198, #2AA198);">-</span><span style="color: light-dark(#2AA198, #2AA198);">g</span><span style="color: light-dark(#2AA198, #2AA198);">p</span><span style="color: light-dark(#2AA198, #2AA198);">u</span><span style="color: light-dark(#268BD2, #268BD2);"> python</span><span style="color: light-dark(#2AA198, #2AA198);"> main.py</span></span></code></pre><h3 id="class-elodin-jaxsim-jaxsim"><em>class</em> <code>elodin.jaxsim.JaxSim</code></h3>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">ELODIN_BACKEND</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#2AA198, #2AA198);">j</span><span style="color: light-dark(#2AA198, #2AA198);">a</span><span style="color: light-dark(#2AA198, #2AA198);">x</span><span style="color: light-dark(#2AA198, #2AA198);">-</span><span style="color: light-dark(#2AA198, #2AA198);">g</span><span style="color: light-dark(#2AA198, #2AA198);">p</span><span style="color: light-dark(#2AA198, #2AA198);">u</span><span style="color: light-dark(#268BD2, #268BD2);"> python</span><span style="color: light-dark(#2AA198, #2AA198);"> main.py</span></span></code></pre><h3 id="startup-caching">Startup caching</h3>
+<p><code>elodin run</code> and <code>elodin editor</code> reuse three kinds of work from the previous launch of the same script, so a repeat launch reaches its first tick sooner:</p>
+<table><thead><tr><th>What is reused</th><th>Reused while</th><th>Turn it off</th></tr></thead><tbody>
+<tr><td>The launch plan: the simulation and its <a href="/reference/s10">s10 recipes</a></td><td>The script declares the same recipes</td><td>Not configurable</td></tr>
+<tr><td>XLA kernels JAX compiles for eager <code>jax.numpy</code> calls while the world is built</td><td>Always; JAX keys each kernel on its content</td><td><code>JAX_ENABLE_COMPILATION_CACHE=false</code></td></tr>
+<tr><td>The StableHLO that <code>run()</code> lowers the systems to, on the Cranelift backend</td><td>The inputs listed below are unchanged</td><td><code>ELODIN_LOWER_CACHE=0</code></td></tr>
+</tbody></table>
+<p>The launch plan is checked as the simulation starts. If the script's recipes changed, it exits before compiling and the CLI relaunches it once with the new plan, so a recipe change costs one extra start of the script.</p>
+<p>The StableHLO is reused while all of these are unchanged:</p>
+<ul>
+<li>the contents of the loaded Python modules outside <code>site-packages</code>, and the size and modification time of every other loaded module, so installing a different package version counts as a change;</li>
+<li>the size and modification time of every file the script opened for reading after <code>import elodin</code>, such as a weights file loaded with <code>np.load</code> or a table loaded with <code>json.load</code>;</li>
+<li>the environment variables, the command-line arguments, and the shapes and types of the world's components.</li>
+</ul>
+<p>A reuse prints <code>reusing the previous launch's StableHLO</code>. Values that change between launches without passing through those inputs are not noticed: files read before <code>import elodin</code> or by native code, and unseeded randomness or the wall clock baked into a system. Set <code>ELODIN_LOWER_CACHE=0</code> for a script that depends on them. <code>ELODIN_LOWER_CACHE=verify</code> lowers anyway and fails if the result differs from the saved StableHLO, which checks that a script is safe to reuse.</p>
+<p><code>build()</code>, the <code>bench</code> command and any <code>run()</code> after the first in a process always lower. Kernels and StableHLO live in the Elodin cache directory (<code>~/.cache/elodin-cli</code> on Linux). If <code>JAX_COMPILATION_CACHE_DIR</code> is set, JAX's own settings are left alone.</p>
+<h3 id="class-elodin-jaxsim-jaxsim"><em>class</em> <code>elodin.jaxsim.JaxSim</code></h3>
 <p>A world built for JAX by <code>World.to_jax</code>. Its state is a list of arrays, one per component, each holding every entity's value; a component held by one entity has no entity axis.</p>
 <pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="python"><span class="giallo-l"><span>sim</span><span style="color: light-dark(#859900, #859900);"> =</span><span> world</span><span>.</span><span>to_jax</span><span>(</span><span>system</span><span>,</span><span> simulation_rate</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#D33682, #D33682);">120.0</span><span>)</span></span>
 <span class="giallo-l"><span>state</span><span style="color: light-dark(#859900, #859900);"> =</span><span> sim</span><span>.</span><span>set</span><span>(</span><span>sim</span><span>.</span><span>state</span><span>,</span><span style="color: light-dark(#2AA198, #2AA198);"> &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">world_vel</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>,</span><span style="color: light-dark(#2AA198, #2AA198);"> &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">ball</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>,</span><span> [</span><span style="color: light-dark(#D33682, #D33682);">0</span><span>,</span><span style="color: light-dark(#D33682, #D33682);"> 0</span><span>,</span><span style="color: light-dark(#D33682, #D33682);"> 0</span><span>,</span><span style="color: light-dark(#D33682, #D33682);"> 1</span><span>,</span><span style="color: light-dark(#D33682, #D33682);"> 0</span><span>,</span><span style="color: light-dark(#D33682, #D33682);"> 0</span><span>]</span><span>)</span></span>

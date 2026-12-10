@@ -580,7 +580,9 @@
 <span class="giallo-l"><span>  Plan --&gt; Group[&quot;s10 group: recipes + sim&quot;]</span></span>
 <span class="giallo-l"><span>  Group --&gt; Ready[&quot;Recipes start, readiness probes pass&quot;]</span></span>
 <span class="giallo-l"><span>  Ready --&gt; Sim[&quot;Simulation starts&quot;]</span></span>
-<span class="giallo-l"><span>  Sim --&gt; Teardown[&quot;Simulation exits: SIGTERM, 2 s, SIGKILL&quot;]</span></span></code></pre><h3 id="when-to-use-a-recipe">When to use a recipe</h3>
+<span class="giallo-l"><span>  Sim --&gt; Teardown[&quot;Simulation exits: SIGTERM, 2 s, SIGKILL&quot;]</span></span></code></pre>
+<p><code>elodin editor</code> and <code>elodin run</code> skip the plan step on a repeat launch: they start from the plan the previous launch left, and the simulation checks it as it starts. If its recipes changed, it exits before compiling and the CLI relaunches once with the new plan. See <a href="/reference/python-api/#startup-caching">startup caching</a> for what else a repeat launch reuses.</p>
+<h3 id="when-to-use-a-recipe">When to use a recipe</h3>
 <table><thead><tr><th>You want to…</th><th>Use</th></tr></thead><tbody>
 <tr><td>Exchange data with external code in lockstep every tick</td><td>An in-process bridge in <code>pre_step</code> / <code>post_step</code> with <a href="/reference/python-api/#class-elodin-stepcontext"><code>StepContext</code></a>, or in <a href="/reference/python-api/#pre-commit-hooks"><code>pre_commit</code> hooks</a>; see <a href="/reference/sitl-hitl">SITL &amp; HITL</a></td></tr>
 <tr><td>Have Elodin <strong>launch and clean up</strong> an external binary next to the sim</td><td>An s10 recipe (this page)</td></tr>
@@ -776,7 +778,7 @@
 <li><code>ctx.stop_recipes()</code> does nothing under the <code>elodin</code> CLI.</li>
 <li><code>cargo</code> recipes run <code>target/debug/&lt;package name&gt;</code>. Passing <code>bin=</code> changes what is built, not what is run, so keep the binary name equal to the package name.</li>
 <li><code>sim</code> and <code>render-server</code> are reserved recipe names. Elodin adds the render server automatically when the world has <a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/sensor-camera">sensor cameras</a>.</li>
-<li>In the editor, saving <code>main.py</code> restarts the simulation but reuses the original plan. Restart the editor after adding or removing <code>world.recipe(...)</code> calls.</li>
+<li>In the editor, saving <code>main.py</code> restarts the simulation. A save that changes its <code>world.recipe(...)</code> calls also restarts the recipes with the new plan.</li>
 <li>s10 orchestration is not available on Windows.</li>
 </ul>
 <h2 id="debugging">Debugging</h2>
