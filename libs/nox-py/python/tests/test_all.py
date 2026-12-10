@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import types
 import typing as ty
 from dataclasses import dataclass
 
@@ -544,6 +545,116 @@ def test_systems_carry_their_names_into_compiled_code(tmp_path):
     subprocess.run([sys.executable, str(script)], env=env, check=True, capture_output=True)
     mlir = (tmp_path / "debug" / "stablehlo.mlir").read_text()
     assert "@__main__.drift" in mlir and "@custom" in mlir
+
+
+def test_sim_launched_under_a_stale_plan_rewrites_it_and_exits(tmp_path):
+    script = tmp_path / "sidecar.py"
+    script.write_text(
+        textwrap.dedent(
+            """\
+            import elodin as el
+
+            world = el.World()
+            world.spawn(el.Body(), name="body")
+            world.recipe(el.s10.PyRecipe.process(name="sidecar", cmd="true"))
+            world.run(el.six_dof())
+            """
+        )
+    )
+    plan = tmp_path / "plan.toml"
+    env = {**os.environ, "ELODIN_PLAN": str(plan)}
+    launch = [sys.executable, str(script), "run", "127.0.0.1:0", "--no-s10"]
+    assert subprocess.run(launch, env=env, capture_output=True).returncode == 75
+    assert "sidecar" in plan.read_text()
+
+
+def test_lowering_is_reused_until_a_source_or_a_read_file_changes(monkeypatch, tmp_path):
+    from elodin import stablehlo
+
+    source = tmp_path / "probe.py"
+    source.write_text("SCALE = 2.0\n")
+    data = tmp_path / "table.txt"
+    data.write_text("1.0\n")
+    el._world_outputs.discard(os.path.abspath(str(data)))
+    # Append and failed exclusive create preserve prior content, so a later read tracks the file.
+    with data.open("a"):
+        pass
+    with pytest.raises(FileExistsError):
+        data.open("x")
+    data.read_text()
+    generated = tmp_path / "generated.toml"
+    generated.write_text("v = 1\n")
+    generated.read_text()
+    monkeypatch.setitem(sys.modules, "probe", types.SimpleNamespace(__file__=str(source)))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("ELODIN_LOWER_CACHE_IGNORE_ENV", "IGNORED_OUT_PATH")
+    monkeypatch.setenv("IGNORED_OUT_PATH", "/tmp/run1")
+    args = (lambda x: x * 2.0, [np.zeros(3)])
+    monkeypatch.setattr(stablehlo, "_first_lowered", args[0])
+    lowerings = []
+    lower = stablehlo.lower_to_stablehlo
+    monkeypatch.setattr(
+        stablehlo, "lower_to_stablehlo", lambda *args: lowerings.append(args) or lower(*args)
+    )
+
+    first = stablehlo.lower_system_to_stablehlo(*args)
+    assert stablehlo.lower_system_to_stablehlo(*args) == first
+    assert len(lowerings) == 1
+
+    # Self-written files and ignored output env vars do not invalidate the cache.
+    generated.write_text("v = 200\n")
+    monkeypatch.setenv("IGNORED_OUT_PATH", "/tmp/run2")
+    assert stablehlo.lower_system_to_stablehlo(*args) == first
+    assert len(lowerings) == 1
+
+    source.write_text("SCALE = 3.0\n")
+    stablehlo.lower_system_to_stablehlo(*args)
+    assert len(lowerings) == 2
+
+    data.write_text("10.0\n")
+    stablehlo.lower_system_to_stablehlo(*args)
+    assert len(lowerings) == 3
+
+    other = lambda x: x * 3.0  # noqa: E731
+    assert stablehlo.lower_system_to_stablehlo(other, args[1]) != first
+    assert len(lowerings) == 4
+
+
+def test_lowering_cache_skips_monte_carlo_and_miss_reads_only_key(monkeypatch, tmp_path):
+    import hashlib
+    from pathlib import Path
+    from elodin import stablehlo
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    func = lambda x: x * 2.0  # noqa: E731
+    monkeypatch.setattr(stablehlo, "_first_lowered", func)
+    args = (func, [np.zeros(3)])
+
+    # Inside Monte Carlo the lowering cache stays off by default.
+    monkeypatch.setenv("ELODIN_MONTE_CARLO_CONTEXT", str(tmp_path / "mc.json"))
+    assert "func.func public @main" in stablehlo.lower_system_to_stablehlo(*args)
+    entry = hashlib.sha256(os.path.abspath(sys.argv[0]).encode()).hexdigest()[:16]
+    slot = Path(el._get_cache_dir(), "stablehlo", entry)
+    assert not slot.exists()
+
+    # On a key mismatch, only line 1 is read (non-UTF-8 body bytes would raise if read).
+    monkeypatch.delenv("ELODIN_MONTE_CARLO_CONTEXT")
+    slot.parent.mkdir(parents=True, exist_ok=True)
+    slot.write_bytes(b"stale-key\n\xff\xfe\xfd")
+    fresh = stablehlo.lower_system_to_stablehlo(*args)
+    assert "func.func public @main" in fresh
+    assert stablehlo.lower_system_to_stablehlo(*args) == fresh
+
+
+def test_lowering_succeeds_when_the_cache_cannot_be_written(monkeypatch, tmp_path):
+    from elodin import stablehlo
+
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(blocked))
+    func = lambda x: x * 2.0  # noqa: E731
+    monkeypatch.setattr(stablehlo, "_first_lowered", func)
+    assert "func.func public @main" in stablehlo.lower_system_to_stablehlo(func, [np.zeros(3)])
 
 
 def test_typed_recording_rejects_conflicting_metadata():
