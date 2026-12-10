@@ -35,6 +35,50 @@ Thruster particles (Hanabi) require WebGPU. With WebGPU, `atmosphere` or `earth`
 inside the schematic's `environment` enables atmosphere rendering on the active
 cinematic view. WebGL displays the scene without these effects. The native
 Cinematic Earth globe, star field and night material are not loaded in the browser.
+The status bar names the backend in use: `WebGPU` or `WebGL`.
+
+### Particles on Linux
+
+Thruster particles need WebGPU. No editor change is required. Linux browsers
+leave WebGPU off until you turn it on, and the status bar then stays on
+`WebGL`. Hovering that label says particles require WebGPU. After the steps
+below, relaunch the browser and confirm the status bar says `WebGPU`.
+
+**Chrome.** Open `chrome://flags`. Set all three of these to **Enabled**, then
+relaunch:
+
+- `#enable-vulkan`
+- `#default-angle-vulkan`
+- `#vulkan-from-angle`
+
+All three are required. On a laptop with an integrated GPU and a discrete
+NVIDIA GPU, Vulkan alone puts the page on one GPU and WebGPU on the other, and
+the editor loses the device on the first frame.
+
+**Brave.** The same three flags, at `brave://flags`.
+
+**Firefox.** Open `about:config`, accept the warning, and set
+`dom.webgpu.enabled` to `true`. Quit Firefox and open it again. Firefox keeps
+this off on Linux; the preference is the switch.
+
+The same Chrome and Brave set can be passed for one launch without changing
+the profile:
+
+```sh
+google-chrome --enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+```
+
+```sh
+brave-browser --enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+```
+
+To keep WebGPU on Intel's GPU, point that launch at Mesa's Intel Vulkan driver
+and enable only Vulkan:
+
+```sh
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json \
+  google-chrome --enable-features=Vulkan
+```
 
 ## Hosted database
 
