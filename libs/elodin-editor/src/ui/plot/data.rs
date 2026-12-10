@@ -1921,28 +1921,15 @@ impl<D: Immutable + IntoBytes + BoundOrd + Clone + Debug> Chunk<D> {
             gpu: Default::default(),
             gpu_dirty: Arc::new(AtomicBool::new(true)),
         };
-        let (min, max) = data
-            .cpu()
-            .iter()
-            .fold((None::<D>, None::<D>), |(min_acc, max_acc), x| {
-                let min_acc = Some(match min_acc {
-                    Some(m) => m.min(x.clone()),
-                    None => x.clone(),
-                });
-                let max_acc = Some(match max_acc {
-                    Some(m) => m.max(x.clone()),
-                    None => x.clone(),
-                });
-                (min_acc, max_acc)
-            });
-
-        let summary = ChunkSummary {
+        let mut summary = ChunkSummary {
             len: timestamps.len(),
             start_timestamp: *timestamps.first()?,
             end_timestamp: *timestamps.last()?,
-            min,
-            max,
+            ..Default::default()
         };
+        for value in data.cpu() {
+            summary.include_value(value);
+        }
         let timestamps_float = SharedBuffer {
             cpu: Vec::from_iter(
                 timestamps
@@ -1975,8 +1962,7 @@ impl<D: Immutable + IntoBytes + BoundOrd + Clone + Debug> Chunk<D> {
                 len: 0,
                 start_timestamp: timestamp,
                 end_timestamp: timestamp,
-                min: Some(value.clone()),
-                max: Some(value.clone()),
+                ..Default::default()
             },
         };
         chunk.push(timestamp, earliest_timestamp, value);
@@ -2007,10 +1993,7 @@ impl<D: Immutable + IntoBytes + BoundOrd + Clone + Debug> Chunk<D> {
         self.summary.len += 1;
         self.summary.start_timestamp = self.summary.start_timestamp.min(timestamp);
         self.summary.end_timestamp = self.summary.end_timestamp.max(timestamp);
-        let min = self.summary.min.get_or_insert_with(|| value.clone());
-        *min = min.clone().min(value.clone());
-        let max = self.summary.max.get_or_insert_with(|| value.clone());
-        *max = max.clone().max(value.clone());
+        self.summary.include_value(&value);
 
         Some(())
     }
@@ -2044,6 +2027,19 @@ impl<D: Clone + BoundOrd> ChunkSummary<D> {
 }
 
 impl<D: Clone + BoundOrd> ChunkSummary<D> {
+    fn include_value(&mut self, value: &D) {
+        if value.is_finite() {
+            self.min = Some(match self.min.take() {
+                Some(min) => min.min(value.clone()),
+                None => value.clone(),
+            });
+            self.max = Some(match self.max.take() {
+                Some(max) => max.max(value.clone()),
+                None => value.clone(),
+            });
+        }
+    }
+
     fn add_summary(&mut self, summary: &Self) {
         self.start_timestamp = self.start_timestamp.min(summary.start_timestamp);
         self.end_timestamp = self.end_timestamp.max(summary.end_timestamp);
@@ -2267,14 +2263,7 @@ impl<D: Clone + BoundOrd + Immutable + IntoBytes + Debug> LineTree<D> {
                     clipped.len += 1;
                     clipped.start_timestamp = clipped.start_timestamp.min(*timestamp);
                     clipped.end_timestamp = clipped.end_timestamp.max(*timestamp);
-                    clipped.min = Some(match clipped.min {
-                        Some(min) => min.min(value.clone()),
-                        None => value.clone(),
-                    });
-                    clipped.max = Some(match clipped.max {
-                        Some(max) => max.max(value.clone()),
-                        None => value.clone(),
-                    });
+                    clipped.include_value(value);
                 }
                 summary.add_summary(&clipped);
                 summary
@@ -2323,7 +2312,7 @@ impl<D: Clone + BoundOrd + Immutable + IntoBytes + Debug> LineTree<D> {
         for slice in slices {
             while next < base + slice.len() {
                 let v = slice[next - base];
-                if value_is_finite(&v) {
+                if v.is_finite() {
                     values.push(v);
                 }
                 next += step;
@@ -3259,15 +3248,6 @@ pub(crate) fn chunk_visible_offsets(
     (end_offset > start_offset).then_some((start_offset, end_offset))
 }
 
-fn value_is_finite<D: Copy>(v: &D) -> bool {
-    if std::mem::size_of::<D>() == 4 {
-        let v_f32: f32 = unsafe { std::mem::transmute_copy(v) };
-        v_f32.is_finite()
-    } else {
-        true
-    }
-}
-
 /// Stride that fits a visible strip of `index_count` indices, spread over
 /// `chunk_count` chunks, into [`INDEX_BUFFER_LEN`].
 ///
@@ -3300,6 +3280,27 @@ pub const MAX_INDEX_STEP_DOUBLINGS: usize = 26;
 mod tests {
     use super::*;
     use impeller_wkt::ComponentValue;
+
+    #[test]
+    fn plot_bounds_ignore_non_finite_values_in_stored_live_and_clipped_chunks() {
+        let mut tree = LineTree::<f32>::default();
+        let timestamps = [0, 1, 2, 3, 4].map(Timestamp);
+        let values = [f32::NEG_INFINITY, 8.0, f32::INFINITY, 3.0, f32::NAN];
+        tree.insert(Chunk::from_iter(&timestamps, Timestamp(0), values.into_iter()).unwrap());
+        let mut live = Chunk::from_initial_value(Timestamp(5), Timestamp(0), f32::INFINITY);
+        live.push(Timestamp(6), Timestamp(0), -2.0).unwrap();
+        tree.insert(live);
+
+        for (start, end, len, bounds) in [
+            (0, 6, 7, (Some(-2.0), Some(8.0))),
+            (2, 4, 3, (Some(3.0), Some(3.0))),
+            (4, 5, 2, (None, None)),
+        ] {
+            let summary = tree.range_summary(Timestamp(start)..Timestamp(end));
+            assert_eq!(summary.len, len);
+            assert_eq!((summary.min, summary.max), bounds);
+        }
+    }
 
     #[test]
     fn next_timestamp_advances_by_one_microsecond() {
@@ -6127,11 +6128,18 @@ fn for_each_strip_index(
 }
 
 pub trait BoundOrd {
+    fn is_finite(&self) -> bool {
+        true
+    }
     fn min(self, val: Self) -> Self;
     fn max(self, val: Self) -> Self;
 }
 
 impl BoundOrd for f32 {
+    fn is_finite(&self) -> bool {
+        f32::is_finite(*self)
+    }
+
     fn min(self, val: f32) -> Self {
         self.min(val)
     }
