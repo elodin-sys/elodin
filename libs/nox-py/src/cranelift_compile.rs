@@ -46,6 +46,7 @@ pub fn compile_cranelift_module(
     py: Python<'_>,
     compiled_system: &CompiledSystem,
     world: &World,
+    reuse_lowering: bool,
 ) -> Result<CraneliftExec, Error> {
     let func = noxpr_to_callable(compiled_system.computation.func.clone());
 
@@ -68,7 +69,12 @@ pub fn compile_cranelift_module(
     }
 
     let stablehlo = py.import("elodin.stablehlo")?;
-    let lower_fn: Py<PyAny> = stablehlo.getattr("lower_to_stablehlo")?.into();
+    let lower = if reuse_lowering {
+        "lower_system_to_stablehlo"
+    } else {
+        "lower_to_stablehlo"
+    };
+    let lower_fn: Py<PyAny> = stablehlo.getattr(lower)?.into();
 
     let py_input_arrays = pyo3::types::PyList::new(py, input_arrays.iter().map(|a| a.bind(py)))?;
     let func_for_xla = func.clone_ref(py);
