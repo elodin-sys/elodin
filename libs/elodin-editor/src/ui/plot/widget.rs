@@ -126,20 +126,6 @@ impl WidgetSystem for PlotWidget<'_, '_> {
             ui.max_rect(),
             get_inner_rect(ui.max_rect(), telemetry),
         );
-        // The stored y window can settle on a 1-unit band that contains none of
-        // the samples (fin axis at −29 while the series is −20..0). The stroke
-        // is then clipped off the plot. Re-fit from the samples the GPU draws.
-        #[cfg(target_family = "wasm")]
-        let mut bounds = bounds;
-        #[cfg(target_family = "wasm")]
-        if graph_state.auto_y_range
-            && let Some((min_y, max_y)) = wasm_sample_y_bounds(&graph_state, &lines, &line_query)
-        {
-            graph_state.y_range = min_y..max_y;
-            bounds.min_y = min_y;
-            bounds.max_y = max_y;
-        }
-
         let line_visible_range = bounds.timestamp_range(earliest_timestamp.0);
         graph_state.visible_range = LineVisibleRange(line_visible_range.clone());
         graph_state.widget_width = ui.max_rect().width() as f64;
@@ -800,7 +786,7 @@ impl TimeseriesPlot {
                 let start = self.selected_range.start;
                 let end = visible_time_range.end;
                 let start_count =
-                    (visible_time_range.start.0 - start.0) / step_size_micro as i64 - 1;
+                    visible_time_range.start.0.saturating_sub(start.0) / step_size_micro as i64 - 1;
                 let end_count = end.0.saturating_sub(start.0) / step_size_micro as i64 + 1;
 
                 for i in start_count..=end_count {
@@ -946,7 +932,8 @@ impl TimeseriesPlot {
                         ui.add(time_label(time));
                         // Convert microseconds to nanoseconds for consistent precision
                         let offset = hifitime::Duration::from_nanoseconds(
-                            ((timestamp.0 - self.selected_range.start.0) as f64) * 1_000.0,
+                            (timestamp.0.saturating_sub(self.selected_range.start.0) as f64)
+                                * 1_000.0,
                         );
                         ui.label(PrettyDuration(offset).to_string());
                         let mut current_component_path: Option<&ComponentPath> = None;
@@ -1111,20 +1098,29 @@ impl TimeseriesPlot {
         // Only show time-related context menu for time-based plots
         if self.x_axis_mode.is_time_based() {
             let context_menu = response.context_menu(|ui| {
-                if ui.button("Set Time Range to Viewport Bounds").clicked() {
+                // Viewport offsets are relative to earliest, so an unset origin would store a sentinel range.
+                let known = self.earliest_timestamp != Timestamp(i64::MAX);
+                let button = egui::Button::new("Set Time Range to Viewport Bounds");
+                if ui.add_enabled(known, button).clicked() {
                     let (start, end) = if self.x_axis_mode.is_relative() {
                         // For relative time plots, bounds.min_x/max_x are in seconds
                         // Convert to microseconds before adding to earliest_timestamp
-                        let start_micros =
-                            (self.bounds.min_x * 1_000_000.0) as i64 + self.earliest_timestamp.0;
-                        let end_micros =
-                            (self.bounds.max_x * 1_000_000.0) as i64 + self.earliest_timestamp.0;
+                        let start_micros = ((self.bounds.min_x * 1_000_000.0) as i64)
+                            .saturating_add(self.earliest_timestamp.0);
+                        let end_micros = ((self.bounds.max_x * 1_000_000.0) as i64)
+                            .saturating_add(self.earliest_timestamp.0);
                         (Timestamp(start_micros), Timestamp(end_micros))
                     } else {
                         // For absolute time plots, bounds.min_x/max_x are already in microseconds
                         (
-                            Timestamp((self.bounds.min_x as i64) + self.earliest_timestamp.0),
-                            Timestamp((self.bounds.max_x as i64) + self.earliest_timestamp.0),
+                            Timestamp(
+                                (self.bounds.min_x as i64)
+                                    .saturating_add(self.earliest_timestamp.0),
+                            ),
+                            Timestamp(
+                                (self.bounds.max_x as i64)
+                                    .saturating_add(self.earliest_timestamp.0),
+                            ),
                         )
                     };
                     graph_state.zoom_factor = Vec2::new(1.0, 1.0);
@@ -1219,8 +1215,10 @@ impl TimeseriesPlot {
                 // For relative time or numeric XY, x values are in seconds/numeric units
                 let relative_seconds = plot_point.x;
                 // Convert to timestamp for internal use
-                let timestamp =
-                    Timestamp((relative_seconds * 1_000_000.0) as i64 + self.earliest_timestamp.0);
+                let timestamp = Timestamp(
+                    ((relative_seconds * 1_000_000.0) as i64)
+                        .saturating_add(self.earliest_timestamp.0),
+                );
                 (timestamp, Some(relative_seconds))
             } else {
                 // For absolute timestamp mode
@@ -1228,7 +1226,7 @@ impl TimeseriesPlot {
                 let timestamp = Timestamp(
                     (((inner_point_pos.x / self.rect.width()) as f64 * self.bounds.width()
                         + self.bounds.min_x) as i64)
-                        + self.earliest_timestamp.0,
+                        .saturating_add(self.earliest_timestamp.0),
                 );
                 (timestamp, None)
             };
@@ -1312,8 +1310,12 @@ impl TimeseriesPlot {
             let tick_pos = match self.x_axis_mode {
                 XAxisMode::TimestampRelative => {
                     // For relative time, convert current_timestamp to relative seconds
-                    let relative_seconds =
-                        (self.current_timestamp.0 - self.earliest_timestamp.0) as f64 / 1_000_000.0;
+                    let relative_seconds = self
+                        .current_timestamp
+                        .0
+                        .saturating_sub(self.earliest_timestamp.0)
+                        as f64
+                        / 1_000_000.0;
                     if relative_seconds >= self.bounds.min_x
                         && relative_seconds <= self.bounds.max_x
                     {
@@ -1357,8 +1359,14 @@ impl TimeseriesPlot {
         if self.x_axis_mode.is_relative() {
             // For relative time/numeric plots, bounds.min_x/max_x are in seconds
             // Convert to microseconds before adding to earliest_timestamp
-            Timestamp((self.bounds.min_x * 1_000_000.0) as i64 + self.earliest_timestamp.0)
-                ..Timestamp((self.bounds.max_x * 1_000_000.0) as i64 + self.earliest_timestamp.0)
+            Timestamp(
+                ((self.bounds.min_x * 1_000_000.0) as i64)
+                    .saturating_add(self.earliest_timestamp.0),
+            )
+                ..Timestamp(
+                    ((self.bounds.max_x * 1_000_000.0) as i64)
+                        .saturating_add(self.earliest_timestamp.0),
+                )
         } else {
             // For absolute time plots, bounds.min_x/max_x are already in microseconds
             Timestamp((self.bounds.min_x as i64).saturating_add(self.earliest_timestamp.0))
@@ -1547,41 +1555,6 @@ pub fn draw_tick_mark(
     );
 }
 
-/// Padded y span of the samples `visible_plot_strips` will upload.
-#[cfg(target_family = "wasm")]
-fn wasm_sample_y_bounds(
-    graph_state: &GraphState,
-    lines: &Assets<Line>,
-    handles: &Query<&LineHandle>,
-) -> Option<(f64, f64)> {
-    let full = Timestamp(i64::MIN)..Timestamp(i64::MAX);
-    let mut ymin = f32::INFINITY;
-    let mut ymax = f32::NEG_INFINITY;
-    for (entity, _) in graph_state.enabled_lines.values() {
-        let Ok(LineHandle::Timeseries(handle)) = handles.get(*entity) else {
-            continue;
-        };
-        let Some(line) = lines.get(handle) else {
-            continue;
-        };
-        for strip in line
-            .data
-            .visible_plot_strips(full.clone(), Timestamp(0), false)
-        {
-            for (_, y) in strip {
-                if y.is_finite() {
-                    ymin = ymin.min(y);
-                    ymax = ymax.max(y);
-                }
-            }
-        }
-    }
-    if !ymin.is_finite() || !ymax.is_finite() {
-        return None;
-    }
-    Some(calculate_padded_y_bounds(ymin as f64, ymax as f64))
-}
-
 pub fn sync_bounds(
     graph_state: &mut GraphState,
     selected_range: Range<Timestamp>,
@@ -1675,13 +1648,18 @@ pub fn auto_y_bounds(
             let data_range =
                 gpu::timeseries_data_range(line, selected_range.0.clone(), graph_state.graph_type);
             let summary = line.data.range_summary(data_range.clone());
-            let (line_min, line_max) = if summary.len > OVERVIEW_MAX_POINTS {
-                line.data
-                    .percentile_bounds(data_range, 1.0, 99.0)
-                    .unwrap_or((summary.min.unwrap_or(0.0), summary.max.unwrap_or(1.0)))
-            } else {
-                (summary.min.unwrap_or(0.0), summary.max.unwrap_or(1.0))
+            let (Some(min), Some(max)) = (summary.min, summary.max) else {
+                continue;
             };
+            // WASM renders the sampled strips directly, including extrema.
+            let (line_min, line_max) =
+                if !cfg!(target_family = "wasm") && summary.len > OVERVIEW_MAX_POINTS {
+                    line.data
+                        .percentile_bounds(data_range, 1.0, 99.0)
+                        .unwrap_or((min, max))
+                } else {
+                    (min, max)
+                };
 
             if line_min.is_finite() {
                 y_min = Some(y_min.map_or(line_min, |v| v.min(line_min)));
