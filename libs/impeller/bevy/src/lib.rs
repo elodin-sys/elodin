@@ -1953,21 +1953,17 @@ pub struct MsgRequestIdHandlers(
 
 type MsgReplySystemId = SystemId<InRef<'static, OwnedPacket<PacketGrantR>>, bool>;
 
-#[derive(Resource, Default, Deref, DerefMut)]
-pub struct MsgRequestQueue(pub VecDeque<(LenPacket, MsgReplySystemId)>);
-
 /// Bounds memory when the DB stops answering; past them a request fails locally.
 const MAX_QUEUED_REQUESTS: usize = 1024;
 const MAX_QUEUED_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
-/// Main-connection requests waiting for a free request ID or outgoing channel room.
-#[derive(Resource, Default)]
-pub struct RequestQueue {
+#[derive(Default)]
+pub struct PendingRequestQueue {
     pending: VecDeque<(LenPacket, MsgReplySystemId)>,
     bytes: usize,
 }
 
-impl RequestQueue {
+impl PendingRequestQueue {
     /// Drops every queued request without calling its handler.
     pub fn cancel(&mut self, commands: &mut Commands) {
         for (_, handler) in self.pending.drain(..) {
@@ -1975,26 +1971,58 @@ impl RequestQueue {
         }
         self.bytes = 0;
     }
+
+    fn enqueue(&mut self, request: LenPacket, system_id: MsgReplySystemId) -> bool {
+        if self.pending.len() >= MAX_QUEUED_REQUESTS
+            || request.inner.len() > MAX_QUEUED_REQUEST_BYTES - self.bytes
+        {
+            return false;
+        }
+        self.bytes += request.inner.len();
+        self.pending.push_back((request, system_id));
+        true
+    }
+
+    fn take_stale_series(&mut self) -> VecDeque<(LenPacket, MsgReplySystemId)> {
+        let (stale, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|(request, _)| {
+                let id = [request.inner[5], request.inner[6]];
+                id == GetTimeSeries::ID || id == impeller_wkt::GetTimeSeriesPredecessor::ID
+            });
+        self.pending = kept;
+        self.bytes -= stale
+            .iter()
+            .map(|(request, _)| request.inner.len())
+            .sum::<usize>();
+        stale
+    }
+
+    fn take_all(&mut self) -> VecDeque<(LenPacket, MsgReplySystemId)> {
+        self.bytes = 0;
+        std::mem::take(&mut self.pending)
+    }
 }
+
+/// Msg-connection requests waiting for a free request ID or outgoing channel room.
+#[derive(Resource, Default, Deref, DerefMut)]
+pub struct MsgRequestQueue(pub PendingRequestQueue);
+
+/// Main-connection requests waiting for a free request ID or outgoing channel room.
+#[derive(Resource, Default, Deref, DerefMut)]
+pub struct RequestQueue(pub PendingRequestQueue);
 
 /// A seek makes queued series reads stale. They fail locally so their callers
 /// read the new position instead of waiting behind them; other queued
 /// requests, such as schema and metadata reads, keep their order.
 pub fn cancel_queued_series_requests(world: &mut World) {
-    let Some(mut queue) = world.get_resource_mut::<RequestQueue>() else {
-        return;
-    };
-    let (stale, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut queue.pending)
-        .into_iter()
-        .partition(|(request, _)| {
-            let id = [request.inner[5], request.inner[6]];
-            id == GetTimeSeries::ID || id == impeller_wkt::GetTimeSeriesPredecessor::ID
-        });
-    queue.pending = kept;
-    queue.bytes -= stale
-        .iter()
-        .map(|(request, _)| request.inner.len())
-        .sum::<usize>();
+    let mut stale = VecDeque::new();
+    if let Some(mut queue) = world.get_resource_mut::<RequestQueue>() {
+        stale.extend(queue.take_stale_series());
+    }
+    if let Some(mut queue) = world.get_resource_mut::<MsgRequestQueue>() {
+        stale.extend(queue.take_stale_series());
+    }
     if stale.is_empty() {
         return;
     }
@@ -2007,11 +2035,14 @@ pub fn cancel_queued_series_requests(world: &mut World) {
 }
 
 pub fn cancel_queued_requests(world: &mut World) {
-    let Some(mut queue) = world.get_resource_mut::<RequestQueue>() else {
-        return;
-    };
-    queue.bytes = 0;
-    for (_, handler) in std::mem::take(&mut queue.pending) {
+    let mut handlers = VecDeque::new();
+    if let Some(mut queue) = world.get_resource_mut::<RequestQueue>() {
+        handlers.extend(queue.take_all());
+    }
+    if let Some(mut queue) = world.get_resource_mut::<MsgRequestQueue>() {
+        handlers.extend(queue.take_all());
+    }
+    for (_, handler) in handlers {
         if let Err(err) = world.unregister_system(handler) {
             bevy::log::error!(?err, "failed to unregister queued request handler");
         }
@@ -2487,15 +2518,11 @@ where
 
         debug!("registered reply handler {system_id:?}");
         let mut queue = world.resource_mut::<RequestQueue>();
-        if queue.pending.len() >= MAX_QUEUED_REQUESTS
-            || self.request.inner.len() > MAX_QUEUED_REQUEST_BYTES - queue.bytes
-        {
+        if !queue.enqueue(self.request, system_id) {
             bevy::log::warn!("main request queue is full; failing the request");
             fail_request(world, system_id, "main request queue capacity exceeded");
             return;
         }
-        queue.bytes += self.request.inner.len();
-        queue.pending.push_back((self.request, system_id));
         flush_request_queue(world);
     }
 }
@@ -2595,96 +2622,63 @@ where
         // TODO: This runs fairly often, and it registers a system each time. We
         // should look for a different way to do this.
         debug!("registered msg reply handler {system_id:?}");
-        let req_id = {
-            let handlers = world.resource::<MsgRequestIdHandlers>();
-            let occupied: std::collections::HashSet<RequestId> = handlers.keys().copied().collect();
-            let mut alloc = world.resource_mut::<MsgRequestIdAlloc>();
-            alloc.alloc_next_id_avoiding(&occupied)
-        };
-
-        let Some(req_id) = req_id else {
-            world
-                .resource_mut::<MsgRequestQueue>()
-                .push_back((self.request, system_id));
+        let mut queue = world.resource_mut::<MsgRequestQueue>();
+        if !queue.enqueue(self.request, system_id) {
+            bevy::log::warn!("msg request queue is full; failing the request");
+            fail_request(world, system_id, "msg request queue capacity exceeded");
             return;
-        };
-
-        if let Some(old) = world
-            .resource_mut::<MsgRequestIdHandlers>()
-            .insert(req_id, system_id)
-        {
-            bevy::log::warn!(req_id, "RequestId collision — overwriting existing handler");
-            if let Err(err) = world.unregister_system(old) {
-                bevy::log::error!(?err, "failed to unregister collided system");
-            }
         }
-
-        let request = self.request.with_request_id(req_id);
-        let sent = world
-            .get_resource_mut::<MsgPacketTx>()
-            .and_then(|msg_tx| msg_tx.0.try_send(Some(request)).ok())
-            .is_some();
-        if !sent {
-            let mut handlers = world
-                .get_resource_mut::<MsgRequestIdHandlers>()
-                .expect("missing MsgRequestIdHandlers");
-            handlers.remove(&req_id);
-            if let Err(err) = world.unregister_system(system_id) {
-                bevy::log::error!(?err, "failed to unregister msg reply handler");
-            }
-            bevy::log::error!(
-                "msg connection not available — cannot send request; ensure the editor/run process is connected to Elodin DB so sensor camera and msg backfill work"
-            );
-        }
+        flush_msg_request_queue(world);
     }
 }
 
 pub fn flush_msg_request_queue(world: &mut World) {
-    while let Some((request, system_id)) = world
-        .get_resource_mut::<MsgRequestQueue>()
-        .and_then(|mut q| q.pop_front())
-    {
-        let req_id = {
-            let handlers = world.resource::<MsgRequestIdHandlers>();
-            let occupied: std::collections::HashSet<RequestId> = handlers.keys().copied().collect();
-            let mut alloc = world.resource_mut::<MsgRequestIdAlloc>();
-            alloc.alloc_next_id_avoiding(&occupied)
-        };
-
-        let Some(req_id) = req_id else {
-            world
-                .resource_mut::<MsgRequestQueue>()
-                .push_front((request, system_id));
+    loop {
+        if world.resource::<MsgRequestQueue>().pending.is_empty() {
             break;
+        }
+        let req_id = {
+            let occupied = world
+                .resource::<MsgRequestIdHandlers>()
+                .keys()
+                .copied()
+                .collect();
+            world
+                .resource_mut::<MsgRequestIdAlloc>()
+                .alloc_next_id_avoiding(&occupied)
         };
-
-        if let Some(old) = world
-            .resource_mut::<MsgRequestIdHandlers>()
-            .insert(req_id, system_id)
-        {
-            bevy::log::warn!(req_id, "RequestId collision — overwriting existing handler");
-            if let Err(err) = world.unregister_system(old) {
-                bevy::log::error!(?err, "failed to unregister collided system");
-            }
-        }
-
-        let request = request.with_request_id(req_id);
+        let Some(req_id) = req_id else { break };
+        let (request, handler) = world
+            .resource_mut::<MsgRequestQueue>()
+            .pending
+            .pop_front()
+            .expect("nonempty queue");
+        let bytes = request.inner.len();
+        let packet = request.with_request_id(req_id);
         let sent = world
-            .get_resource_mut::<MsgPacketTx>()
-            .and_then(|msg_tx| msg_tx.0.try_send(Some(request)).ok())
-            .is_some();
-        if !sent {
-            let mut handlers = world
-                .get_resource_mut::<MsgRequestIdHandlers>()
-                .expect("missing MsgRequestIdHandlers");
-            handlers.remove(&req_id);
-            if let Err(err) = world.unregister_system(system_id) {
-                bevy::log::error!(?err, "failed to unregister msg reply handler");
+            .get_resource::<MsgPacketTx>()
+            .map(|tx| tx.0.try_send(Some(packet)));
+        match sent {
+            Some(Ok(())) => {
+                world
+                    .resource_mut::<MsgRequestIdHandlers>()
+                    .insert(req_id, handler);
             }
-            bevy::log::error!(
-                "msg connection not available — cannot send request; ensure the editor/run process is connected to Elodin DB so sensor camera and msg backfill work"
-            );
+            Some(Err(err)) if err.is_full() => {
+                let mut packet = err.into_inner().expect("queued request");
+                packet.inner[7] = 0;
+                world
+                    .resource_mut::<MsgRequestQueue>()
+                    .pending
+                    .push_front((packet, handler));
+                break;
+            }
+            _ => {
+                bevy::log::warn!("msg connection is unavailable; failing a queued request");
+                fail_request(world, handler, "msg connection is unavailable");
+            }
         }
+        world.resource_mut::<MsgRequestQueue>().bytes -= bytes;
     }
 }
 
@@ -3764,8 +3758,13 @@ mod request_queue_tests {
     fn request_queue_failure_rearms_real_anchor_prefetch() {
         use bevy::ecs::system::RunSystemOnce;
 
-        let (mut world, rx) = world(1);
-        drop(rx);
+        let (mut world, _rx) = world(1);
+        let (msg_tx, msg_rx) = thingbuf::mpsc::channel(1);
+        drop(msg_rx);
+        world.insert_resource(MsgPacketTx(msg_tx));
+        world.init_resource::<MsgRequestQueue>();
+        world.init_resource::<MsgRequestIdHandlers>();
+        world.init_resource::<MsgRequestIdAlloc>();
         world.init_resource::<TelemetryCache>();
         world.init_resource::<ComponentSchemaRegistry>();
         world.init_resource::<SeriesFetchPriority>();
@@ -3794,8 +3793,53 @@ mod request_queue_tests {
             world.resource::<VisiblePrefetchState>().requests.get(&key),
             Some(PrefetchRequestState::RetryAt(_))
         ));
-        assert!(world.resource::<RequestIdHandlers>().is_empty());
-        assert!(world.resource::<RequestQueue>().pending.is_empty());
+        assert!(world.resource::<MsgRequestIdHandlers>().is_empty());
+        assert!(world.resource::<MsgRequestQueue>().pending.is_empty());
+    }
+
+    #[test]
+    fn msg_request_queue_seek_cancels_series_reads_and_keeps_other_requests() {
+        let (mut world, _rx) = world(4096);
+        let (msg_tx, _msg_rx) = thingbuf::mpsc::channel(4096);
+        world.insert_resource(MsgPacketTx(msg_tx));
+        world.init_resource::<MsgRequestQueue>();
+        world.init_resource::<MsgRequestIdHandlers>();
+        world.init_resource::<MsgRequestIdAlloc>();
+
+        let submit_msg = |world: &mut World, request: LenPacket, tag: usize| {
+            MsgReplyHandlerCommand {
+                request,
+                system: IntoSystem::into_system(
+                    move |pkt: InRef<OwnedPacket<PacketGrantR>>, mut replies: ResMut<Replies>| {
+                        replies.0.push((
+                            tag,
+                            matches!(&*pkt, OwnedPacket::Msg(m) if m.id == ErrorResponse::ID),
+                        ));
+                        true
+                    },
+                ),
+            }
+            .apply(world);
+        };
+
+        for tag in 0..255 {
+            submit_msg(&mut world, schema(), tag);
+        }
+        let series = (&GetTimeSeries {
+            id: [0, 0],
+            range: Timestamp(0)..Timestamp(10),
+            component_id: ComponentId(1),
+            limit: Some(16),
+        })
+            .into_len_packet();
+        submit_msg(&mut world, series, 255);
+        submit_msg(&mut world, schema(), 256);
+
+        cancel_queued_series_requests(&mut world);
+        world.flush();
+
+        assert_eq!(world.resource::<MsgRequestQueue>().pending.len(), 1);
+        assert_eq!(world.resource::<Replies>().0, vec![(255, true)]);
     }
 
     #[test]
