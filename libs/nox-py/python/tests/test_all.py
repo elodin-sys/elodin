@@ -657,6 +657,75 @@ def test_lowering_succeeds_when_the_cache_cannot_be_written(monkeypatch, tmp_pat
     assert "func.func public @main" in stablehlo.lower_system_to_stablehlo(func, [np.zeros(3)])
 
 
+def test_lowering_cache_externalizes_large_constants_and_preserves_debug_dumps(
+    monkeypatch, tmp_path
+):
+    import hashlib
+    from pathlib import Path
+    import numpy as onp
+    from elodin import stablehlo
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    const_dir = tmp_path / "const-cache"
+    monkeypatch.setenv("ELODIN_CACHE_DIR", str(const_dir))
+    monkeypatch.delenv("ELODIN_CRANELIFT_DEBUG_DIR", raising=False)
+    monkeypatch.delenv("ELODIN_MONTE_CARLO_CONTEXT", raising=False)
+
+    table = onp.linspace(1.0, 2.0, 150_000, dtype=onp.float64)
+
+    def lookup(idx):
+        return np.asarray(table)[idx]
+
+    sample_idx = np.array(12345, dtype=np.int32)
+    monkeypatch.setattr(stablehlo, "_first_lowered", lookup)
+    lowerings = []
+    real_lower = stablehlo.lower_to_stablehlo
+    monkeypatch.setattr(
+        stablehlo, "lower_to_stablehlo", lambda *a: lowerings.append(a) or real_lower(*a)
+    )
+
+    first = stablehlo.lower_system_to_stablehlo(lookup, [sample_idx])
+    assert len(lowerings) == 1
+    assert 'dense<"elodin-const:' in first
+    entry = hashlib.sha256(os.path.abspath(sys.argv[0]).encode()).hexdigest()[:16]
+    slot = Path(el._get_cache_dir(), "stablehlo", entry)
+    assert slot.stat().st_size < 64 * 1024
+    bins = list(const_dir.glob("*.bin"))
+    assert len(bins) == 1
+    assert bins[0].stat().st_size == table.nbytes
+
+    # Second launch hits cache without lowering.
+    second = stablehlo.lower_system_to_stablehlo(lookup, [sample_idx])
+    assert second == first
+    assert len(lowerings) == 1
+
+    # ELODIN_LOWER_CACHE=verify succeeds against externalized cached MLIR.
+    monkeypatch.setenv("ELODIN_LOWER_CACHE", "verify")
+    verified = stablehlo.lower_system_to_stablehlo(lookup, [sample_idx])
+    assert verified == first
+    assert len(lowerings) == 2
+    monkeypatch.delenv("ELODIN_LOWER_CACHE")
+
+    # Deleting the const-cache .bin triggers a clean miss and rebuilds it.
+    bins[0].unlink()
+    rebuilt = stablehlo.lower_system_to_stablehlo(lookup, [sample_idx])
+    assert rebuilt == first
+    assert len(lowerings) == 3
+    assert len(list(const_dir.glob("*.bin"))) == 1
+
+    # ELODIN_CRANELIFT_DEBUG_DIR bypasses externalization and writes standalone inline hex MLIR.
+    debug_dir = tmp_path / "debug"
+    monkeypatch.setenv("ELODIN_CRANELIFT_DEBUG_DIR", str(debug_dir))
+    raw = stablehlo.lower_system_to_stablehlo(lookup, [sample_idx])
+    assert len(lowerings) == 4
+    assert 'dense<"elodin-const:' not in raw
+    assert 'dense<"0x' in raw
+    dumped = (debug_dir / "stablehlo.mlir").read_text()
+    assert 'dense<"elodin-const:' not in dumped
+    assert 'dense<"0x' in dumped
+    assert (debug_dir / "compile_context.json").is_file()
+
+
 def test_typed_recording_rejects_conflicting_metadata():
     with pytest.raises(ValueError, match="record_every_tick"):
         el.Component(

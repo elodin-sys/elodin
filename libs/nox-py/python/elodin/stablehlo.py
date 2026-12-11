@@ -61,11 +61,15 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
         _first_lowered = func
     default = "0" if os.environ.get("ELODIN_MONTE_CARLO_CONTEXT") else "1"
     mode = os.environ.get("ELODIN_LOWER_CACHE") or default
-    if mode == "0" or func is not _first_lowered:
+    if mode == "0" or func is not _first_lowered or os.environ.get("ELODIN_CRANELIFT_DEBUG_DIR"):
         return lower_to_stablehlo(func, input_arrays)
 
     import elodin
     import jax
+    from elodin.elodin import (
+        _cached_stablehlo_constants_available,
+        _externalize_stablehlo_constants,
+    )
 
     # Runtime/output and shell variables that cannot change the lowered StableHLO.
     untracked = {
@@ -107,7 +111,11 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
     # Cache entries are read during the run itself, and pseudo-files change every launch.
     skipped = tuple(
         os.path.join(directory, "")
-        for directory in (elodin._get_cache_dir(), jax.config.jax_compilation_cache_dir)
+        for directory in (
+            elodin._get_cache_dir(),
+            jax.config.jax_compilation_cache_dir,
+            os.environ.get("ELODIN_CACHE_DIR"),
+        )
         if directory
     ) + ("/proc/", "/sys/", "/dev/")
     read = {
@@ -126,7 +134,7 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
     argv = list(sys.argv)
     if "--liveness-port" in argv:
         del argv[argv.index("--liveness-port") : argv.index("--liveness-port") + 2]
-    digest = hashlib.sha256()
+    digest = hashlib.sha256(b"stablehlo-cache-v2\n")
     for part in (
         argv,
         sorted(item for item in os.environ.items() if item[0] not in untracked),
@@ -150,6 +158,8 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
             if cached_key == key:
                 with io.TextIOWrapper(raw, encoding="utf-8") as text:
                     cached = text.read()
+                if not _cached_stablehlo_constants_available(cached):
+                    cached_key, cached = "", ""
     except (OSError, UnicodeDecodeError):
         cached_key, cached = "", ""
     if cached_key == key and mode != "verify":
@@ -157,6 +167,13 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
         return cached
 
     stablehlo_mlir = lower_to_stablehlo(func, input_arrays)
+    try:
+        externalized = _externalize_stablehlo_constants(stablehlo_mlir)
+    except Exception:
+        externalized = None
+    if externalized is not None:
+        del stablehlo_mlir
+        stablehlo_mlir = externalized
     if cached_key == key and cached != stablehlo_mlir:
         raise RuntimeError(
             "ELODIN_LOWER_CACHE=verify: a fresh lowering differs from the cached one"

@@ -538,13 +538,16 @@ A pointer-ABI function copies nothing to the stack for a constant array:
   data, and downstream ops get an SSA pointer to them via `declare_data_in_func`. A
   vehicle model carries thousands of these, which would otherwise be copied on every
   call.
-- **Hex blobs over 1 MB** (`DenseExternal`) never enter the JIT arena. The parser hands
-  the decoded bytes to the constant cache ([`src/const_cache.rs`](src/const_cache.rs)),
-  which stores them under their BLAKE3 hash in `~/.cache/elodin/const-cache` (or
-  `ELODIN_CACHE_DIR`) and memory-maps the file; the JIT imports the mapping as a data
-  symbol. A single 8D aerospace lookup table can reach hundreds of megabytes, more than
-  any thread stack. The cache saves memory, not time: the blob is decoded on every
-  compile to compute its hash.
+- **Hex blobs over 1 MB** (`DenseExternal`) never enter the JIT arena. The parser
+  streams them in 64 KB chunks into the constant cache
+  ([`src/const_cache.rs`](src/const_cache.rs)), which stores them under their BLAKE3
+  hash in `~/.cache/elodin/const-cache` (or `ELODIN_CACHE_DIR`) and memory-maps the
+  file; the JIT imports the mapping as a data symbol. A single 8D aerospace lookup
+  table can reach hundreds of megabytes, more than any thread stack. When
+  `ELODIN_LOWER_CACHE` is active, the cached StableHLO replaces `> 1 MB` hex literals
+  with `dense<"elodin-const:<blake3>:<byte_len>">` references so repeat launches mmap
+  the cached binary directly without reading or decoding multi-gigabyte hex text
+  (`ELODIN_CRANELIFT_DEBUG_DIR` bypasses this to keep debug dumps standalone).
 
 Scalar and splat constants are written into a slot, inline up to 128 lanes and through
 a broadcast kernel above.
