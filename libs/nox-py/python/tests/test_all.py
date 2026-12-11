@@ -725,6 +725,16 @@ def test_lowering_cache_externalizes_large_constants_and_preserves_debug_dumps(
     assert 'dense<"0x' in dumped
     assert (debug_dir / "compile_context.json").is_file()
 
+    # An unwritable const-cache returns raw MLIR without writing an un-externalized slot.
+    monkeypatch.delenv("ELODIN_CRANELIFT_DEBUG_DIR")
+    slot.unlink()
+    blocked_const = tmp_path / "blocked-const-cache"
+    blocked_const.write_text("")
+    monkeypatch.setenv("ELODIN_CACHE_DIR", str(blocked_const))
+    fallback = stablehlo.lower_system_to_stablehlo(lookup, [sample_idx])
+    assert 'dense<"0x' in fallback
+    assert not slot.exists()
+
 
 def test_typed_recording_rejects_conflicting_metadata():
     with pytest.raises(ValueError, match="record_every_tick"):

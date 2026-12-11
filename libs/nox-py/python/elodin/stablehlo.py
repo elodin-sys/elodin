@@ -170,11 +170,11 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
     try:
         externalized = _externalize_stablehlo_constants(stablehlo_mlir)
     except Exception:
-        externalized = None
-    if externalized is not None:
-        del stablehlo_mlir
-        stablehlo_mlir = externalized
-    if cached_key == key and cached != stablehlo_mlir:
+        if mode == "verify":
+            raise
+        return stablehlo_mlir
+    del stablehlo_mlir
+    if cached_key == key and cached != externalized:
         raise RuntimeError(
             "ELODIN_LOWER_CACHE=verify: a fresh lowering differs from the cached one"
         )
@@ -184,12 +184,12 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
         with scratch.open("w", encoding="utf-8") as handle:
             handle.write(key)
             handle.write("\n")
-            handle.write(stablehlo_mlir)
+            handle.write(externalized)
         os.replace(scratch, slot)
     except OSError:
         with contextlib.suppress(OSError):
             scratch.unlink()
-    return stablehlo_mlir
+    return externalized
 
 
 def compile_object(
