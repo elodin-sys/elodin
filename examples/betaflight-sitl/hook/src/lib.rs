@@ -19,7 +19,27 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static LAST_STEP_TICK: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_STEP_LOCKSTEP_OK: AtomicBool = AtomicBool::new(false);
+static LAST_STEP_LOCKSTEP_STEPS: AtomicU64 = AtomicU64::new(0);
+static LAST_STEP_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+fn reset_last_step_status() {
+    LAST_STEP_LOCKSTEP_OK.store(false, Ordering::Relaxed);
+    LAST_STEP_LOCKSTEP_STEPS.store(0, Ordering::Relaxed);
+    LAST_STEP_TIMEOUTS.store(0, Ordering::Relaxed);
+    LAST_STEP_TICK.store(u64::MAX, Ordering::Release);
+}
+
+fn publish_row0_status(tick: u64, lockstep_ok: bool, lockstep_steps: u64, timeouts: u64) {
+    LAST_STEP_LOCKSTEP_OK.store(lockstep_ok, Ordering::Relaxed);
+    LAST_STEP_LOCKSTEP_STEPS.store(lockstep_steps, Ordering::Relaxed);
+    LAST_STEP_TIMEOUTS.store(timeouts, Ordering::Relaxed);
+    LAST_STEP_TICK.store(tick, Ordering::Release);
+}
 
 /// `ElodinColumn` layout of `el.NativeStepHook`, ABI version 1.
 #[repr(C)]
@@ -557,7 +577,7 @@ impl Hook {
                 col_slice(ch, row).copy_from_slice(&rc_buf);
             }
 
-            let motors: [f64; 4] = match (&rstate.link, self.reply_ch) {
+            let (motors, got_reply): ([f64; 4], bool) = match (&rstate.link, self.reply_ch) {
                 (Some(link), reply_ch) => {
                     let t0 = Instant::now();
                     match link.exchange(&fdm_buf, &rc_buf, &mut servo_buf) {
@@ -575,9 +595,17 @@ impl Hook {
                             let decoded = unpack_servo(&servo_buf);
                             rstate.last_motors = decoded;
                             rstate.lockstep_steps += 1;
-                            decoded
+                            (decoded, true)
                         }
                         Ok(n) => {
+                            if row == 0 {
+                                publish_row0_status(
+                                    step.tick,
+                                    false,
+                                    rstate.lockstep_steps,
+                                    rstate.timeouts,
+                                );
+                            }
                             return Err(format!(
                                 "short Betaflight servo packet on row {row} tick {}: {n} < {SERVO_SIZE}",
                                 step.tick
@@ -591,14 +619,30 @@ impl Hook {
                             if self.cfg.fail_fast
                                 && (rstate.lockstep_steps > 0 || rstate.warmup_responses > 0)
                             {
+                                if row == 0 {
+                                    publish_row0_status(
+                                        step.tick,
+                                        false,
+                                        rstate.lockstep_steps,
+                                        rstate.timeouts,
+                                    );
+                                }
                                 return Err(format!(
                                     "Betaflight SITL timeout on row {row} at tick {} ({} ms)",
                                     step.tick, self.cfg.timeout_ms
                                 ));
                             }
-                            rstate.last_motors
+                            (rstate.last_motors, false)
                         }
                         Err(err) => {
+                            if row == 0 {
+                                publish_row0_status(
+                                    step.tick,
+                                    false,
+                                    rstate.lockstep_steps,
+                                    rstate.timeouts,
+                                );
+                            }
                             return Err(format!(
                                 "Betaflight UDP exchange failed on row {row} tick {}: {err}",
                                 step.tick
@@ -611,12 +655,21 @@ impl Hook {
                     let decoded = unpack_servo(&servo_buf);
                     rstate.last_motors = decoded;
                     rstate.lockstep_steps += 1;
-                    decoded
+                    (decoded, true)
                 }
                 (None, None) => {
                     return Err("replay mode requires betaflight.servo_reply external channel".into());
                 }
             };
+
+            if row == 0 {
+                publish_row0_status(
+                    step.tick,
+                    got_reply,
+                    rstate.lockstep_steps,
+                    rstate.timeouts,
+                );
+            }
 
             for m in motors {
                 if m > rstate.max_motor {
@@ -710,6 +763,7 @@ pub unsafe extern "C" fn betaflight_step_init(
     step: *const ElodinStep,
     state: *mut *mut c_void,
 ) -> i32 {
+    reset_last_step_status();
     let step = unsafe { &*step };
     match Hook::new(step) {
         Ok(hook) => {
@@ -718,6 +772,44 @@ pub unsafe extern "C" fn betaflight_step_init(
         }
         Err(err) => fail(step, &err),
     }
+}
+
+/// Read the latest row-0 lockstep exchange status recorded by `betaflight_step`.
+///
+/// Returns `1` if `betaflight_step` has executed at least one tick since the most
+/// recent `betaflight_step_init`, or `0` otherwise.
+///
+/// # Safety
+/// Any non-null output pointer must be valid and properly aligned for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn betaflight_last_step_status(
+    out_tick: *mut u64,
+    out_lockstep_ok: *mut u32,
+    out_lockstep_steps: *mut u64,
+    out_timeouts: *mut u64,
+) -> i32 {
+    let tick = LAST_STEP_TICK.load(Ordering::Acquire);
+    if tick == u64::MAX {
+        return 0;
+    }
+    let ok = u32::from(LAST_STEP_LOCKSTEP_OK.load(Ordering::Relaxed));
+    let steps = LAST_STEP_LOCKSTEP_STEPS.load(Ordering::Relaxed);
+    let timeouts = LAST_STEP_TIMEOUTS.load(Ordering::Relaxed);
+    unsafe {
+        if !out_tick.is_null() {
+            *out_tick = tick;
+        }
+        if !out_lockstep_ok.is_null() {
+            *out_lockstep_ok = ok;
+        }
+        if !out_lockstep_steps.is_null() {
+            *out_lockstep_steps = steps;
+        }
+        if !out_timeouts.is_null() {
+            *out_timeouts = timeouts;
+        }
+    }
+    1
 }
 
 /// # Safety
@@ -780,5 +872,32 @@ mod tests {
         let decoded = unpack_servo(&servo);
         assert!((decoded[0] - 0.1).abs() < 1e-6);
         assert!((decoded[3] - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn last_step_status_reports_replies_and_timeouts() {
+        reset_last_step_status();
+        let mut tick = 99u64;
+        let mut ok = 99u32;
+        let mut steps = 99u64;
+        let mut timeouts = 99u64;
+        assert_eq!(
+            unsafe { betaflight_last_step_status(&mut tick, &mut ok, &mut steps, &mut timeouts) },
+            0
+        );
+
+        publish_row0_status(4, true, 5, 0);
+        assert_eq!(
+            unsafe { betaflight_last_step_status(&mut tick, &mut ok, &mut steps, &mut timeouts) },
+            1
+        );
+        assert_eq!((tick, ok, steps, timeouts), (4, 1, 5, 0));
+
+        publish_row0_status(5, false, 5, 1);
+        assert_eq!(
+            unsafe { betaflight_last_step_status(&mut tick, &mut ok, &mut steps, &mut timeouts) },
+            1
+        );
+        assert_eq!((tick, ok, steps, timeouts), (5, 0, 5, 1));
     }
 }

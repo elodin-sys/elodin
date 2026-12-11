@@ -25,6 +25,7 @@ Prerequisites:
     3. Initialize EEPROM (ARM/ANGLE): ./init_eeprom.py
 """
 
+import ctypes
 import json
 import os
 import re
@@ -507,6 +508,7 @@ class SITLState:
     tick: int = 0
     sim_time: float = 0.0
     warmup_packets: int = 0
+    warmup_responses: int = 0
     motors: np.ndarray = None
     rc_latch: DelayedRcCommand | None = None
     selected_control: SemanticControl | None = None
@@ -709,6 +711,7 @@ def _ensure_python_bridge_initialized() -> None:
     warmup_rc = RCPacket(timestamp=0.0, channels=warmup_channels)
 
     warmup_count = 0
+    consecutive_timeouts = 0
     warmup_packets = int(WARMUP_S / config.dt)
     state[0].warmup_packets = warmup_packets
     for i in range(warmup_packets):
@@ -717,8 +720,17 @@ def _ensure_python_bridge_initialized() -> None:
             warmup_rc.timestamp = i * config.dt
             bridge[0].step(warmup_fdm, warmup_rc)
             warmup_count += 1
+            consecutive_timeouts = 0
         except TimeoutError:
-            pass
+            consecutive_timeouts += 1
+            if FAIL_FAST and consecutive_timeouts >= 25:
+                bridge[0].stop()
+                bridge[0] = None
+                state[0] = None
+                raise TimeoutError(
+                    f"Betaflight SITL did not respond during warmup after {consecutive_timeouts} timeouts"
+                )
+    state[0].warmup_responses = warmup_count
     print(f"[SITL] Warmup complete ({warmup_count} responses at {config.pid_rate:.0f}Hz)")
     print("[SITL] Bridge ready")
 
@@ -767,6 +779,42 @@ def _print_c0_summary(
     else:
         print("WARNING: No motor response. Check Betaflight configuration.")
     print(result.format())
+
+
+_native_status_cache: list = [None, None]
+_native_tick_out = ctypes.c_uint64(0)
+_native_ok_out = ctypes.c_uint32(0)
+_native_steps_out = ctypes.c_uint64(0)
+_native_timeouts_out = ctypes.c_uint64(0)
+
+
+def _read_native_step_status(expected_tick: int) -> tuple[bool, int]:
+    """Read `(lockstep_response, lockstep_steps)` published by `betaflight_step`."""
+    fn = _native_status_cache[1]
+    if fn is None:
+        lib = ctypes.CDLL(str(HOOK_LIBRARY))
+        fn = lib.betaflight_last_step_status
+        fn.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        fn.restype = ctypes.c_int
+        _native_status_cache[0] = lib
+        _native_status_cache[1] = fn
+    has_step = fn(
+        ctypes.byref(_native_tick_out),
+        ctypes.byref(_native_ok_out),
+        ctypes.byref(_native_steps_out),
+        ctypes.byref(_native_timeouts_out),
+    )
+    if not has_step:
+        return False, 0
+    steps = int(_native_steps_out.value)
+    if _native_tick_out.value != expected_tick:
+        return False, steps
+    return bool(_native_ok_out.value), steps
 
 
 # --- pre_commit Hooks (Default Path) ---
@@ -853,7 +901,7 @@ def _sitl_pre_commit_exchange(tick: int, ctx: el.WorldStepContext) -> None:
                         np.frombuffer(raw_reply, dtype=np.uint8).reshape(1, -1),
                     )
             except TimeoutError:
-                if FAIL_FAST and s.lockstep_steps > 0:
+                if FAIL_FAST and (s.lockstep_steps > 0 or s.warmup_responses > 0):
                     raise
 
         s.max_motor = max(s.max_motor, float(np.max(s.motors)))
@@ -941,9 +989,12 @@ def _sitl_pre_commit_mission(tick: int, ctx: el.WorldStepContext) -> None:
         s.max_motor = max(s.max_motor, float(np.max(s.motors)))
         s.max_altitude = max(s.max_altitude, float(world_pos[6]))
         if BRIDGE_MODE == "pre-commit-native":
-            s.lockstep_response = True
-            s.lockstep_steps += 1
-            s.motor_response = bool(motors.shape == (4,) and np.all(np.isfinite(motors)))
+            lockstep_ok, native_steps = _read_native_step_status(tick)
+            s.lockstep_response = lockstep_ok
+            s.lockstep_steps = native_steps
+            s.motor_response = bool(
+                lockstep_ok and motors.shape == (4,) and np.all(np.isfinite(motors))
+            )
 
         command_sent = RcCommand(
             roll=int(rc_sent_arr[0]),
@@ -1256,6 +1307,7 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
                 warmup_count += 1
             except TimeoutError:
                 pass
+        state[0].warmup_responses = warmup_count
         print(f"[SITL] Warmup complete ({warmup_count} responses at {config.pid_rate:.0f}Hz)")
         print("[SITL] Bridge ready")
 

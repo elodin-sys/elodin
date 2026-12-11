@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import ctypes
 import os
 import socket
 import struct
@@ -376,3 +378,220 @@ def test_native_pre_commit_fails_fast_on_lost_betaflight_link(
     assert failed["name"] == "betaflight_step"
     assert failed["committed"] is False
     assert receipts[0]["cycles"] == 5
+
+
+def test_native_timeout_status_and_mission_propagation_when_fail_fast_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    if not HOOK_LIBRARY.is_file():
+        pytest.skip("native hook library not built")
+
+    # Load main.py's real _read_native_step_status helper via AST (same pattern as test_c1_contracts).
+    main_src = (EXAMPLE / "main.py").read_text(encoding="utf-8")
+    tree = ast.parse(main_src)
+    fn_node = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_read_native_step_status"
+    )
+    ns = {
+        "ctypes": ctypes,
+        "HOOK_LIBRARY": HOOK_LIBRARY,
+        "_native_status_cache": [None, None],
+        "_native_tick_out": ctypes.c_uint64(0),
+        "_native_ok_out": ctypes.c_uint32(0),
+        "_native_steps_out": ctypes.c_uint64(0),
+        "_native_timeouts_out": ctypes.c_uint64(0),
+    }
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), str(EXAMPLE / "main.py"), "exec"), ns)
+    read_native_step_status = ns["_read_native_step_status"]
+
+    tcp_port = _free_port_block(4, socket.SOCK_STREAM)
+    monkeypatch.setattr(sys, "argv", ["test_pre_commit.py", "run", f"127.0.0.1:{tcp_port}"])
+    cfg = DroneConfig(simulation_rate=8000.0, simulation_time=0.01)
+    cfg.set_as_global()
+    base_port = _free_port_block(4)
+    state_port, rc_port, pwm_port = base_port, base_port + 1, base_port + 2
+    stub = _DeterministicBetaflightStub(state_port, rc_port, pwm_port, stop_after=3)
+    stub.start()
+    observed: list[tuple[int, bool, int]] = []
+
+    def observer_hook(tick: int, _ctx: el.WorldStepContext) -> None:
+        ok, steps = read_native_step_status(tick)
+        observed.append((tick, ok, steps))
+
+    old_env = os.environ.copy()
+    try:
+        os.environ.update(
+            {
+                "ELODIN_BF_HOST": "127.0.0.1",
+                "ELODIN_BF_STATE_PORT": str(state_port),
+                "ELODIN_BF_RC_PORT": str(rc_port),
+                "ELODIN_BF_PWM_PORT": str(pwm_port),
+                "ELODIN_BF_DT_S": f"{cfg.dt:.17g}",
+                "ELODIN_BF_WARMUP_S": "0.0",
+                "ELODIN_BF_BOOT_WAIT_MS": "0",
+                "ELODIN_BF_TIMEOUT_MS": "40",
+                "ELODIN_BF_FAIL_FAST": "0",
+                "ELODIN_BF_SCRIPTED_NATIVE": "0",
+            }
+        )
+        world, system, ex, _ = _build_mini_world(cfg)
+        hook = el.NativeStepHook.load(str(HOOK_LIBRARY), input=ex, symbol="betaflight_step", workers=1)
+        world.run(
+            system,
+            simulation_rate=cfg.pid_rate,
+            generate_real_time=False,
+            max_ticks=6,
+            pre_commit=[hook, observer_hook],
+            db_path=str(tmp_path / "db_timeout_status"),
+            interactive=False,
+            start_timestamp=0,
+        )
+    finally:
+        stub.stop()
+        os.environ.clear()
+        os.environ.update(old_env)
+
+    assert observed == [
+        (0, True, 1),
+        (1, True, 2),
+        (2, True, 3),
+        (3, False, 3),
+        (4, False, 3),
+        (5, False, 3),
+    ]
+
+
+def test_python_and_native_pre_commit_agree_on_fail_fast_after_warmup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    if not HOOK_LIBRARY.is_file():
+        pytest.skip("native hook library not built")
+
+    # 1. Native hook: 2 warmup responses followed by timeout on tick 0 must fail fast.
+    tcp_port = _free_port_block(4, socket.SOCK_STREAM)
+    monkeypatch.setattr(sys, "argv", ["test_pre_commit.py", "run", f"127.0.0.1:{tcp_port}"])
+    cfg = DroneConfig(simulation_rate=8000.0, simulation_time=0.01)
+    cfg.set_as_global()
+    base_port = _free_port_block(4)
+    state_port, rc_port, pwm_port = base_port, base_port + 1, base_port + 2
+    stub = _DeterministicBetaflightStub(state_port, rc_port, pwm_port, stop_after=2)
+    stub.start()
+    receipts: list[dict] = []
+    old_env = os.environ.copy()
+    try:
+        os.environ.update(
+            {
+                "ELODIN_BF_HOST": "127.0.0.1",
+                "ELODIN_BF_STATE_PORT": str(state_port),
+                "ELODIN_BF_RC_PORT": str(rc_port),
+                "ELODIN_BF_PWM_PORT": str(pwm_port),
+                "ELODIN_BF_DT_S": f"{cfg.dt:.17g}",
+                "ELODIN_BF_WARMUP_S": f"{2 * cfg.dt:.17g}",
+                "ELODIN_BF_BOOT_WAIT_MS": "0",
+                "ELODIN_BF_TIMEOUT_MS": "50",
+                "ELODIN_BF_FAIL_FAST": "1",
+                "ELODIN_BF_SCRIPTED_NATIVE": "1",
+            }
+        )
+        world, system, ex, _ = _build_mini_world(cfg)
+        hook = el.NativeStepHook.load(str(HOOK_LIBRARY), input=ex, symbol="betaflight_step", workers=1)
+        with pytest.raises(RuntimeError, match="betaflight_step"):
+            world.run(
+                system,
+                simulation_rate=cfg.pid_rate,
+                generate_real_time=False,
+                max_ticks=10,
+                pre_commit=[hook],
+                db_path=str(tmp_path / "db_warmup_ff"),
+                interactive=False,
+                start_timestamp=0,
+                on_receipt=receipts.append,
+            )
+    finally:
+        stub.stop()
+        os.environ.clear()
+        os.environ.update(old_env)
+
+    assert receipts and receipts[0]["failed_hook"]["name"] == "betaflight_step"
+    assert receipts[0]["cycles"] == 0
+
+    # 2. Python pre_commit hook (extracted from main.py): identical rule after warmup_responses > 0.
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    from controls import DelayedRcCommand
+    from sensors import SensorDataBuffer
+
+    main_src = (EXAMPLE / "main.py").read_text(encoding="utf-8")
+    tree = ast.parse(main_src)
+    nodes = [
+        n
+        for n in tree.body
+        if (isinstance(n, ast.ClassDef) and n.name == "SITLState")
+        or (isinstance(n, ast.FunctionDef) and n.name == "_sitl_pre_commit_exchange")
+    ]
+
+    class _DummyView:
+        def __init__(self):
+            self.accel = np.zeros((1, 3), dtype=np.float64)
+            self.gyro = np.zeros((1, 3), dtype=np.float64)
+            self.world_pos = np.array([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]], dtype=np.float64)
+            self.world_vel = np.zeros((1, 6), dtype=np.float64)
+            self.rc_command = np.array([[1500, 1500, 1000, 1500, 1000, 1000]], dtype=np.uint16)
+            self.motor_command = np.zeros((1, 4), dtype=np.float64)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    class _TimeoutBridge:
+        step_count = 0
+
+        def step(self, _fdm, _rc):
+            raise TimeoutError("simulated timeout")
+
+    view = _DummyView()
+    ctx = SimpleNamespace(batch=lambda _b: view)
+    rc_buf = np.full(16, 1500, dtype=np.uint16)
+    ns = {
+        "dataclass": dataclass,
+        "np": np,
+        "time": time,
+        "el": el,
+        "config": cfg,
+        "initial_control": SemanticControl(angle_mode=False),
+        "DelayedRcCommand": DelayedRcCommand,
+        "SemanticControl": SemanticControl,
+        "RcCommand": object,
+        "semantic_to_rc": semantic_to_rc,
+        "SensorDataBuffer": SensorDataBuffer,
+        "ServoPacket": ServoPacket,
+        "simulation_started": [False],
+        "WITNESS_PATH": None,
+        "REPLAY_PATH": None,
+        "WARMUP_S": 2 * cfg.dt,
+        "FAIL_FAST": True,
+        "PURE_SCRIPTED": False,
+        "exchange_batch": object(),
+        "state": [None],
+        "bridge": [_TimeoutBridge()],
+        "sensor_buf": [SensorDataBuffer()],
+        "start_time": [0.0],
+        "_rc_channels_buffer": rc_buf,
+        "_rc_channels_command": [None],
+        "_rc_packet": RCPacket(timestamp=0.0, channels=rc_buf),
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(EXAMPLE / "main.py"), "exec"), ns)
+
+    # With warmup_responses > 0 and lockstep_steps == 0, FAIL_FAST must raise on tick 0.
+    ns["state"][0] = ns["SITLState"](warmup_packets=2, warmup_responses=2, lockstep_steps=0)
+    with pytest.raises(TimeoutError, match="simulated timeout"):
+        ns["_sitl_pre_commit_exchange"](0, ctx)
+
+    # With warmup_responses == 0 and lockstep_steps == 0, tick 0 timeout is tolerated (matches native).
+    ns["state"][0] = ns["SITLState"](warmup_packets=0, warmup_responses=0, lockstep_steps=0)
+    ns["_sitl_pre_commit_exchange"](0, ctx)
+    assert ns["state"][0].lockstep_response is False
+    assert ns["state"][0].motor_response is False
+    assert ns["state"][0].lockstep_steps == 0
