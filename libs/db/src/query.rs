@@ -277,7 +277,7 @@ pub async fn run(args: QueryArgs) -> miette::Result<()> {
         ));
     }
 
-    let db = DB::open(dbfile.clone()).into_diagnostic()?;
+    let db = Arc::new(DB::open(dbfile.clone()).into_diagnostic()?);
     let earliest = db.earliest_timestamp.latest();
     let last_ts = db.last_updated.latest();
 

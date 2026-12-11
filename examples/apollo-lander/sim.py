@@ -252,13 +252,16 @@ def build(params: el.monte_carlo.Params) -> tuple[el.World, el.System]:
     attitude_gain = float(params.get("attitude_gain", 0.040))
     throttle_response_hz = float(params.get("throttle_response_hz", 3.0))
     total_mass = dry_mass + propellant + rcs_propellant
-    # Representative LM inertia tensor: roughly a 7m tall, 4m wide vehicle. The
-    # DPS is treated as gimbaled through the moving CG; RCS provides control torque.
-    base_inertia_diag = jnp.array([78_000.0, 72_000.0, 45_000.0], dtype=jnp.float64)
+    # Eagle's inertia per kg at lunar landing (Apollo 11 Mission Report, Table A-I:
+    # 16,204, 13,667, 12,582 slug-ft² about LM Z, Y, X at 16,153.2 lb), scaled with mass.
+    # The DPS is treated as gimbaled through the moving CG; RCS provides control torque.
+    inertia_per_kg = jnp.array([21_970.0, 18_530.0, 17_059.0], dtype=jnp.float64) / 7_327.0
+    base_inertia_diag = inertia_per_kg * total_mass
     landed_inertia = jnp.array([1.0e9, 1.0e9, 1.0e9], dtype=jnp.float64)
     rcs_k = jnp.array([4_500.0, 5_500.0, 4_500.0], dtype=jnp.float64) * (attitude_gain / 0.040)
-    # Damping sized for ~0.85 damping ratio against the proportional gains so
-    # the large braking-phase attitude commands do not overshoot.
+    # Damping ratio 1.1-1.5 at the default gain, so the large braking-phase attitude
+    # commands do not overshoot. Keep this loop well faster than the controller's
+    # horizontal-speed loop (HSPEED_GAIN, 0.25/s), or the two ring together.
     rcs_d = jnp.array([19_000.0, 21_000.0, 19_000.0], dtype=jnp.float64)
     rcs_limit = jnp.array([RCS_AXIS_TORQUE_LIMIT_NM] * 3, dtype=jnp.float64)
     response_alpha = min(max(throttle_response_hz * SIM_TIME_STEP, 0.0), 1.0)

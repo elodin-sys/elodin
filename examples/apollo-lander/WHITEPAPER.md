@@ -385,8 +385,11 @@ live mass then rescales the inertia tensor so rotational dynamics stay consisten
 
 ```text
 m = dry_mass + propellant_DPS + propellant_RCS     (remaining propellant masses)
-I = I_base · (m / m₀)          (a large "locked" inertia is used once landed)
+I = I_Eagle · (m / m_Eagle)    (a large "locked" inertia is used once landed)
 ```
+
+`I_Eagle` and `m_Eagle` are Eagle's moments of inertia and mass at lunar landing,
+from the Apollo 11 Mission Report (Table A-I).
 
 > **Real LM subtlety we approximate:** on the real vehicle the center of mass
 > *moved* as the spherical tanks drained, and the engine gimbaled to track it. We
@@ -553,6 +556,16 @@ where it is rather than chasing a map coordinate. Below ~40 m the velocity
 reference also switches to zero — touchdown timing shifts with small altitude
 errors, and arriving a few seconds early must not mean arriving with the
 reference's residual forward speed.
+
+The velocity loop (`k_v` = 0.25 s⁻¹, `HSPEED_GAIN`) acts through attitude: it
+asks for an acceleration, and the PD of Section 4.5 tilts the vehicle to deliver
+it. That inner loop has to be faster than the loop it serves, or the two ring
+together. With Eagle's inertia the pitch PD's natural frequency at touchdown is
+about 0.38 rad/s, 1.5 times `k_v`, and after the switch to zero each swing of
+the downrange velocity is about 40% of the one before. With 2.6 times that
+inertia the PD runs at 0.24 rad/s, no faster than `k_v`, and the velocity is
+still swinging at touchdown, on a 33 s period, each swing about 70% of the one
+before.
 
 ### 6.3 The tilt budget and the emergent pitchover
 

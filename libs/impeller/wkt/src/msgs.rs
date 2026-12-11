@@ -582,6 +582,33 @@ impl Request for DumpSchema {
     type Reply<B: IoBuf + Clone> = DumpSchemaResp;
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub struct DumpTimeRanges;
+
+impl Msg for DumpTimeRanges {
+    const ID: PacketId = [224, 44];
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComponentTimeRange {
+    pub min: Timestamp,
+    pub max: Timestamp,
+    pub count: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DumpTimeRangesResp {
+    pub ranges: HashMap<ComponentId, ComponentTimeRange>,
+}
+
+impl Msg for DumpTimeRangesResp {
+    const ID: PacketId = [224, 45];
+}
+
+impl Request for DumpTimeRanges {
+    type Reply<B: IoBuf + Clone> = DumpTimeRangesResp;
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct StreamTimestamp {
     pub timestamp: Timestamp,

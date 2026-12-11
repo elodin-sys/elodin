@@ -272,7 +272,7 @@ pub fn prefetch_hold_anchor(
     let Some(attempt) = prefetch.begin(key) else {
         return false;
     };
-    commands.send_req_reply_raw(
+    commands.send_msg_req_reply_raw(
         GetTimeSeriesPredecessor {
             id: PacketId::default(),
             timestamp: start,
@@ -378,10 +378,19 @@ fn prefetch_visible_blocks(
     let last = playback::block_start(range.end.0 - 1);
     let center = playback::block_start(cache.playback_pivot().0).clamp(first, last);
     for &id in fetch_ids {
-        if !prefetch.has_capacity() {
+        if !schemas.0.contains_key(&id) {
+            continue;
+        }
+        if hold_anchor_decision(id, Timestamp(first), cache, prefetch)
+            == HoldAnchorDecision::Request
+            && !prefetch.has_capacity()
+        {
             return;
         }
         prefetch_hold_anchor(id, Timestamp(first), cache, prefetch, commands);
+    }
+    if !prefetch.has_capacity() {
+        return;
     }
 
     // At most one window per component can be in flight. Select its nearest
@@ -727,7 +736,7 @@ fn send_admitted_page(
     certify_empty_tail: bool,
     commands: &mut Commands,
 ) {
-    commands.send_req_reply_raw(
+    commands.send_msg_req_reply_raw(
         GetTimeSeries {
             id: PacketId::default(),
             range: query.clone(),
