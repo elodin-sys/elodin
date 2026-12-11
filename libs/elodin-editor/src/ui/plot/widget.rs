@@ -786,7 +786,7 @@ impl TimeseriesPlot {
                 let start = self.selected_range.start;
                 let end = visible_time_range.end;
                 let start_count =
-                    (visible_time_range.start.0 - start.0) / step_size_micro as i64 - 1;
+                    visible_time_range.start.0.saturating_sub(start.0) / step_size_micro as i64 - 1;
                 let end_count = end.0.saturating_sub(start.0) / step_size_micro as i64 + 1;
 
                 for i in start_count..=end_count {
@@ -932,7 +932,8 @@ impl TimeseriesPlot {
                         ui.add(time_label(time));
                         // Convert microseconds to nanoseconds for consistent precision
                         let offset = hifitime::Duration::from_nanoseconds(
-                            ((timestamp.0 - self.selected_range.start.0) as f64) * 1_000.0,
+                            (timestamp.0.saturating_sub(self.selected_range.start.0) as f64)
+                                * 1_000.0,
                         );
                         ui.label(PrettyDuration(offset).to_string());
                         let mut current_component_path: Option<&ComponentPath> = None;
@@ -1101,16 +1102,22 @@ impl TimeseriesPlot {
                     let (start, end) = if self.x_axis_mode.is_relative() {
                         // For relative time plots, bounds.min_x/max_x are in seconds
                         // Convert to microseconds before adding to earliest_timestamp
-                        let start_micros =
-                            (self.bounds.min_x * 1_000_000.0) as i64 + self.earliest_timestamp.0;
-                        let end_micros =
-                            (self.bounds.max_x * 1_000_000.0) as i64 + self.earliest_timestamp.0;
+                        let start_micros = ((self.bounds.min_x * 1_000_000.0) as i64)
+                            .saturating_add(self.earliest_timestamp.0);
+                        let end_micros = ((self.bounds.max_x * 1_000_000.0) as i64)
+                            .saturating_add(self.earliest_timestamp.0);
                         (Timestamp(start_micros), Timestamp(end_micros))
                     } else {
                         // For absolute time plots, bounds.min_x/max_x are already in microseconds
                         (
-                            Timestamp((self.bounds.min_x as i64) + self.earliest_timestamp.0),
-                            Timestamp((self.bounds.max_x as i64) + self.earliest_timestamp.0),
+                            Timestamp(
+                                (self.bounds.min_x as i64)
+                                    .saturating_add(self.earliest_timestamp.0),
+                            ),
+                            Timestamp(
+                                (self.bounds.max_x as i64)
+                                    .saturating_add(self.earliest_timestamp.0),
+                            ),
                         )
                     };
                     graph_state.zoom_factor = Vec2::new(1.0, 1.0);
@@ -1205,8 +1212,10 @@ impl TimeseriesPlot {
                 // For relative time or numeric XY, x values are in seconds/numeric units
                 let relative_seconds = plot_point.x;
                 // Convert to timestamp for internal use
-                let timestamp =
-                    Timestamp((relative_seconds * 1_000_000.0) as i64 + self.earliest_timestamp.0);
+                let timestamp = Timestamp(
+                    ((relative_seconds * 1_000_000.0) as i64)
+                        .saturating_add(self.earliest_timestamp.0),
+                );
                 (timestamp, Some(relative_seconds))
             } else {
                 // For absolute timestamp mode
@@ -1214,7 +1223,7 @@ impl TimeseriesPlot {
                 let timestamp = Timestamp(
                     (((inner_point_pos.x / self.rect.width()) as f64 * self.bounds.width()
                         + self.bounds.min_x) as i64)
-                        + self.earliest_timestamp.0,
+                        .saturating_add(self.earliest_timestamp.0),
                 );
                 (timestamp, None)
             };
@@ -1298,8 +1307,12 @@ impl TimeseriesPlot {
             let tick_pos = match self.x_axis_mode {
                 XAxisMode::TimestampRelative => {
                     // For relative time, convert current_timestamp to relative seconds
-                    let relative_seconds =
-                        (self.current_timestamp.0 - self.earliest_timestamp.0) as f64 / 1_000_000.0;
+                    let relative_seconds = self
+                        .current_timestamp
+                        .0
+                        .saturating_sub(self.earliest_timestamp.0)
+                        as f64
+                        / 1_000_000.0;
                     if relative_seconds >= self.bounds.min_x
                         && relative_seconds <= self.bounds.max_x
                     {
@@ -1343,8 +1356,14 @@ impl TimeseriesPlot {
         if self.x_axis_mode.is_relative() {
             // For relative time/numeric plots, bounds.min_x/max_x are in seconds
             // Convert to microseconds before adding to earliest_timestamp
-            Timestamp((self.bounds.min_x * 1_000_000.0) as i64 + self.earliest_timestamp.0)
-                ..Timestamp((self.bounds.max_x * 1_000_000.0) as i64 + self.earliest_timestamp.0)
+            Timestamp(
+                ((self.bounds.min_x * 1_000_000.0) as i64)
+                    .saturating_add(self.earliest_timestamp.0),
+            )
+                ..Timestamp(
+                    ((self.bounds.max_x * 1_000_000.0) as i64)
+                        .saturating_add(self.earliest_timestamp.0),
+                )
         } else {
             // For absolute time plots, bounds.min_x/max_x are already in microseconds
             Timestamp((self.bounds.min_x as i64).saturating_add(self.earliest_timestamp.0))

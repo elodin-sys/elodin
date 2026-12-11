@@ -1660,16 +1660,20 @@ fn extract_plot_lines_wasm(
                         gpu.clip_key,
                     ))
                 });
-                let gpu_line = if prev_key
-                    == Some((
-                        range_key.0,
-                        range_key.1,
-                        range_key.2,
-                        range_key.3,
-                        content_gen,
-                        zoh,
-                        clip_key,
-                    )) {
+                let awaiting_earliest = matches!(line_handle, LineHandle::Timeseries(_))
+                    && earliest.0 == Timestamp(i64::MAX);
+                let gpu_line = if awaiting_earliest
+                    || prev_key
+                        == Some((
+                            range_key.0,
+                            range_key.1,
+                            range_key.2,
+                            range_key.3,
+                            content_gen,
+                            zoh,
+                            clip_key,
+                        ))
+                {
                     cached.cloned()
                 } else {
                     let mut floats = plot_vertex_floats(
