@@ -42,6 +42,17 @@ pub fn _stablehlo_object_target(cpu: &str) -> PyResult<String> {
     .to_string())
 }
 
+#[pyfunction]
+pub fn _externalize_stablehlo_constants(mlir: &str) -> PyResult<String> {
+    cranelift_mlir::parser::externalize_large_constants(mlir)
+        .map_err(|e| Error::CraneliftBackend(format!("StableHLO externalize failed: {e}")).into())
+}
+
+#[pyfunction]
+pub fn _cached_stablehlo_constants_available(mlir: &str) -> bool {
+    cranelift_mlir::parser::cached_constants_available(mlir)
+}
+
 pub fn compile_cranelift_module(
     py: Python<'_>,
     compiled_system: &CompiledSystem,
@@ -81,12 +92,18 @@ pub fn compile_cranelift_module(
 
     let lower_start = Instant::now();
     let result = lower_fn.call1(py, (func, py_input_arrays))?;
-    let stablehlo_mlir: String = result.extract(py)?;
     let lower_ms = lower_start.elapsed().as_secs_f64() * 1000.0;
 
     let parse_start = Instant::now();
-    let mut ir_module = cranelift_mlir::parser::parse_module(&stablehlo_mlir)
-        .map_err(|e| Error::CraneliftBackend(format!("MLIR parse failed: {e}")))?;
+    let mut ir_module = {
+        let mlir_str = result
+            .downcast_bound::<pyo3::types::PyString>(py)
+            .map_err(PyErr::from)?;
+        let mlir = mlir_str.to_str()?;
+        cranelift_mlir::parser::parse_module(mlir)
+            .map_err(|e| Error::CraneliftBackend(format!("MLIR parse failed: {e}")))?
+    };
+    drop(result);
     let parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
 
     let fold_start = Instant::now();
@@ -138,9 +155,6 @@ pub fn compile_cranelift_module(
         }
         let real_list = pyo3::types::PyList::new(py, real_inputs.iter().map(|a| a.bind(py)))?;
         let _ = xla_ref_fn.call1(py, (func_for_xla, real_list, &debug_dir));
-        let mlir_path = format!("{debug_dir}/stablehlo.mlir");
-        let _ = std::fs::write(&mlir_path, &stablehlo_mlir);
-        eprintln!("[elodin-cranelift] checkpoint: saved MLIR to {mlir_path}");
     }
 
     let metadata = ExecMetadata {
