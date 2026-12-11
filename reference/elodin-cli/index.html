@@ -491,6 +491,11 @@
                         </li>
                         
                         <li>
+                            <a href="/reference/elodin-cli/#elodin-runs">elodin runs</a>
+                            
+                        </li>
+                        
+                        <li>
                             <a href="/reference/elodin-cli/#elodin-editor">elodin editor</a>
                             
                             <ul>
@@ -997,6 +1002,7 @@
 <li><a href="/reference/elodin-cli/#elodin"><code>elodin</code>↴</a></li>
 <li><a href="/reference/elodin-cli/#elodin-login"><code>elodin login</code>↴</a></li>
 <li><a href="/reference/elodin-cli/#elodin-upload"><code>elodin upload</code>↴</a></li>
+<li><a href="/reference/elodin-cli/#elodin-runs"><code>elodin runs</code>↴</a></li>
 <li><a href="/reference/elodin-cli/#elodin-editor"><code>elodin editor</code>↴</a></li>
 <li><a href="/reference/elodin-cli/#elodin-run"><code>elodin run</code>↴</a></li>
 <li><a href="/reference/elodin-cli/#elodin-monte-carlo"><code>elodin monte-carlo</code>↴</a></li>
@@ -1029,6 +1035,7 @@
 <li><code>determinism</code> — Compare deterministic witnesses and replay pre_commit hooks from them</li>
 <li><code>login</code> — Log in to Elodin Cloud through your browser</li>
 <li><code>upload</code> — Upload a stopped TelemetryDB directory, compacting transmitted logs</li>
+<li><code>runs</code> — List, inspect, and rename Elodin Cloud runs</li>
 </ul>
 <h6 id="options"><strong>Options</strong></h6>
 <ul>
@@ -1048,12 +1055,9 @@ before login. The session retains its API endpoint. <code>ELODIN_CONFIG_DIR</cod
 <code>--config-dir</code> overrides the platform credential directory. Use <code>elodin whoami</code>
 to inspect your identity and <code>elodin logout</code> to end that issuer's session.</p>
 <h2 id="elodin-upload"><code>elodin upload</code></h2>
-<p><strong>Usage:</strong> <code>elodin upload &lt;DB_PATH&gt; [--project &lt;NAME_OR_UUID&gt;] [--json] [--timeout &lt;SECONDS&gt;] [--fps &lt;FPS&gt;]</code></p>
-<p>Only TelemetryDB directories containing <code>db_state</code> are supported. Stop the writer
-and keep it stopped until upload finishes. The command automatically sends only
-committed log bytes, excluding sparse preallocation. It does not modify the source database or infer
-simulation/flight provenance from its contents. Symlinks, special files, and
-nonportable paths are rejected.</p>
+<p><strong>Usage:</strong> <code>elodin upload &lt;DB_PATH&gt; [--project &lt;NAME_OR_UUID&gt;] [--name &lt;NAME&gt;] [--json] [--timeout &lt;SECONDS&gt;] [--fps &lt;FPS&gt;]</code></p>
+<p>Upload a TelemetryDB directory containing <code>db_state</code>. Stop its writer and keep it
+stopped until the command finishes.</p>
 <p>Recorded video is uploaded as MP4. Each recorded sensor camera and each H.264
 message log, such as one from <code>elodinsink</code>, becomes <code>assets/videos/&lt;name&gt;.mp4</code>
 and a frame-index component <code>&lt;name&gt;</code>, as <code>elodin-db import-video</code> writes. Each
@@ -1065,19 +1069,52 @@ RGBA and gray8 frames are encoded to H.264, which is lossy, and the uploaded
 the cap are replaced at the same asset key. The MP4s are written to a temporary
 directory. Upload preparation fails instead of keeping an uncapped or corrupt
 recognized video.</p>
-<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> login</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> projects</span><span style="color: light-dark(#2AA198, #2AA198);"> create</span><span style="color: light-dark(#2AA198, #2AA198);"> demo</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> upload</span><span style="color: light-dark(#2AA198, #2AA198);"> dbs/ball</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> upload</span><span style="color: light-dark(#2AA198, #2AA198);"> dbs/ball</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-project</span><span style="color: light-dark(#2AA198, #2AA198);"> demo</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-json</span></span></code></pre>
-<p>One available project is selected automatically; multiple projects prompt for a
-destination. In scripts, specify <code>--project</code> or <code>ELODIN_PROJECT</code>. Files stream
-with a manifest of sizes and SHA-256 digests. Success means the server has published
-the run, not merely accepted the upload. <code>--json</code> prints the final ticket/run status
-to stdout, with progress on stderr. Publication failures return a nonzero exit code.</p>
-<p><code>--timeout</code> bounds the publication wait (default 300 seconds), not transmission.
-On timeout the accepted upload may still publish; the error includes its ticket
-and status URL. Each invocation starts a new upload intent; chunk resumption and
-automatic transmission retries are not supported.</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> upload</span><span style="color: light-dark(#2AA198, #2AA198);"> dbs/ball</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-project</span><span style="color: light-dark(#2AA198, #2AA198);"> demo</span></span>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> upload</span><span style="color: light-dark(#2AA198, #2AA198);"> dbs/ball</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-project</span><span style="color: light-dark(#2AA198, #2AA198);"> demo</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-name</span><span style="color: light-dark(#2AA198, #2AA198);"> &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">Ball flight 14</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-json</span></span></code></pre>
+<ul>
+<li><strong>Project:</strong> use a name or UUID with <code>--project</code> or <code>ELODIN_PROJECT</code>. A single
+available project is selected automatically; otherwise the CLI prompts. Specify
+the project explicitly in scripts.</li>
+<li><strong>Name:</strong> defaults to the directory name (<code>dbs/ball</code> → <code>ball</code>). <code>--name</code> overrides
+both this default and embedded recording metadata.</li>
+<li><strong>Output:</strong> success means the run is published. <code>--json</code> writes the final status
+to stdout; progress goes to stderr. Publication failures return a nonzero exit code.</li>
+<li><strong>Resume:</strong> rerun the same snapshot after interruption. <code>--restart</code> starts a new
+upload. After a successful upload, the next invocation also starts a new one.
+Retries replace the pending name with the current choice; recovery preserves
+renames and clears made after publication.</li>
+<li><strong>Timeout:</strong> <code>--timeout</code> limits the publication wait, not transmission. A timed-out
+upload may still publish; the error includes its ticket and status URL.</li>
+</ul>
+<p><strong>Name rules</strong></p>
+<ul>
+<li>Surrounding whitespace is trimmed. Names allow up to 256 Unicode characters and no control characters.</li>
+<li>Names must be unique within a project, with case-sensitive comparison.</li>
+<li>Blank, invalid, or conflicting upload names publish as unnamed. Upload still
+succeeds, without falling back to embedded metadata. Check the saved name with <code>elodin runs get</code>.</li>
+</ul>
+<p>Uploads preserve source files and metadata, sending only committed log bytes and
+excluding sparse preallocation. File sizes and SHA-256 checksums are verified.
+Symlinks, special files, and nonportable paths are rejected; simulation/flight provenance is not inferred.</p>
+<h2 id="elodin-runs"><code>elodin runs</code></h2>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> runs</span><span style="color: light-dark(#2AA198, #2AA198);"> list</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-project</span><span style="color: light-dark(#2AA198, #2AA198);"> demo</span></span>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> runs</span><span style="color: light-dark(#2AA198, #2AA198);"> get</span><span style="color: light-dark(#2AA198, #2AA198);"> &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">Drop test 14</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-project</span><span style="color: light-dark(#2AA198, #2AA198);"> demo</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-json</span></span>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> runs</span><span style="color: light-dark(#2AA198, #2AA198);"> rename</span><span style="color: light-dark(#2AA198, #2AA198);"> &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">Drop test 14</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);"> &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">Drop test 14 corrected</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-project</span><span style="color: light-dark(#2AA198, #2AA198);"> demo</span></span>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">elodin</span><span style="color: light-dark(#2AA198, #2AA198);"> runs</span><span style="color: light-dark(#2AA198, #2AA198);"> rename</span><span style="color: light-dark(#2AA198, #2AA198);"> &quot;</span><span style="color: light-dark(#2AA198, #2AA198);">Drop test 14 corrected</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-clear</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-project</span><span style="color: light-dark(#2AA198, #2AA198);"> demo</span></span></code></pre>
+<ul>
+<li><strong>Select a run:</strong> <code>get</code> and <code>rename</code> accept a UUID or an exact, case-sensitive
+saved name within the selected project. Project selection works as for upload.</li>
+<li><strong>ID precedence:</strong> UUID-shaped inputs always mean IDs, for projects and runs.
+Use the actual ID from <code>list</code> for unnamed runs or names that look like UUIDs.</li>
+<li><strong>Read:</strong> <code>list</code> shows names and IDs, labeling unnamed runs <code>(unnamed)</code>. <code>get</code>
+also shows original metadata and uploader details. All commands support <code>--json</code>.</li>
+<li><strong>Rename:</strong> requires effective member or admin access to the project and follows
+the name rules above. Invalid edits fail; conflicts return <code>409 run_name_conflict</code>.
+Errors leave the saved name unchanged.</li>
+<li><strong>Clear:</strong> use <code>--clear</code> without a new name to save a null name. After a rename,
+use the new name or the unchanged ID. Missing names fail without changing a run.</li>
+</ul>
+<p>Edits change only the display name, preserving the run ID, storage, and original metadata.</p>
 <h2 id="elodin-editor"><code>elodin editor</code></h2>
 <p>Launch the Elodin editor (default)</p>
 <p><strong>Usage:</strong> <code>elodin editor [OPTIONS] [addr/path]</code></p>
