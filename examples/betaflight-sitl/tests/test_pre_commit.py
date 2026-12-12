@@ -7,7 +7,6 @@ import ctypes
 import os
 import socket
 import struct
-import subprocess
 import sys
 import threading
 import time
@@ -58,7 +57,9 @@ def _free_port_block(stride: int = 4, kind: int = socket.SOCK_DGRAM) -> int:
 class _DeterministicBetaflightStub:
     """In-process deterministic responder speaking Betaflight's exact UDP wire format."""
 
-    def __init__(self, state_port: int, rc_port: int, pwm_port: int, *, stop_after: int | None = None):
+    def __init__(
+        self, state_port: int, rc_port: int, pwm_port: int, *, stop_after: int | None = None
+    ):
         self.state_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.state_sock.bind(("127.0.0.1", state_port))
         self.state_sock.settimeout(0.05)
@@ -162,7 +163,9 @@ def test_native_and_python_pre_commit_hooks_share_identical_blake3_witness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     if not HOOK_LIBRARY.is_file():
-        pytest.skip("native hook library not built; run python3 examples/betaflight-sitl/hook/build.py")
+        pytest.skip(
+            "native hook library not built; run python3 examples/betaflight-sitl/hook/build.py"
+        )
 
     tcp_native = _free_port_block(4, socket.SOCK_STREAM)
     monkeypatch.setattr(sys, "argv", ["test_pre_commit.py", "run", f"127.0.0.1:{tcp_native}"])
@@ -200,7 +203,9 @@ def test_native_and_python_pre_commit_hooks_share_identical_blake3_witness(
             }
         )
         world_n, sys_n, ex_n, wit_n = _build_mini_world(cfg)
-        hook_n = el.NativeStepHook.load(str(HOOK_LIBRARY), input=ex_n, symbol="betaflight_step", workers=1)
+        hook_n = el.NativeStepHook.load(
+            str(HOOK_LIBRARY), input=ex_n, symbol="betaflight_step", workers=1
+        )
         world_n.run(
             sys_n,
             simulation_rate=cfg.pid_rate,
@@ -248,8 +253,12 @@ def test_native_and_python_pre_commit_hooks_share_identical_blake3_witness(
             ch = np.full(16, 1500, dtype=np.uint16)
             ch[:6] = view.rc_command[0]
             rc_bytes = RCPacket(timestamp=t_sim, channels=ch).pack()
-            ctx.witness_bytes("betaflight.fdm", np.frombuffer(fdm_bytes, dtype=np.uint8).reshape(1, -1))
-            ctx.witness_bytes("betaflight.rc", np.frombuffer(rc_bytes, dtype=np.uint8).reshape(1, -1))
+            ctx.witness_bytes(
+                "betaflight.fdm", np.frombuffer(fdm_bytes, dtype=np.uint8).reshape(1, -1)
+            )
+            ctx.witness_bytes(
+                "betaflight.rc", np.frombuffer(rc_bytes, dtype=np.uint8).reshape(1, -1)
+            )
             sock_state.sendto(fdm_bytes, ("127.0.0.1", state_p))
             sock_rc.sendto(rc_bytes, ("127.0.0.1", rc_p))
             raw_reply, _ = sock_pwm.recvfrom(ServoPacket.SIZE)
@@ -354,7 +363,9 @@ def test_native_pre_commit_fails_fast_on_lost_betaflight_link(
             }
         )
         world, system, ex, _ = _build_mini_world(cfg)
-        hook = el.NativeStepHook.load(str(HOOK_LIBRARY), input=ex, symbol="betaflight_step", workers=1)
+        hook = el.NativeStepHook.load(
+            str(HOOK_LIBRARY), input=ex, symbol="betaflight_step", workers=1
+        )
         with pytest.raises(RuntimeError, match="betaflight_step"):
             world.run(
                 system,
@@ -390,7 +401,9 @@ def test_native_timeout_status_and_mission_propagation_when_fail_fast_disabled(
     main_src = (EXAMPLE / "main.py").read_text(encoding="utf-8")
     tree = ast.parse(main_src)
     fn_node = next(
-        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_read_native_step_status"
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_read_native_step_status"
     )
     ns = {
         "ctypes": ctypes,
@@ -435,7 +448,9 @@ def test_native_timeout_status_and_mission_propagation_when_fail_fast_disabled(
             }
         )
         world, system, ex, _ = _build_mini_world(cfg)
-        hook = el.NativeStepHook.load(str(HOOK_LIBRARY), input=ex, symbol="betaflight_step", workers=1)
+        hook = el.NativeStepHook.load(
+            str(HOOK_LIBRARY), input=ex, symbol="betaflight_step", workers=1
+        )
         world.run(
             system,
             simulation_rate=cfg.pid_rate,
@@ -494,7 +509,9 @@ def test_python_and_native_pre_commit_agree_on_fail_fast_after_warmup(
             }
         )
         world, system, ex, _ = _build_mini_world(cfg)
-        hook = el.NativeStepHook.load(str(HOOK_LIBRARY), input=ex, symbol="betaflight_step", workers=1)
+        hook = el.NativeStepHook.load(
+            str(HOOK_LIBRARY), input=ex, symbol="betaflight_step", workers=1
+        )
         with pytest.raises(RuntimeError, match="betaflight_step"):
             world.run(
                 system,

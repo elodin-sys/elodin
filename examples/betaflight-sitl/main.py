@@ -819,6 +819,7 @@ def _read_native_step_status(expected_tick: int) -> tuple[bool, int]:
 
 # --- pre_commit Hooks (Default Path) ---
 
+
 def _sitl_pre_commit_exchange(tick: int, ctx: el.WorldStepContext) -> None:
     """Python pre_commit exchange hook matching the native hook's wire and witness layout."""
     simulation_started[0] = True
@@ -1271,6 +1272,7 @@ def sitl_pre_commit_mission(tick: int, ctx: el.WorldStepContext) -> None:
 
 
 # --- Legacy post_step Callback (ELODIN_BF_BRIDGE=post-step) ---
+
 
 def _sitl_post_step(tick: int, ctx: el.StepContext):
     """
@@ -1840,7 +1842,9 @@ finally:
                     sim_wall = float(row0.get("sim_wall_s") or 0.0)
                     _print_c0_summary(
                         sim_time=(row0["last_tick"] + 1) * config.dt,
-                        elapsed=sim_wall if sim_wall > 0.0 else max(time.time() - _run_wall_start, 1e-6),
+                        elapsed=sim_wall
+                        if sim_wall > 0.0
+                        else max(time.time() - _run_wall_start, 1e-6),
                         total_ticks=int(row0["last_tick"]),
                         sync_steps=int(row0["warmup_responses"]) + int(row0["lockstep_steps"]),
                         max_motor=float(row0["max_motor"]),

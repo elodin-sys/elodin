@@ -125,7 +125,9 @@ impl Config {
             .map_err(|_| format!("ELODIN_BF_HOST is not a valid IPv4 address: {host_str:?}"))?;
         let dt_s: f64 = env_or("ELODIN_BF_DT_S", 1.0f64 / 8000.0)?;
         if !(dt_s.is_finite() && dt_s > 0.0) {
-            return Err(format!("ELODIN_BF_DT_S must be positive and finite: {dt_s}"));
+            return Err(format!(
+                "ELODIN_BF_DT_S must be positive and finite: {dt_s}"
+            ));
         }
         let warmup_s: f64 = env_or("ELODIN_BF_WARMUP_S", 0.5)?;
         let warmup_packets = (warmup_s / dt_s) as u64;
@@ -209,7 +211,12 @@ impl DroneLink {
     }
 
     #[inline(always)]
-    fn exchange(&self, fdm: &[u8; FDM_SIZE], rc: &[u8; RC_SIZE], servo_out: &mut [u8; SERVO_SIZE]) -> io::Result<usize> {
+    fn exchange(
+        &self,
+        fdm: &[u8; FDM_SIZE],
+        rc: &[u8; RC_SIZE],
+        servo_out: &mut [u8; SERVO_SIZE],
+    ) -> io::Result<usize> {
         self.state_sock.send(fdm)?;
         self.rc_sock.send(rc)?;
         self.pwm_sock.recv(servo_out)
@@ -324,7 +331,11 @@ pub fn unpack_servo(buf: &[u8; SERVO_SIZE]) -> [f64; 4] {
 /// Pure deterministic equivalent of `controls.ScriptedGuidance.update` + `semantic_to_rc`.
 #[inline(always)]
 fn scripted_rc_for_time(cfg: &Config, sim_time_s: f64) -> [u16; 6] {
-    let mode_pwm = if cfg.initial_angle_mode { RC_ANGLE } else { RC_MIN };
+    let mode_pwm = if cfg.initial_angle_mode {
+        RC_ANGLE
+    } else {
+        RC_MIN
+    };
     if sim_time_s < cfg.boot_grace_s {
         [RC_CENTER, RC_CENTER, RC_MIN, RC_CENTER, RC_MIN, mode_pwm]
     } else if sim_time_s < cfg.boot_grace_s + cfg.arm_duration_s {
@@ -332,7 +343,14 @@ fn scripted_rc_for_time(cfg: &Config, sim_time_s: f64) -> [u16; 6] {
     } else if sim_time_s < cfg.boot_grace_s + cfg.arm_duration_s + cfg.throttle_duration_s {
         let thr_f = cfg.flight_throttle.clamp(0.0, 1.0);
         let thr = (RC_MIN as f64 + thr_f * (2000.0 - RC_MIN as f64)).round() as u16;
-        [RC_CENTER, RC_CENTER, thr.clamp(RC_MIN, 2000), RC_CENTER, RC_ARMED, mode_pwm]
+        [
+            RC_CENTER,
+            RC_CENTER,
+            thr.clamp(RC_MIN, 2000),
+            RC_CENTER,
+            RC_ARMED,
+            mode_pwm,
+        ]
     } else {
         [RC_CENTER, RC_CENTER, RC_MIN, RC_CENTER, RC_MIN, mode_pwm]
     }
@@ -442,7 +460,11 @@ impl Hook {
                 std::thread::sleep(Duration::from_millis(cfg.boot_wait_ms));
             }
             // Warmup phase matching main.py: prime Betaflight gyro/RC processing.
-            let mode_pwm = if cfg.initial_angle_mode { RC_ANGLE } else { RC_MIN };
+            let mode_pwm = if cfg.initial_angle_mode {
+                RC_ANGLE
+            } else {
+                RC_MIN
+            };
             let init_rc = [RC_CENTER, RC_CENTER, RC_MIN, RC_CENTER, RC_MIN, mode_pwm];
             let idle_accel = [0.0, 0.0, GRAVITY_DEFAULT];
             let idle_gyro = [0.0, 0.0, 0.0];
@@ -567,7 +589,14 @@ impl Hook {
             rstate.final_vz = vz;
             rstate.last_tick = step.tick;
 
-            pack_fdm(packet_time_s, accel, gyro, world_pos, world_vel, &mut fdm_buf);
+            pack_fdm(
+                packet_time_s,
+                accel,
+                gyro,
+                world_pos,
+                world_vel,
+                &mut fdm_buf,
+            );
             pack_rc(packet_time_s, rc_sent, &mut rc_buf);
 
             if let Some(ch) = self.fdm_ch {
@@ -658,17 +687,14 @@ impl Hook {
                     (decoded, true)
                 }
                 (None, None) => {
-                    return Err("replay mode requires betaflight.servo_reply external channel".into());
+                    return Err(
+                        "replay mode requires betaflight.servo_reply external channel".into(),
+                    );
                 }
             };
 
             if row == 0 {
-                publish_row0_status(
-                    step.tick,
-                    got_reply,
-                    rstate.lockstep_steps,
-                    rstate.timeouts,
-                );
+                publish_row0_status(step.tick, got_reply, rstate.lockstep_steps, rstate.timeouts);
             }
 
             for m in motors {
@@ -738,9 +764,7 @@ impl Hook {
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
     match std::env::var(name) {
-        Ok(v) if !v.is_empty() => v
-            .parse()
-            .map_err(|_| format!("{name} is not valid: {v:?}")),
+        Ok(v) if !v.is_empty() => v.parse().map_err(|_| format!("{name} is not valid: {v:?}")),
         _ => Ok(default),
     }
 }
