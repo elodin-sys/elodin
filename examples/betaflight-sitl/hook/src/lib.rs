@@ -3,7 +3,7 @@
 //! Runs completely outside the Python GIL on Elodin's prepared component columns:
 //! reads `accel`, `gyro`, `world_pos`, `world_vel`, and the 1-tick-latched `rc_command`
 //! directly from world memory, exchanges FDM/RC/Servo UDP datagrams with Betaflight SITL
-//! (zero heap allocations in the hot loop, connected UDP sockets), and writes normalized
+//! (zero heap allocations in the hot loop, pre-bound UDP sockets), and writes normalized
 //! `[BR, FR, BL, FL]` motor commands back into `motor_command` before the DB commit.
 //!
 //! When the run records a deterministic witness (`el.DeterminismTrace`), the hook also
@@ -157,11 +157,14 @@ impl Config {
     }
 }
 
-/// Connected UDP sockets for a single drone row.
+/// Unconnected UDP sockets for a single drone row, matching `comms.BetaflightSyncBridge`.
 struct DroneLink {
     state_sock: UdpSocket,
     rc_sock: UdpSocket,
     pwm_sock: UdpSocket,
+    state_addr: SocketAddrV4,
+    rc_addr: SocketAddrV4,
+    timeout: Duration,
 }
 
 impl DroneLink {
@@ -171,17 +174,13 @@ impl DroneLink {
         let rc_addr = SocketAddrV4::new(cfg.host, cfg.rc_port + offset);
         let pwm_port = cfg.pwm_port + offset;
 
-        let state_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        // Bind on UNSPECIFIED so non-loopback ELODIN_BF_HOST targets are reachable,
+        // and leave send sockets unconnected so ICMP port-unreachable errors while
+        // Betaflight is booting or restarting match Python's sendto() timeout path.
+        let state_sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
             .map_err(|e| format!("bind state socket for row {row}: {e}"))?;
-        state_sock
-            .connect(state_addr)
-            .map_err(|e| format!("connect state socket {state_addr}: {e}"))?;
-
-        let rc_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        let rc_sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
             .map_err(|e| format!("bind rc socket for row {row}: {e}"))?;
-        rc_sock
-            .connect(rc_addr)
-            .map_err(|e| format!("connect rc socket {rc_addr}: {e}"))?;
 
         let pwm_sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, pwm_port))
             .map_err(|e| format!("bind pwm socket :{pwm_port}: {e}"))?;
@@ -195,7 +194,13 @@ impl DroneLink {
             .set_nonblocking(true)
             .map_err(|e| format!("set pwm nonblocking: {e}"))?;
         let mut scratch = [0u8; 256];
-        while pwm_sock.recv(&mut scratch).is_ok() {}
+        loop {
+            match pwm_sock.recv(&mut scratch) {
+                Ok(_) => continue,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
         pwm_sock
             .set_nonblocking(false)
             .map_err(|e| format!("restore pwm blocking: {e}"))?;
@@ -207,7 +212,48 @@ impl DroneLink {
             state_sock,
             rc_sock,
             pwm_sock,
+            state_addr,
+            rc_addr,
+            timeout,
         })
+    }
+
+    #[inline(always)]
+    fn send_retry(sock: &UdpSocket, buf: &[u8], addr: SocketAddrV4) -> io::Result<usize> {
+        loop {
+            match sock.send_to(buf, addr) {
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                res => return res,
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn recv_retry(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut started: Option<Instant> = None;
+        loop {
+            match self.pwm_sock.recv(buf) {
+                Err(err) if err.kind() == ErrorKind::Interrupted => {
+                    let t0 = *started.get_or_insert_with(Instant::now);
+                    let elapsed = t0.elapsed();
+                    if elapsed >= self.timeout {
+                        let _ = self.pwm_sock.set_read_timeout(Some(self.timeout));
+                        return Err(io::Error::new(
+                            ErrorKind::TimedOut,
+                            "udp recv interrupted past timeout",
+                        ));
+                    }
+                    let remaining = (self.timeout - elapsed).max(Duration::from_micros(1));
+                    let _ = self.pwm_sock.set_read_timeout(Some(remaining));
+                }
+                res => {
+                    if started.is_some() {
+                        let _ = self.pwm_sock.set_read_timeout(Some(self.timeout));
+                    }
+                    return res;
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -217,9 +263,9 @@ impl DroneLink {
         rc: &[u8; RC_SIZE],
         servo_out: &mut [u8; SERVO_SIZE],
     ) -> io::Result<usize> {
-        self.state_sock.send(fdm)?;
-        self.rc_sock.send(rc)?;
-        self.pwm_sock.recv(servo_out)
+        Self::send_retry(&self.state_sock, fdm, self.state_addr)?;
+        Self::send_retry(&self.rc_sock, rc, self.rc_addr)?;
+        self.recv_retry(servo_out)
     }
 }
 
@@ -641,8 +687,12 @@ impl Hook {
                             ));
                         }
                         Err(err)
-                            if err.kind() == ErrorKind::WouldBlock
-                                || err.kind() == ErrorKind::TimedOut =>
+                            if matches!(
+                                err.kind(),
+                                ErrorKind::WouldBlock
+                                    | ErrorKind::TimedOut
+                                    | ErrorKind::ConnectionRefused
+                            ) =>
                         {
                             rstate.timeouts += 1;
                             if self.cfg.fail_fast
@@ -923,5 +973,71 @@ mod tests {
             1
         );
         assert_eq!((tick, ok, steps, timeouts), (5, 0, 5, 1));
+    }
+
+    #[test]
+    fn drone_link_binds_unspecified_and_handles_closed_peer_as_timeout() {
+        let base_cfg = |host: Ipv4Addr, state_port: u16, rc_port: u16| Config {
+            host,
+            state_port,
+            rc_port,
+            pwm_port: 0,
+            port_stride: 4,
+            dt_s: 1.0 / 8000.0,
+            warmup_packets: 0,
+            boot_wait_ms: 0,
+            timeout_ms: 10,
+            fail_fast: false,
+            scripted_native: false,
+            initial_angle_mode: false,
+            boot_grace_s: 0.0,
+            arm_duration_s: 0.0,
+            throttle_duration_s: 0.0,
+            flight_throttle: 0.0,
+            stats_json: None,
+        };
+
+        // Non-loopback remote target must open cleanly (was rejected when bound to 127.0.0.1).
+        let remote_cfg = base_cfg(Ipv4Addr::new(192, 0, 2, 1), 9003, 9004);
+        let remote_link = DroneLink::open(&remote_cfg, 0).expect("open remote-target link");
+        assert!(
+            remote_link
+                .state_sock
+                .local_addr()
+                .unwrap()
+                .ip()
+                .is_unspecified()
+        );
+        assert!(
+            remote_link
+                .rc_sock
+                .local_addr()
+                .unwrap()
+                .ip()
+                .is_unspecified()
+        );
+
+        // Sending to an unbound loopback peer must time out instead of failing with ConnectionRefused.
+        let closed_state = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_rc = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_state_port = closed_state.local_addr().unwrap().port();
+        let closed_rc_port = closed_rc.local_addr().unwrap().port();
+        drop(closed_state);
+        drop(closed_rc);
+
+        let local_cfg = base_cfg(Ipv4Addr::LOCALHOST, closed_state_port, closed_rc_port);
+        let local_link = DroneLink::open(&local_cfg, 0).expect("open loopback link");
+        let fdm = [0u8; FDM_SIZE];
+        let rc = [0u8; RC_SIZE];
+        let mut servo = [0u8; SERVO_SIZE];
+        for _ in 0..2 {
+            let err = local_link
+                .exchange(&fdm, &rc, &mut servo)
+                .expect_err("closed peer should time out");
+            assert!(
+                matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+                "expected timeout, got {err:?}"
+            );
+        }
     }
 }
