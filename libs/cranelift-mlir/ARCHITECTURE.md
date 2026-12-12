@@ -538,13 +538,16 @@ A pointer-ABI function copies nothing to the stack for a constant array:
   data, and downstream ops get an SSA pointer to them via `declare_data_in_func`. A
   vehicle model carries thousands of these, which would otherwise be copied on every
   call.
-- **Hex blobs over 1 MB** (`DenseExternal`) never enter the JIT arena. The parser hands
-  the decoded bytes to the constant cache ([`src/const_cache.rs`](src/const_cache.rs)),
-  which stores them under their BLAKE3 hash in `~/.cache/elodin/const-cache` (or
-  `ELODIN_CACHE_DIR`) and memory-maps the file; the JIT imports the mapping as a data
-  symbol. A single 8D aerospace lookup table can reach hundreds of megabytes, more than
-  any thread stack. The cache saves memory, not time: the blob is decoded on every
-  compile to compute its hash.
+- **Hex blobs over 1 MB** (`DenseExternal`) never enter the JIT arena. The parser
+  streams them in 64 KB chunks into the constant cache
+  ([`src/const_cache.rs`](src/const_cache.rs)), which stores them under their BLAKE3
+  hash in `~/.cache/elodin/const-cache` (or `ELODIN_CACHE_DIR`) and memory-maps the
+  file; the JIT imports the mapping as a data symbol. A single 8D aerospace lookup
+  table can reach hundreds of megabytes, more than any thread stack. When
+  `ELODIN_LOWER_CACHE` is active, the cached StableHLO replaces `> 1 MB` hex literals
+  with `dense<"elodin-const:<blake3>:<byte_len>">` references so repeat launches mmap
+  the cached binary directly without reading or decoding multi-gigabyte hex text
+  (`ELODIN_CRANELIFT_DEBUG_DIR` bypasses this to keep debug dumps standalone).
 
 Scalar and splat constants are written into a slot, inline up to 128 lanes and through
 a broadcast kernel above.
@@ -915,6 +918,7 @@ that was corrupting i32 index data.
 | `ELODIN_BACKEND=cranelift` | Select the cranelift backend. It overrides the `backend=` a script passes to `World.run` or `World.build`. Cranelift is the SDK default, but a script can ask for another backend (`examples/cube-sat` asks for `jax-cpu`), so set it whenever a run must exercise this crate, and look for the `[elodin-cranelift]` compile banner. |
 | `ELODIN_CRANELIFT_DEBUG_DIR=<path>` | Enable the full debug suite — profile probes, op-category sampling, tick waveform, IR instruction reports, const-fold histogram, inliner and slot-pool traces, StableHLO MLIR dump, first-tick XLA-reference checkpoint. Every file artifact lands flat under `<path>`. Zero overhead when unset. See [`PERFORMANCE.md`](PERFORMANCE.md) for the full list of outputs and workflows. |
 | `ELODIN_CACHE_DIR=<path>` | Where constants over 1 MB are cached and memory-mapped; defaults to `~/.cache/elodin/const-cache`. |
+| `ELODIN_LOWER_CACHE` | By default `World.run` reuses the StableHLO of the previous launch while the loaded modules, the files the script opened for reading after `import elodin` (excluding self-written outputs), the environment and the input shapes are unchanged, skipping `lower`. Defaults off inside Monte Carlo (`ELODIN_MONTE_CARLO_CONTEXT`). Files read by native code and unseeded randomness are not tracked. `0` always lowers; `verify` lowers anyway and fails if the text differs. Set `ELODIN_LOWER_CACHE_IGNORE_ENV` to a comma-separated list of output-only env var names to omit from the key. |
 | `ELODIN_BENCH_DIR`, `ELODIN_BENCH_TICKS`, `ELODIN_BENCH_THRASH_MB` | Inputs of the uninstrumented `bench_checkpoint` replay; see [`PERFORMANCE.md`](PERFORMANCE.md#9-measuring-a-change-without-instrumentation). |
 
 The ignored integration tests (`checkpoint_test`, `external_mlir`) read

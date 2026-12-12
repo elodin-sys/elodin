@@ -132,9 +132,10 @@ tag to the DB's HTTP base URL. Terrain assets come from the DB automatically;
 missing Photo 3D tiles stream as needed. Add `?offline=1` to disable
 terrain-provider requests while retaining access to the DB and its assets.
 
-Particles and atmosphere require WebGPU. See the
-[browser editor README](https://github.com/elodin-sys/elodin/tree/main/apps/elodin-web)
-for deployment and database URL configuration.
+Particles and atmosphere require WebGPU. On Linux, Chrome, Brave, and Firefox
+each need a browser setting before the status bar will show `WebGPU`. See
+[Particles on Linux](https://github.com/elodin-sys/elodin/tree/main/apps/elodin-web#particles-on-linux)
+in the browser editor README.
 
 ## Startup and outages
 

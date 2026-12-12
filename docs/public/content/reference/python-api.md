@@ -129,6 +129,8 @@ The Elodin simulation world.
 
     When neither `pre_step` nor `post_step` is given, no component sets `wait_for_write`, no history handle or timestamped writer was prepared, and `synchronous_commits` is `False`, a writer thread appends each commit to the DB, so DB stalls stay off the simulation thread. Clients then see a commit, and `last_updated` move past it, up to a few cycles later. The receipt's `sync.commits` says which way the run committed: `write_behind` or `synchronous`.
 
+    A repeat launch reuses work from the previous one; see [startup caching](#startup-caching).
+
 - `build(system, simulation_rate, generate_real_time, telemetry_rate, default_playback_speed, max_ticks, optimize, db_path, backend, start_timestamp, workers, timing)` -> `elodin.Exec`
 
     Build and compile the simulation executor without starting the runtime loop. `Exec.run(ticks)` advances it and records each tick at its simulation time, so repeated calls continue one history.
@@ -236,6 +238,28 @@ If `ELODIN_BACKEND` is set, it takes precedence over the `backend=` argument pas
 # Force GPU backend regardless of backend= passed in Python
 ELODIN_BACKEND=jax-gpu python main.py
 ```
+
+### Startup caching
+
+`elodin run` and `elodin editor` reuse three kinds of work from the previous launch of the same script, so a repeat launch reaches its first tick sooner:
+
+| What is reused | Reused while | Turn it off |
+|---|---|---|
+| The launch plan: the simulation and its [s10 recipes](/reference/s10) | The script declares the same recipes | `ELODIN_PLAN_CACHE=0` |
+| XLA kernels JAX compiles for eager `jax.numpy` calls while the world is built | Always; JAX keys each kernel on its content | `JAX_ENABLE_COMPILATION_CACHE=false` |
+| The StableHLO that `run()` lowers the systems to, on the Cranelift backend | The inputs listed below are unchanged | `ELODIN_LOWER_CACHE=0` |
+
+The launch plan is checked as the simulation starts. If the script's recipes changed, it exits before compiling and the CLI relaunches it once with the new plan, so a recipe change costs one extra start of the script. Set `ELODIN_PLAN_CACHE=0` for a script that generates config files read by its sidecars before `world.run()`.
+
+The StableHLO is reused while all of these are unchanged:
+
+- the contents of the loaded Python modules outside `site-packages`, and the size and modification time of every other loaded module, so installing a different package version counts as a change;
+- the size and modification time of every file the script opened for reading after `import elodin` (excluding files created or truncated by the same process first), such as a weights file loaded with `np.load` or a table loaded with `json.load`;
+- the environment variables (excluding Elodin runtime/output variables and any comma-separated names listed in `ELODIN_LOWER_CACHE_IGNORE_ENV`), the command-line arguments, and the shapes and types of the world's components.
+
+A reuse prints `reusing the previous launch's StableHLO`. Values that change between launches without passing through those inputs are not noticed: files read before `import elodin` or by native code, and unseeded randomness or the wall clock baked into a system. Set `ELODIN_LOWER_CACHE=0` for a script that depends on them. `ELODIN_LOWER_CACHE=verify` lowers anyway and fails if the result differs from the saved StableHLO, which checks that a script is safe to reuse.
+
+`build()`, the `bench` command, Monte Carlo runs (`ELODIN_MONTE_CARLO_CONTEXT`), and any `run()` after the first in a process always lower unless `ELODIN_LOWER_CACHE` is set explicitly. Kernels and StableHLO live in the Elodin cache directory (`~/.cache/elodin-cli` on Linux). If `JAX_COMPILATION_CACHE_DIR` is set, JAX's own settings are left alone.
 
 ### _class_ `elodin.jaxsim.JaxSim`
 

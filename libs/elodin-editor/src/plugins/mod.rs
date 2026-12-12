@@ -31,7 +31,7 @@ pub mod terrain_playback;
 pub mod thruster_particles;
 pub mod view_cube;
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) mod wasm_shadows;
+pub(crate) mod wasm_shaders;
 mod web_asset;
 #[cfg(target_family = "wasm")]
 pub(crate) mod web_screenshot;
