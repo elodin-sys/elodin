@@ -126,15 +126,17 @@ The remaining error against SPICE, about 1 km, comes from the model
 ## Jupiter flyby check
 
 Compare point-mass Jupiter, Jupiter with its four Galilean moons, and
-the same model with Jupiter's J2 term. For each probe, the script starts
-from SPICE 8 and 3 days before closest approach and reports position
-and velocity error at closest approach and 3 days later.
+the same model with Jupiter's J2 term. Each run starts all three models
+from the same SPICE state. Elodin then advances the probe without resets
+or course corrections. The script compares position and velocity against
+SPICE at the time of the real probe's closest approach and once more afterward.
 
 From `examples/voyager`:
 
 ```bash
 bash download_spice_data.sh --validation
-python validate_jupiter.py
+python validate_jupiter.py --short  # Start 1 and 5 days out, check again 1 hour later
+python validate_jupiter.py          # Start 3 and 8 days out, check again 3 days later
 ```
 
 Run this in the same Elodin Python environment as the chapter scripts.

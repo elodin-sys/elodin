@@ -13,13 +13,15 @@ import jax.numpy as jnp
 import numpy as np
 import spiceypy as spice
 
-DAY = 86400
+HOUR = 3600
+DAY = 24 * HOUR
 BODIES = (1, 2, 3, 4, 6, 7, 8, 5, 599, 501, 502, 503, 504)
 JUPITER_BARYCENTER = BODIES.index(5)
 JUPITER_CENTER = BODIES.index(599)
+# UTC at minimum SPICE distance to Jupiter's center (599), where r dot v changes sign.
 ENCOUNTERS = (
-    (-31, "vgr1_jup230.bsp", "1979-03-05T12:04:46.794"),
-    (-32, "vgr2_jup230.bsp", "1979-07-09T22:28:52.806"),
+    (-31, "vgr1_jup230.bsp", "1979-03-05T12:04:35.405391"),
+    (-32, "vgr2_jup230.bsp", "1979-07-09T22:29:01.964177"),
 )
 Sources = el.Annotated[
     jax.Array, el.Component("sources", el.ComponentType(el.PrimitiveType.F64, (len(BODIES), 3)))
@@ -41,12 +43,19 @@ def gm(body):
     return 1e9 * spice.bodvcd(body, "GM", 1)[1][0]
 
 
-def compare(probe, closest, days_before, max_step, port):
-    steps_per_day = math.ceil(DAY / max_step)
-    dt = DAY / steps_per_day
+def compare(probe, closest, days_before, max_step, port, short):
+    steps_per_hour = math.ceil(HOUR / max_step)
+    dt = HOUR / steps_per_hour
     start = closest - days_before * DAY
-    scoring_ticks = {days_before * steps_per_day - 1: closest}
-    scoring_ticks[(days_before + 3) * steps_per_day - 1] = closest + 3 * DAY
+    closest_tick = days_before * 24 * steps_per_hour - 1
+    hours_after = 1 if short else 72
+    scoring_ticks = {
+        closest_tick: (closest, "closest approach"),
+        closest_tick + hours_after * steps_per_hour: (
+            closest + hours_after * HOUR,
+            "+1 hour" if short else "+3 days",
+        ),
+    }
     total_gm = np.asarray([gm(body) for body in BODIES])
     point_gm = total_gm.copy()
     point_gm[JUPITER_CENTER:] = 0
@@ -113,8 +122,8 @@ def compare(probe, closest, days_before, max_step, port):
     def post_step(tick, ctx):
         if tick not in scoring_ticks:
             return
-        reference = state(probe, scoring_ticks[tick])
-        checkpoint = "closest approach" if scoring_ticks[tick] == closest else "+3 days"
+        epoch, checkpoint = scoring_ticks[tick]
+        reference = state(probe, epoch)
         print(f"  {checkpoint}", flush=True)
         for entity, label, _, _ in models:
             position = np.asarray(ctx.read_component(f"{entity}.world_pos"))[4:7]
@@ -140,6 +149,11 @@ def compare(probe, closest, days_before, max_step, port):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--short",
+        action="store_true",
+        help="run 1- and 5-day approaches through 1 hour after flyby",
+    )
     parser.add_argument("--max-step", type=float, default=30, help="maximum RK4 step in seconds")
     args = parser.parse_args()
     if not np.isfinite(args.max_step) or args.max_step <= 0:
@@ -155,14 +169,16 @@ def main():
         spice.furnsh(str(kernel))
 
     port = 2240
+    starts = (5, 1) if args.short else (8, 3)
     for probe, _, closest_utc in ENCOUNTERS:
         closest = spice.utc2et(closest_utc)
-        for days_before in (8, 3):
+        for days_before in starts:
+            unit = "day" if days_before == 1 else "days"
             print(
-                f"Voyager {-probe - 30}, start {days_before} days before closest approach",
+                f"Voyager {-probe - 30}, start {days_before} {unit} before closest approach",
                 flush=True,
             )
-            compare(probe, closest, days_before, args.max_step, port)
+            compare(probe, closest, days_before, args.max_step, port, args.short)
             port += 3
 
 
