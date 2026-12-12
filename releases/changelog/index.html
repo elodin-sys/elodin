@@ -199,8 +199,8 @@
             </a>
             <span>
                 <select name="version" class="version-select" disabled>
-                    <option value="v0.22.0" selected>
-                        v0.22.0
+                    <option value="v0.23.0" selected>
+                        v0.23.0
                     </option>
                 </select>
             </span>
@@ -320,6 +320,11 @@
         <h3>On this page</h3>
         <nav id="TableOfContents">
             <ul>
+                
+                <li>
+                    <a href="/releases/changelog/#v0-23-0">v0.23.0</a>
+                    
+                </li>
                 
                 <li>
                     <a href="/releases/changelog/#v0-22-0">v0.22.0</a>
@@ -804,7 +809,29 @@
  
               <main class="docs-content col-lg-11 col-xxl-10">
                   <h1>Changelog</h1>
-                   <h2 id="v0-22-0">v0.22.0</h2>
+                   <h2 id="v0-23-0">v0.23.0</h2>
+<ul>
+<li><strong>(breaking)</strong> Remove the unused whole-database <code>truncate</code> feature (<code>elodin-db truncate</code>, <code>DB::truncate()</code>, and <code>StepContext.truncate()</code>). Single-log <code>truncate_msg_log</code> for camera overflow is unchanged. Removing whole-DB truncate also removes <code>DbSync</code>/<code>WriteBehind</code>'s <code>vtable_gen</code> check, fixing silent commit drops and <code>copy_db_to_world</code> world-state rewinds when external clients register tables (<a rel="external" href="https://github.com/elodin-sys/elodin/issues/1053">#1053</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1054">#1054</a>).</li>
+<li><strong>(feat)</strong> Add <code>elodin runs list</code>, <code>get</code>, and <code>rename</code> for inspecting and renaming cloud runs by UUID or name, plus <code>elodin upload --name</code> to set a run's display name on upload (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1058">#1058</a>).</li>
+<li><strong>(feat)</strong> <code>elodin upload --fps</code> applies a strict video frame-rate cap (default 24) while preserving retained recording timestamps (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1042">#1042</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1043">#1043</a>).</li>
+<li><strong>(feat)</strong> Add <code>elodin-db time-shift</code> to shift timestamps uniformly across selected components in a database (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1046">#1046</a>).</li>
+<li><strong>(feat)</strong> <code>elodin-db import-video --fps</code> re-encodes at a requested frame rate. <code>--reencode</code> normalizes the video to importable H.264 without changing frame timestamps (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1047">#1047</a>).</li>
+<li><strong>(feat)</strong> <code>libelodin_model</code> writes deterministic witnesses from C and C++ (<code>elodin_witness.h</code>, <code>elodin::WitnessWriter</code>) that <code>elodin determinism compare</code> checks against Elodin's; <code>many-agents-cpp</code> now uses it. Nix adds <code>elodin-model-packager</code>, an offline <code>package.py</code>, and <code>elodin-step-hook-headers</code> (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1049">#1049</a>).</li>
+<li><strong>(feat:examples)</strong> Add <code>drone-policy</code>, a learned PPO throw-recovery policy with an in-graph 6-state MEKF trained in JAX and flown on Cranelift (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/930">#930</a>).</li>
+<li><strong>(feat:examples)</strong> Animate EDU-450 drone propellers from simulated motor RPM using animated sub-mesh node transforms in <code>object_3d</code> schematics (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1027">#1027</a>).</li>
+<li><strong>(perf)</strong> Speed up browser/WASM startup and responsiveness: replace startup SQL query storms with a single <code>DumpTimeRanges</code> DB request, run <code>SQLQuery</code> off the connection loop on a shared tokio runtime, and isolate series prefetch onto the message connection with bounded per-component windows (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1063">#1063</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1061">#1061</a>).</li>
+<li><strong>(perf)</strong> <code>elodin run</code> and <code>elodin editor</code> reach the first tick sooner on a repeat launch by caching JAX-compiled kernels and lowered StableHLO (<code>ELODIN_LOWER_CACHE=0</code> disables reuse), externalizing <code>&gt; 1 MB</code> dense constants to <code>const-cache</code> references, streaming hex decoding in 64 KB chunks, and zero-copy borrowing StableHLO strings in <code>nox-py</code> (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1059">#1059</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1062">#1062</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1065">#1065</a>).</li>
+<li><strong>(perf)</strong> Make the editor resilient to slow GPUs and faster-than-real-time simulations without wire changes: fast-path unsolicited <code>LastUpdated</code> pushes, isolate <code>NewConnection</code>-only handlers from per-packet dispatch, run plot line compression once per frame, and adaptively step down <code>SetStreamFilter.frequency</code> when the per-frame sink budget saturates (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1054">#1054</a>).</li>
+<li><strong>(fix)</strong> Stream StableHLO cache reads and writes on key mismatch, disable StableHLO reuse by default inside Monte Carlo campaigns, exclude self-written files and <code>ELODIN_LOWER_CACHE_IGNORE_ENV</code> entries from the key, add <code>ELODIN_PLAN_CACHE=0</code> (with fallback on sidecar errors), and default <code>TF_CPP_MIN_LOG_LEVEL=3</code> for sim launches (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1062">#1062</a>).</li>
+<li><strong>(fix)</strong> Live component streams (<code>VTableStream</code> and <code>StreamBehavior::RealTime</code>) track a monotonic <code>TimeSeries</code> write cursor (<code>next_latest</code>) so samples appended while sending the previous packet never lose a wakeup, and <code>elodin-db</code> closes connections on <code>WriteTimeout</code> and cleans up stream filters on idle disconnect (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1054">#1054</a>).</li>
+<li><strong>(fix)</strong> <code>elodin-db trim</code> anchors <code>--from-start</code> to the earliest real sample when <code>time.start_timestamp</code> is stale or out of range and preserves auxiliary <code>assets/</code> directories (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1045">#1045</a>).</li>
+<li><strong>(fix)</strong> Keep 2D graph cameras LDR and composite the UI camera transparently so 2D plot lines remain visible when <code>hdr=#true</code> is enabled (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1056">#1056</a>).</li>
+<li><strong>(fix)</strong> Keep query plot errors stable while retrying with backoff and ignore stale out-of-order query replies (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1051">#1051</a>).</li>
+<li><strong>(fix)</strong> Browser MP4 playback no longer resets the decoder for frames WebCodecs has already buffered; WASM plot axes fit from the selected time range, exclude non-finite samples, and clamp WebGPU bloom shaders within HDR bounds (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1042">#1042</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1061">#1061</a>).</li>
+<li><strong>(fix:examples)</strong> Improve Falcon 9 LZ-1 soft touchdown and add a landing burn test, count failed runs in the Apollo lander Monte Carlo report and use Eagle's moments of inertia, separate drone sensor bias and measurement noise streams, and align the <code>read-video</code> example README (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1028">#1028</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1030">#1030</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1048">#1048</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1057">#1057</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1067">#1067</a>).</li>
+<li><strong>(chore)</strong> Remove the Nix-built <code>elodinsink</code> package from the default <code>nix develop</code> shell so source edits no longer trigger full Nix rebuilds on shell entry. <code>just install</code> (and <code>just install elodinsink</code>) now builds <code>elodinsink</code> with Cargo into the shell's isolated <code>lib/gstreamer-1.0</code> directory on <code>GST_PLUGIN_PATH</code>; <code>nix develop .#run</code>, <code>nix build .#elodinsink</code>, and Aleph keep the Nix package (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1052">#1052</a>).</li>
+</ul>
+<h2 id="v0-22-0">v0.22.0</h2>
 <ul>
 <li><strong>(breaking)</strong> <code>sensor_camera</code> removes <code>camera_model</code> and its Boson preset. Pass <code>width</code>, <code>height</code> and all parameters for the selected effect. LWIR also requires <code>ev100</code>. The default frame rate is 30 fps. See <code>examples/rc-jet/boson640p.py</code> for the replacement profile (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1020">#1020</a>).</li>
 <li><strong>(feat)</strong> <code>video_stream</code> panels play live H.264, sensor-camera frames and imported MP4s. Existing <code>sensor_view</code> schematics still work. See the new <code>video-sources</code> example (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1026">#1026</a>).</li>
@@ -815,6 +842,7 @@
 <li><strong>(feat:examples)</strong> Add an offline gate navigator and evaluation script to the Betaflight SITL example (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/997">#997</a>).</li>
 <li><strong>(perf)</strong> Reduce database log creation overhead on Linux, speeding up simulation builds on WSL2 (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1025">#1025</a>).</li>
 <li><strong>(fix)</strong> Install and visual-check scripts respect <code>CARGO_TARGET_DIR</code>. Opening a database no longer warns about empty component directories without schemas (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1020">#1020</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1029">#1029</a>).</li>
+<li><strong>(fix)</strong> <code>elodin run</code> and <code>elodin editor</code> stop their recipes on SIGTERM and SIGHUP, as on Ctrl-C, and exit with 128 plus the signal number; the sensor-camera render server exits when the <code>elodin</code> process that started it dies; live message streams (Impeller, HTTP, and gRPC) deliver messages pushed while sending the previous one (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1033">#1033</a>).</li>
 </ul>
 <h2 id="v0-21">v0.21</h2>
 <h3 id="v0-21-1">v0.21.1</h3>
