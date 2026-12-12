@@ -119,8 +119,8 @@ def damping(v: el.WorldVel, f: el.Force) -> el.Force:
 BOUNCINESS = 0.95
 FRICTION = 0.05
 
-#ensure_clip()
-#ensure_asset()
+# ensure_clip()
+# ensure_asset()
 
 world = el.World()
 ball = world.spawn(
