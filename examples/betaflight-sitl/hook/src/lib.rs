@@ -220,9 +220,15 @@ impl DroneLink {
 
     #[inline(always)]
     fn send_retry(sock: &UdpSocket, buf: &[u8], addr: SocketAddrV4) -> io::Result<usize> {
+        let mut retried_refused = false;
         loop {
             match sock.send_to(buf, addr) {
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::ConnectionRefused && !retried_refused => {
+                    // Consume any stale queued ICMP error once so the current datagram is sent.
+                    retried_refused = true;
+                    continue;
+                }
                 res => return res,
             }
         }
