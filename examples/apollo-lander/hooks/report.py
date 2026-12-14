@@ -4,7 +4,7 @@ import csv
 import math
 from pathlib import Path
 
-from mc_metrics import read_json, to_float
+from mc_metrics import guidance_valid, read_json, to_float
 
 
 def _percentile(values: list[float], q: float) -> float | None:
@@ -52,10 +52,11 @@ def post_campaign(ctx):
             }
         )
 
-    # A run counts as completed when its sim wrote a result (score.py's `valid`),
-    # whether or not it landed softly. Not `run_passed`: the runner's `passed`
-    # column includes score.py's soft-landing verdict.
-    ok_runs = [run for run in runs if run["result"]]
+    # Include valid hard landings in the denominator, but exclude incomplete
+    # guidance exchanges from both the landing rate and trajectory statistics.
+    ok_runs = [
+        run for run in runs if guidance_valid(run["result"]) and run["post"].get("valid", True)
+    ]
     soft = [run for run in ok_runs if bool(run["post"].get("soft_landing", False))]
     touchdown_speeds = [
         value

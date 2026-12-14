@@ -2,21 +2,22 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from mc_metrics import read_json, soft_landing, to_float
+from mc_metrics import guidance_valid, read_json, soft_landing, to_float
 
 
 def post_run(ctx):
     result = read_json(Path(ctx.run_dir) / "result.json")
 
+    valid = guidance_valid(result)
     landed = bool(result.get("landed", False))
     # Honor the sim's own `soft_landing` flag when present, else recompute from
     # the raw kinematics (mc_metrics checks the first arg before the second).
-    passed = soft_landing(result, result)
+    passed = valid and soft_landing(result, result)
 
     return {
         "landed": landed,
         "soft_landing": passed,
-        "valid": bool(result),
+        "valid": valid,
         "pass": passed,
         "touchdown_speed_mps": to_float(result.get("touchdown_speed"), float("inf")),
         "horizontal_speed_mps": to_float(result.get("horizontal_speed"), float("inf")),

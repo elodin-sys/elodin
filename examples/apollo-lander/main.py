@@ -10,7 +10,6 @@ from pathlib import Path
 
 import elodin as el
 import numpy as np
-
 from sim import (
     DEFAULT_MAX_TICKS,
     DPS_FTP_THROTTLE,
@@ -48,12 +47,18 @@ def _interactive() -> bool:
 
 class SitlBridge:
     def __init__(self, throttle: float, attitude: list[float]) -> None:
+        self.exchanges = 0
+        self.timeouts = 0
         self.state_port = el.monte_carlo.port("state", DEFAULT_STATE_PORT)
         self.command_port = el.monte_carlo.port("command", DEFAULT_COMMAND_PORT)
-        self.state_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.command_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.command_sock.bind(("127.0.0.1", self.command_port))
-        self.command_sock.settimeout(0.25)
+        try:
+            self.command_sock.bind(("127.0.0.1", self.command_port))
+            self.command_sock.settimeout(0.25)
+            self.state_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        except OSError:
+            self.command_sock.close()
+            raise
         self.last_throttle = throttle
         self.last_attitude = list(attitude)
         self.last_rate_setpoint = 0.0
@@ -84,6 +89,7 @@ class SitlBridge:
             float(state["ref_hspeed"]),
             float(state["ref_hdecel"]),
         )
+        self.exchanges += 1
         self.state_sock.sendto(payload, ("127.0.0.1", self.state_port))
         try:
             raw, _ = self.command_sock.recvfrom(48)
@@ -91,14 +97,13 @@ class SitlBridge:
             self.last_throttle = values[0]
             self.last_attitude = [values[1], values[2], values[3], values[4]]
             self.last_rate_setpoint = values[5]
-        except (TimeoutError, socket.timeout):
-            pass
+        except TimeoutError:
+            self.timeouts += 1
         return self.last_throttle, self.last_attitude, self.last_rate_setpoint
 
 
 params = el.monte_carlo.params(PARAMS)
 world, system = build(params)
-bridge: SitlBridge | None = None
 altitude_error_sum = 0.0
 pitch_error_sum = 0.0
 error_samples = 0
@@ -124,7 +129,8 @@ last_attitude = [0.0, math.sin(_half_pitch), 0.0, math.cos(_half_pitch)]
 last_rate_setpoint = 0.0
 
 controller_dir = Path(__file__).parent / "controller"
-if os.environ.get("ELODIN_MONTE_CARLO_PLANNING") == "1":
+planning = os.environ.get("ELODIN_MONTE_CARLO_PLANNING") == "1"
+if planning:
     controller_binary = controller_dir / "target" / "release" / "apollo-lander-controller"
     if not controller_binary.exists():
         raise RuntimeError(
@@ -146,6 +152,10 @@ else:
         ready_timeout="1s",
     )
 world.recipe(controller)
+
+# Bind before entering the callback loop so a port conflict fails at setup.
+# Planning only enumerates recipes and must not reserve a worker's UDP port.
+bridge = None if planning else SitlBridge(last_throttle, last_attitude)
 
 
 def _normalize_quat(q: list[float]) -> list[float]:
@@ -173,7 +183,7 @@ def _slew_quat(current: list[float], target: list[float], max_deg: float = 3.0) 
 
 
 def post_step(tick: int, ctx: el.StepContext) -> None:
-    global altitude_error_sum, bridge, error_samples, last_attitude, last_rate_setpoint
+    global altitude_error_sum, error_samples, last_attitude, last_rate_setpoint
     global last_throttle, pitch_error_sum, result_emitted
 
     reads = ctx.component_batch_operation(
@@ -236,7 +246,7 @@ def post_step(tick: int, ctx: el.StepContext) -> None:
             "horizontal_gain": horizontal_gain,
         }
         if bridge is None:
-            bridge = SitlBridge(last_throttle, last_attitude)
+            raise RuntimeError("Cannot exchange guidance while planning")
         last_throttle, target_attitude, last_rate_setpoint = bridge.step(state)
         last_attitude = _slew_quat(last_attitude, target_attitude)
 
@@ -265,6 +275,8 @@ def post_step(tick: int, ctx: el.StepContext) -> None:
         )
         if os.environ.get("ELODIN_MONTE_CARLO_CONTEXT"):
             el.monte_carlo.result(
+                guidance_exchanges=bridge.exchanges if bridge else 0,
+                guidance_timeouts=bridge.timeouts if bridge else 0,
                 touchdown_speed=touchdown_speed,
                 horizontal_speed=touchdown_horizontal_speed,
                 fuel_remaining=propellant,

@@ -82,6 +82,15 @@ The Apollo hooks and `calibrate.py` share their metric logic in
 [`hooks/mc_metrics.py`](hooks/mc_metrics.py) (`soft_landing`, `traj_rmse`,
 `run_passed`) so the soft-landing criteria live in exactly one place.
 
+## Guidance exchange validity
+
+The controller bridge binds its command port before simulation starts.
+Each run records `guidance_exchanges` (requests sent) and `guidance_timeouts`
+(replies missing after 250 ms). A timeout holds the previous command, but the
+scoring hooks mark the run invalid if any reply timed out or no request was
+sent. The report and calibration skip those runs. Archived results without
+either counter retain their original scoring behavior.
+
 ## CI test
 
 Buildkite runs a **fast infrastructure check** (target under 5 minutes) via the
@@ -89,9 +98,9 @@ Buildkite runs a **fast infrastructure check** (target under 5 minutes) via the
 which calls `scripts/test-apollo-monte-carlo.sh`. It uses `campaign.ci.toml` and
 `spec.ci.toml` (one fixed nominal sample), truncates the sim with
 `ELODIN_APOLLO_MAX_TICKS=600` (~5 s at 120 Hz), and scores runs with
-`hooks/ci_score.py` (artifact present, not soft landing). The campaign keeps the
+`hooks/ci_score.py` (result present and guidance valid, regardless of touchdown). The campaign keeps the
 default exit code (0 even with partial failures); CI failure is enforced only by
-`hooks/ci_gate.py`, which raises when `summary.json` reports any failed runs.
+`hooks/ci_gate.py`, which raises when `summary.json` reports any failed or invalid runs.
 
 ```sh
 scripts/test-apollo-monte-carlo.sh

@@ -41,6 +41,8 @@ def soft_landing(post: dict, result: dict) -> bool:
     otherwise recomputes it from the raw `result.json` kinematics so callers
     work even before scoring has run.
     """
+    if post.get("valid") is False or not guidance_valid(result):
+        return False
     if "soft_landing" in post:
         return bool(post["soft_landing"])
     if post.get("pass") is not None:
@@ -80,3 +82,11 @@ def run_passed(row: dict) -> bool:
     if passed is not None and passed != "":
         return str(passed).strip().lower() in {"true", "1", "yes"}
     return row.get("status", "") == "ok"
+
+
+def guidance_valid(result: dict) -> bool:
+    """Require a complete exchange history when the sim reports counters."""
+    if "guidance_exchanges" not in result and "guidance_timeouts" not in result:
+        # Preserve the scoring behavior of archived campaigns without counters.
+        return bool(result)
+    return result.get("guidance_exchanges", 0) > 0 and result.get("guidance_timeouts") == 0
