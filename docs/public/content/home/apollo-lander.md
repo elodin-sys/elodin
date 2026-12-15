@@ -162,25 +162,28 @@ callback** — plain Python that runs after each tick.
 Crucially, **this is normal Python, not JAX** — so you can open sockets, call
 libraries, and manage state across ticks.
 
-The Apollo example uses exactly this to drive the live controller (`main.py`,
-abbreviated):
+Apollo opens its UDP command socket before the flight starts. If the port is
+already in use, setup fails immediately. During the flight, `post_step` exchanges
+state and commands on guidance ticks. This excerpt from `main.py` shows how.
 
 ```python
 def post_step(tick: int, ctx: el.StepContext) -> None:
+    global last_throttle, last_attitude
+
     # Read the latest kinematics straight from the simulation database.
     reads = ctx.component_batch_operation(
         reads=["lander.world_pos", "lander.world_vel", "lander.altitude",
-               "lander.vertical_speed", "lander.propellant"]
+               "lander.vertical_speed", "lander.propellant", "lander.landed"]
     )
     altitude = float(reads["lander.altitude"][0])
+    landed = float(reads["lander.landed"][0]) > 0.5
     # ... assemble `state` from the readings and the reference profile ...
 
-    # Ordinary Python: open the UDP socket once, then trade packets with the
-    # live flight-software process.
-    global bridge
-    if bridge is None:
-        bridge = SitlBridge(last_throttle, last_attitude)
-    last_throttle, last_attitude, _ = bridge.step(state)
+    if tick % guidance_period_ticks == 0 and not landed:
+        reply = bridge.step(tick, state)
+        if reply is not None:
+            last_throttle, target_attitude, _ = reply
+            last_attitude = _slew_quat(last_attitude, target_attitude)
 
     # Write the commands back into the sim.
     ctx.component_batch_operation(
@@ -342,9 +345,10 @@ abbreviated):
 ```python
 def post_run(ctx):
     result = read_json(Path(ctx.run_dir) / "result.json")
-    passed = soft_landing(result, result)
+    valid = guidance_valid(result)
+    passed = valid and soft_landing(result, result)
     return {
-        "valid": bool(result),        # did the run produce a result at all?
+        "valid": valid,               # did every guidance request get a matching reply?
         "pass": passed,               # did it meet the soft-landing criteria?
         "touchdown_speed_mps": to_float(result.get("touchdown_speed"), float("inf")),
         "downrange_miss_m": to_float(result.get("downrange_miss"), float("inf")),
@@ -354,11 +358,11 @@ def post_run(ctx):
 ```
 
 {% alert(kind="info") %}
-Runs are tri-state. `pass` / fail answers "did it land softly?", while `valid` is
-about the run itself: a crash, timeout, or missing result is **invalid** and is
-excluded from the pass/fail rate rather than counted as a failure. Every scalar you
-return becomes a column in `results.csv` and is automatically aggregated (mean, p95,
-…) for the report.
+A flight with complete guidance counts toward the soft-landing rate, including
+when the lander crashes. A missing result, zero guidance requests, or a request
+without a matching reply makes the flight **invalid**. The campaign excludes
+invalid flights from its landing rate. Each scalar the hook returns becomes a
+column in `results.csv` for the report.
 {% end %}
 
 #### Reporting

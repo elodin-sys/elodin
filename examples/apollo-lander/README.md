@@ -84,12 +84,18 @@ The Apollo hooks and `calibrate.py` share their metric logic in
 
 ## Guidance exchange validity
 
-The controller bridge binds its command port before simulation starts.
-Each run records `guidance_exchanges` (requests sent) and `guidance_timeouts`
-(replies missing after 250 ms). A timeout holds the previous command, but the
-scoring hooks mark the run invalid if any reply timed out or no request was
-sent. The report and calibration skip those runs. Archived results without
-either counter retain their original scoring behavior.
+Apollo binds the command socket before a flight starts. Metadata queries and
+recipe planning leave the port free. The request and reply both carry the
+physics tick. The bridge accepts a matching 56-byte reply with finite command
+values within the 250 ms deadline. A missing reply leaves the applied command
+in effect.
+
+Each Monte Carlo result records `guidance_exchanges` (attempts),
+`guidance_replies` (matching replies) and `guidance_timeouts`. A scored flight
+requires at least one attempt, a reply for every attempt and zero timeouts.
+The report and calibration exclude invalid flights. Valid hard landings still
+count in the landing-rate denominator. Archived results without guidance
+counters retain their previous scoring behavior.
 
 ## CI test
 

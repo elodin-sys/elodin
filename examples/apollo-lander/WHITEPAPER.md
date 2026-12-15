@@ -97,8 +97,8 @@ flowchart LR
     ED["Elodin editor<br/>KDL viewport + live graphs"]
 
     PHYS <--> POST
-    POST -- "UDP: 20×f64 state" --> LGC
-    LGC -- "UDP: 6×f64 command" --> POST
+    POST -- "UDP: tick + 20×f64 state" --> LGC
+    LGC -- "UDP: tick + 6×f64 command" --> POST
     PHYS --> DB --> ED
     TRUTH --> DB
 ```
@@ -613,8 +613,8 @@ Finally, convert the desired acceleration *direction* into an attitude: the body
 builds the **shortest-arc quaternion** that rotates `+Z` onto the unit
 acceleration vector (with a guard for the degenerate straight-down case).
 
-The controller returns six doubles: `throttle`, the four quaternion components,
-and the commanded descent rate (for logging). The bridge applies one more safety
+The reply echoes the tick, followed by `throttle`, the four quaternion
+components, and the commanded descent rate (for logging). The bridge applies one more safety
 layer — a **slew limit** of ≤ 3° per update
 ([`_slew_quat`](main.py)) — so the attitude target moves smoothly even
 if guidance changes its mind abruptly.
@@ -635,7 +635,7 @@ software. Elodin exposes `pre_step`/`post_step` callbacks around each physics
 step; the example needs only one, and keeps it deliberately thin so the physics
 stays in JAX and the only Python work per tick is moving bytes:
 
-- [`post_step`](main.py#L157-L260) — after the step, **read** the simulated
+- [`post_step`](main.py#L123-L229) — after the step, **read** the simulated
   kinematics, exchange them with the controller over UDP, and **write** the
   resulting `throttle_cmd` and `attitude_setpoint`.
 
@@ -644,11 +644,15 @@ compiled simulation by the `truth_playback` system, Section 4.8.)
 
 ### 7.1 The wire protocol
 
-The [`SitlBridge`](main.py#L41-L95) speaks a fixed binary protocol — little-endian
-`f64` arrays packed with Python's `struct` and Rust's `to_le_bytes`. Fixed-size
-packets mean no parsing ambiguity and no allocation in the loop.
+The [`SitlBridge`](sitl_bridge.py) and Rust controller exchange little-endian
+datagrams. Each starts with the physics tick as an unsigned 64-bit integer.
+The controller echoes that tick in its reply. While waiting for the current
+tick the bridge discards stale or malformed packets using the same 250 ms
+deadline. A timeout holds the last applied command and invalidates the flight
+for campaign scoring.
 
-**State (sim → controller), 20 × f64:**
+**State (sim → controller), 168 bytes.** After the tick header, the 20 doubles
+are indexed below.
 
 | # | Field | # | Field | # | Field | # | Field |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -658,8 +662,8 @@ packets mean no parsing ambiguity and no allocation in the loop.
 | 3 | `world_vel.x` | 8 | `ref_rate` | 13 | `vertical_gain` | 18 | `ref_hspeed` |
 | 4 | `world_vel.y` | 9 | `gravity` | 14 | `horizontal_gain` | 19 | `ref_hdecel` |
 
-**Command (controller → sim), 6 × f64:** `throttle`, `q_x`, `q_y`, `q_z`, `q_w`,
-`rate_cmd`.
+**Command (controller → sim), 56 bytes.** The six doubles after the tick header are
+`throttle`, `q_x`, `q_y`, `q_z`, `q_w`, and `rate_cmd`.
 
 Notice the *gains* are sent in the state packet: the Monte Carlo sampler chooses
 them per run, so the flight software is re-tuned by the campaign without
@@ -677,7 +681,7 @@ recompiling.
 
 Running guidance slower than the physics is realistic (autopilots run at tens of
 Hz, not kHz) and keeps the SITL exchange cheap. The run is configured at
-[`world.run`](main.py#L263-L274), which also sets the historical
+[`world.run`](main.py#L239-L250), which also sets the historical
 `start_timestamp` so every telemetry sample is stamped with its 1969 wall-clock
 time. Elodin-DB timestamps native writes from the simulation clock, so no manual
 time component is needed.
@@ -685,7 +689,7 @@ time component is needed.
 ### 7.3 One controller, two launch modes
 
 The same Rust program is launched two ways via an `s10` recipe
-([`main.py#L118-L130`](main.py#L118-L130)):
+([`main.py#L74-L96`](main.py#L74-L96)):
 
 - **Single run** (editor/headless): `el.s10.PyRecipe.cargo(...)` builds and runs
   the controller straight from source — convenient while iterating.
@@ -784,7 +788,7 @@ campaign (sampled).
 ### 9.2 Scoring a run
 
 Each run emits a result via `el.monte_carlo.result(...)`
-([`main.py#L228-L260`](main.py#L228-L260)). A landing counts as **soft** when:
+([`main.py#L197-L229`](main.py#L197-L229)). A landing counts as **soft** when:
 
 ```text
 landed AND
@@ -857,12 +861,12 @@ python examples/apollo-lander/calibrate.py \
 | `el.system` + `el.SimulationTick` | The in-sim truth replay (`truth_playback`) | [`sim.py#L450-L481`](sim.py#L450-L481) |
 | `el.six_dof` | Rigid-body translational + rotational integration | [`sim.py#L485-L494`](sim.py#L485-L494) |
 | `el.Spatial*` / `el.Force` / `el.Inertia` | Spatial-vector state, force/torque, live inertia | throughout `sim.py` |
-| `el.monte_carlo` | Typed parameter spec, sampling, per-run results | [`sim.py#L70-L104`](sim.py#L70-L104), [`main.py#L228-L260`](main.py#L228-L260) |
+| `el.monte_carlo` | Typed parameter spec, sampling, per-run results | [`sim.py#L70-L104`](sim.py#L70-L104), [`main.py#L197-L229`](main.py#L197-L229) |
 | `world.schematic` (KDL) | Viewport, graphs, GLB models, arrows, trails | [`apollo-lander.kdl`](apollo-lander.kdl), [`sim.py#L483`](sim.py#L483) |
-| `world.run` (`post_step`) | The harness + SITL callback | [`main.py#L263-L274`](main.py#L263-L274) |
-| `ctx.component_batch_operation` | Batched component reads/writes per tick | [`main.py#L161-L231`](main.py#L161-L231) |
-| `el.s10.PyRecipe` | Launching the external FSW process | [`main.py#L118-L130`](main.py#L118-L130) |
-| `start_timestamp` | Pins the sim clock to the 1969 mission epoch | [`main.py#L263-L274`](main.py#L263-L274) |
+| `world.run` (`post_step`) | The harness + SITL callback | [`main.py#L239-L250`](main.py#L239-L250) |
+| `ctx.component_batch_operation` | Batched component reads/writes per tick | [`main.py#L127-L195`](main.py#L127-L195) |
+| `el.s10.PyRecipe` | Launching the external FSW process | [`main.py#L74-L96`](main.py#L74-L96) |
+| `start_timestamp` | Pins the sim clock to the 1969 mission epoch | [`main.py#L239-L250`](main.py#L239-L250) |
 | `elodin monte-carlo` `[[build]]` | One-time controller build before workers | [`campaign.toml`](campaign.toml) |
 
 ---
