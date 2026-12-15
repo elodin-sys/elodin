@@ -90,7 +90,7 @@ flowchart LR
         TRUTH["truth_playback system<br/>replays the recorded descent<br/>as a kinematic truth profile"]
     end
     subgraph BR["main.py — SITL bridge + harness"]
-        POST["post_step():<br/>read state, exchange with FSW,<br/>write throttle + attitude"]
+        POST["guidance():<br/>read state, exchange with FSW,<br/>write throttle + attitude"]
     end
     LGC["controller/ — flight software (Rust)<br/>'Lunar Guidance Computer'<br/>reference-tracking descent law"]
     DB[("Elodin-DB<br/>time-series telemetry")]
@@ -106,10 +106,10 @@ flowchart LR
 **The control loop, once per guidance tick:**
 
 1. The physics integrates one or more steps and publishes the vehicle state.
-2. `post_step` reads the kinematics and packs them into a UDP datagram.
+2. `guidance` reads the live kinematics and packs them into a UDP datagram.
 3. The Rust controller receives the state, runs the guidance law, and replies
    with a throttle setting and a desired attitude quaternion.
-4. `post_step` writes those commands back into the simulation as
+4. `guidance` writes those commands back into the simulation as
    *external-control* components.
 5. In-sim JAX systems convert the commands into forces and torques, and the
    integrator advances the state.
@@ -457,7 +457,7 @@ entity, so the playback never collides with the simulated lander's physics.
 
 Because the replay runs inside the compiled simulation, the reference arrays
 become JIT-time constants, the replay costs a few interpolations per tick, and
-the truth telemetry lands on exactly the same 120 Hz commit clock as the
+the truth telemetry lands on exactly the same 40 Hz commit clock as the
 simulated vehicle — so exports line up row-for-row.
 
 ---
@@ -631,13 +631,10 @@ if guidance changes its mind abruptly.
 ## 7. Software-in-the-loop: the bridge and lockstep
 
 [`main.py`](main.py) is the harness that connects the plant to the flight
-software. Elodin exposes `pre_step`/`post_step` callbacks around each physics
-step; the example needs only one, and keeps it deliberately thin so the physics
-stays in JAX and the only Python work per tick is moving bytes:
-
-- [`post_step`](main.py#L157-L260) — after the step, **read** the simulated
-  kinematics, exchange them with the controller over UDP, and **write** the
-  resulting `throttle_cmd` and `attitude_setpoint`.
+software. A `TickExchange` calls `guidance` every fifth physics tick.
+The callback reads current kinematics from the world and writes the returned
+throttle and attitude for the next physics tick. Independently, `post_step`
+reads the committed telemetry every third tick for trajectory scoring.
 
 (The truth replay needs no callback at all — it is driven *inside* the
 compiled simulation by the `truth_playback` system, Section 4.8.)
@@ -672,7 +669,7 @@ recompiling.
 | Physics step | 120 Hz | `SIMULATION_RATE_HZ` |
 | Guidance update | 24 Hz | every 5th tick; matches a modest autopilot rate |
 | Truth replay | 120 Hz | in-sim `truth_playback` system, every tick |
-| Telemetry to DB | 120 Hz | one tick per frame so `post_step` sees every guidance tick |
+| Telemetry to DB | 40 Hz | `telemetry_rate` (three physics ticks per frame) |
 | Editor playback | 30× real time | `default_playback_speed` |
 
 Running guidance slower than the physics is realistic (autopilots run at tens of
@@ -859,8 +856,8 @@ python examples/apollo-lander/calibrate.py \
 | `el.Spatial*` / `el.Force` / `el.Inertia` | Spatial-vector state, force/torque, live inertia | throughout `sim.py` |
 | `el.monte_carlo` | Typed parameter spec, sampling, per-run results | [`sim.py#L70-L104`](sim.py#L70-L104), [`main.py#L228-L260`](main.py#L228-L260) |
 | `world.schematic` (KDL) | Viewport, graphs, GLB models, arrows, trails | [`apollo-lander.kdl`](apollo-lander.kdl), [`sim.py#L483`](sim.py#L483) |
-| `world.run` (`post_step`) | The harness + SITL callback | [`main.py#L263-L274`](main.py#L263-L274) |
-| `ctx.component_batch_operation` | Batched component reads/writes per tick | [`main.py#L161-L231`](main.py#L161-L231) |
+| `world.run` (`post_step`) | Telemetry-frame scoring | [`main.py#L263-L274`](main.py#L263-L274) |
+| `ctx.component_batch_operation` | Batched reads of committed telemetry | [`main.py#L161-L231`](main.py#L161-L231) |
 | `el.s10.PyRecipe` | Launching the external FSW process | [`main.py#L118-L130`](main.py#L118-L130) |
 | `start_timestamp` | Pins the sim clock to the 1969 mission epoch | [`main.py#L263-L274`](main.py#L263-L274) |
 | `elodin monte-carlo` `[[build]]` | One-time controller build before workers | [`campaign.toml`](campaign.toml) |

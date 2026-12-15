@@ -18,7 +18,7 @@ use tracing::{info, warn};
 
 use crate::World;
 use crate::exec::WorldExec;
-use crate::prepared::{CallbackCounters, DeferredWrite, HookWrites, PreCommit};
+use crate::prepared::{CallbackCounters, DeferredWrite, HookWrites, PreCommit, TickExchange};
 use crate::tick_metrics::Receipt;
 use crate::witness::{Channels, Plan};
 
@@ -41,6 +41,7 @@ impl Server {
             |_, _, _| {},
             false,
             false,
+            None,
             Vec::new(),
             Default::default(),
             None,
@@ -64,6 +65,7 @@ impl Server {
         post_step: impl Fn(u64, &Arc<DB>, Timestamp) + 'static,
         step_callbacks: bool,
         synchronous_commits: bool,
+        tick_exchange: Option<pyo3::Py<TickExchange>>,
         pre_commit: Vec<Box<dyn PreCommit + Send>>,
         counters: Arc<CallbackCounters>,
         witness: Option<Plan>,
@@ -99,6 +101,7 @@ impl Server {
             post_step,
             step_callbacks,
             synchronous_commits,
+            tick_exchange,
             pre_commit,
             counters,
             witness,
@@ -1008,6 +1011,7 @@ async fn tick(
     post_step: impl Fn(u64, &Arc<DB>, Timestamp) + 'static,
     step_callbacks: bool,
     synchronous_commits: bool,
+    tick_exchange: Option<pyo3::Py<TickExchange>>,
     mut pre_commit: Vec<Box<dyn PreCommit + Send>>,
     counters: Arc<CallbackCounters>,
     witness: Option<Plan>,
@@ -1219,10 +1223,38 @@ async fn tick(
             0.0
         };
         // Temporarily override so the kernel runs the right number of batched ticks.
-        world.world_mut().metadata.ticks_per_telemetry = effective_batch;
+        let mut hook_writes = HookWrites::default();
         let run_start = Instant::now();
-        if let Err(err) = world.run() {
-            warn!(?err, "error ticking world");
+        if let Some(exchange) = &tick_exchange {
+            let exchange = exchange.get();
+            let mut first = tick;
+            loop {
+                // End a kernel invocation at the next exchange or the end of this frame.
+                let period = exchange.period_ticks;
+                let until_due = (period - first % period) % period;
+                let last = first.saturating_add(until_due).min(end_tick);
+                world.world_mut().metadata.ticks_per_telemetry = last - first + 1;
+                if let Err(err) = world.run() {
+                    metrics.failure = Some(format!("physics failed at tick {last}: {err}"));
+                    break 'cycles;
+                }
+                if last.is_multiple_of(period)
+                    && let Err(err) =
+                        exchange.exchange(world.world_mut(), last, &mut hook_writes.written)
+                {
+                    metrics.failure = Some(format!("tick_exchange failed at tick {last}: {err}"));
+                    break 'cycles;
+                }
+                if last == end_tick {
+                    break;
+                }
+                first = last + 1;
+            }
+        } else {
+            world.world_mut().metadata.ticks_per_telemetry = effective_batch;
+            if let Err(err) = world.run() {
+                warn!(?err, "error ticking world");
+            }
         }
         let run_elapsed = run_start.elapsed();
         metrics.observe_world_run(run_elapsed);
@@ -1249,7 +1281,7 @@ async fn tick(
             }
             metrics.observe_deferred_writes(landing.elapsed());
         }
-        let mut hook_writes = HookWrites::default();
+
         let mut deferred = Vec::new();
         if !pre_commit.is_empty() {
             let pre_commit_start = Instant::now();

@@ -324,7 +324,7 @@ elodin editor examples/crazyflie-edu/main.py --hitl
 | [crazyflie-edu](https://github.com/elodin-sys/elodin/tree/main/examples/crazyflie-edu) | Post-step | SITL and HITL | The same C code in SITL and on a Crazyflie, and HITL with the physics off |
 | [aleph-ardupilot](https://github.com/elodin-sys/aleph-ardupilot) | Post-step | HITL, free-running, real time | ArduCopter on Aleph, with the simulation and the hardware writing the same database entities |
 | [many-agents](https://github.com/elodin-sys/elodin/tree/main/examples/many-agents) | Pre-commit | SITL, lockstep, real time | 24 controllers at 1 kHz: prepared batches, a native hook, history reads, deferred writes, and receipts |
-| [apollo-lander](https://github.com/elodin-sys/elodin/tree/main/examples/apollo-lander) | Post-step | SITL, lockstep, campaigns | A complete Monte Carlo campaign around real flight software ([tutorial](/home/apollo-lander)) |
+| [apollo-lander](https://github.com/elodin-sys/elodin/tree/main/examples/apollo-lander) | Physics-tick exchange at 24 Hz, telemetry at 40 Hz | SITL, lockstep, campaigns | A complete Monte Carlo campaign around real flight software ([tutorial](/home/apollo-lander)) |
 
 ## Related docs
 

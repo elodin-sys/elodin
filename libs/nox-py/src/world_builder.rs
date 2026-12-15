@@ -7,7 +7,7 @@ use crate::jax_exec::{JaxExec, JaxWorldExec};
 use crate::native_hook::NativeStepHook;
 use crate::prepared::{
     BatchHandle, CallbackCounters, ComponentHandle, HistoryHandle, PreCommit, PythonPreCommit,
-    TimestampedWriter,
+    TickExchange, TimestampedWriter,
 };
 use crate::step_context::{StepContext, new_video_readers};
 use crate::system::{CompiledSystemExt, PySystem};
@@ -1005,6 +1005,7 @@ impl WorldBuilder {
         timing = None,
         synchronous_commits = false,
         determinism_trace = None,
+        tick_exchange = None,
     ))]
     pub fn run(
         &mut self,
@@ -1031,6 +1032,7 @@ impl WorldBuilder {
         timing: Option<Timing>,
         synchronous_commits: bool,
         determinism_trace: Option<Py<DeterminismTrace>>,
+        tick_exchange: Option<Py<TickExchange>>,
     ) -> Result<Option<String>, Error> {
         let log_level = log_level.as_deref().map(normalize_log_level).transpose()?;
         let filter = if std::env::var("RUST_LOG").is_ok() {
@@ -1089,7 +1091,17 @@ impl WorldBuilder {
                     timing.unwrap_or_default(),
                     true,
                 )?;
-                if pre_commit.is_some() {
+                if let Some(exchange) = &tick_exchange {
+                    for (_, handle) in &exchange.get().components.get().fields {
+                        if !self.prepared.iter().any(|own| own.is(handle)) {
+                            return Err(PyValueError::new_err(
+                                "tick_exchange requires current handles prepared on this world",
+                            )
+                            .into());
+                        }
+                    }
+                }
+                if pre_commit.is_some() || tick_exchange.is_some() {
                     self.reject_shared_writes(&exec)?;
                 }
                 // Safety: set before the sim runtime thread starts; see note above.
@@ -1324,6 +1336,7 @@ impl WorldBuilder {
                                         },
                                         step_callbacks,
                                         synchronous_commits,
+                                        tick_exchange,
                                         pre_commit,
                                         counters,
                                         witness,
@@ -2393,7 +2406,7 @@ impl WorldBuilder {
         for handle in self.prepared.iter().map(|handle| handle.get()) {
             if handle.writes() && system_writes.contains(&handle.component_id()) {
                 return Err(PyValueError::new_err(format!(
-                    "a system writes {:?}, so a pre_commit handle cannot write it",
+                    "a system writes {:?}, so a callback handle cannot write it",
                     handle.name()
                 )));
             }

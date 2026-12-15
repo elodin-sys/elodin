@@ -289,6 +289,119 @@ impl BatchHandle {
     }
 }
 
+/// A lockstep exchange with Python after ticks 0, period, 2 × period, and so on.
+#[pyclass(frozen)]
+pub struct TickExchange {
+    pub period_ticks: u64,
+    pub components: Py<BatchHandle>,
+    callback: PyObject,
+}
+
+#[pymethods]
+impl TickExchange {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        period_ticks: u64,
+        components: Py<BatchHandle>,
+        callback: PyObject,
+    ) -> PyResult<Self> {
+        if period_ticks == 0 || !callback.bind(py).is_callable() {
+            return Err(PyValueError::new_err(
+                "TickExchange requires a positive period_ticks and a callable callback",
+            ));
+        }
+        Ok(Self {
+            period_ticks,
+            components,
+            callback,
+        })
+    }
+}
+
+impl TickExchange {
+    pub fn exchange(
+        &self,
+        world: &mut World,
+        tick: u64,
+        written: &mut HashSet<ComponentId>,
+    ) -> PyResult<()> {
+        Python::with_gil(|py| {
+            let fields = PyDict::new(py);
+            let numpy = py.import("numpy")?;
+            let mut outputs = Vec::new();
+            for (name, handle) in &self.components.get().fields {
+                let h = handle.get();
+                let column = &world.host[&h.component_id].buffer;
+                let schema = &world.metadata.component_map[&h.component_id].0;
+                let shape: Vec<usize> = std::iter::once(h.rows.len())
+                    .chain(schema.shape().iter().map(|&d| d as usize))
+                    .collect();
+                let data = PyBytes::new_with(py, h.rows.len() * h.row_bytes, |bytes| {
+                    for (&row, dst) in h
+                        .rows
+                        .iter()
+                        .zip(bytes.chunks_exact_mut(h.row_bytes.max(1)))
+                    {
+                        dst.copy_from_slice(&column[row * h.row_bytes..][..h.row_bytes]);
+                    }
+                    Ok(())
+                })?;
+                let dtype = numpy_dtype(schema.prim_type);
+                let array = numpy
+                    .call_method1("frombuffer", (data, dtype))?
+                    .call_method1("reshape", (&shape,))?;
+                if h.writes() {
+                    let output = array.call_method0("copy")?;
+                    fields.set_item(name, &output)?;
+                    outputs.push((h, shape, dtype, output));
+                } else {
+                    fields.set_item(name, array)?;
+                }
+            }
+            self.callback.call1(
+                py,
+                (
+                    tick,
+                    BatchView {
+                        fields: fields.unbind(),
+                    },
+                ),
+            )?;
+            // Validate every result before applying any writes from this exchange.
+            let mut updates = Vec::with_capacity(outputs.len());
+            for (h, shape, dtype, array) in outputs {
+                if array.getattr("shape")?.extract::<Vec<usize>>()? != shape
+                    || !array.getattr("dtype")?.eq(dtype)?
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "exchange changed shape or dtype of {:?}",
+                        h.name
+                    )));
+                }
+                let bytes = array.call_method0("tobytes")?.downcast_into::<PyBytes>()?;
+                updates.push((h, bytes));
+            }
+            for (h, bytes) in updates {
+                let column = &mut world
+                    .host
+                    .get_mut(&h.component_id)
+                    .expect("validated exchange component")
+                    .buffer;
+                for (&row, src) in h
+                    .rows
+                    .iter()
+                    .zip(bytes.as_bytes().chunks_exact(h.row_bytes.max(1)))
+                {
+                    column[row * h.row_bytes..][..h.row_bytes].copy_from_slice(src);
+                }
+                written.insert(h.component_id);
+            }
+            Ok(())
+        })
+    }
+}
+
 /// A batch's views by field name, as attributes or items.
 #[pyclass]
 pub struct BatchView {

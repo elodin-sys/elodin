@@ -197,6 +197,7 @@ pub fn elodin(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<prepared::ComponentHandle>()?;
     m.add_class::<prepared::BatchHandle>()?;
     m.add_class::<prepared::BatchView>()?;
+    m.add_class::<prepared::TickExchange>()?;
     m.add_class::<native_hook::NativeStepHook>()?;
     m.add_class::<tick_metrics::Timing>()?;
     m.add_function(wrap_pyfunction!(py_six_dof, m)?)?;

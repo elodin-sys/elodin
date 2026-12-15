@@ -830,6 +830,7 @@ class World(WorldBuilder):
         timing: Optional[Timing] = None,
         synchronous_commits: bool = False,
         determinism_trace: Optional[DeterminismTrace] = None,
+        tick_exchange: Optional[TickExchange] = None,
     ):
         current_frame = inspect.currentframe()
         if current_frame is None:
@@ -862,6 +863,7 @@ class World(WorldBuilder):
             timing,
             synchronous_commits,
             determinism_trace,
+            tick_exchange,
         )
         locals = frame.f_locals
         if not interactive and addr is not None:

@@ -26,7 +26,7 @@ with an external Lunar Guidance Computer (LGC) in the loop.
 
 In this tutorial you'll learn to:
 - Declare a simulation's tunable parameters for Monte Carlo
-- Run ordinary Python in a `post_step` callback to drive a *live flight-software
+- Run ordinary Python in a physics-tick callback to drive a *live flight-software
   process* over a socket (software-in-the-loop)
 - Launch and manage that process per run, with each parallel worker isolated
 - Run a Monte Carlo campaign, score each run, and read an aggregated report
@@ -143,62 +143,37 @@ with bounds become `uniform` variables; the rest are held fixed.
 
 #### The simulation, in brief
 
-`sim.py` exposes a `build(params)` function that returns `(world, system)`: a 6-DOF
+`sim.py` exposes a `build(params)` function that returns `(world, system, lander)`: a 6-DOF
 lander with lunar gravity, a throttleable descent engine, RCS torque, and a
 mass-burn system, plus a kinematic *truth ghost* that replays the recorded Apollo
 descent every tick. Authoring physics systems is covered in the
 [Bouncing Ball](/home/bouncing-ball) and [Three-Body](/home/3-body) tutorials, so we
 won't dwell on it here.
 
-The important distinction for SITL is this: **the deterministic physics runs as JAX
-systems, but everything that talks to the outside world happens in a `post_step`
-callback** — plain Python that runs after each tick.
+#### Exchange guidance on physics ticks
 
-#### Run Python on each telemetry frame with `post_step` and `StepContext`
-
-`world.run(..., post_step=fn)` calls your function after each telemetry frame
-with the frame's last tick. Apollo sets telemetry and physics to 120 Hz so
-the callback sees every tick and can exchange guidance commands every five
-ticks (24 Hz). At 40 Hz telemetry the callback would see ticks 2, 5, 8, ...,
-so only every fifteenth tick would trigger the exchange.
-
-Your callback receives the tick number and a
-`StepContext`, which gives you direct read/write access to the simulation database.
-Crucially, **this is normal Python, not JAX** — so you can open sockets, call
-libraries, and manage state across ticks.
-
-The Apollo example uses exactly this to drive the live controller (`main.py`,
-abbreviated):
+The lander advances at 120 Hz. Its flight computer needs a fresh state every
+five physics ticks. The database records a telemetry frame every three ticks.
+A `TickExchange` calls ordinary Python after ticks 0, 5, 10, … with the live
+state at that tick. The controller's reply takes effect on the next physics
+tick, including when the exchange falls inside a telemetry frame.
 
 ```python
-def post_step(tick: int, ctx: el.StepContext) -> None:
-    # Read the latest kinematics straight from the simulation database.
-    reads = ctx.component_batch_operation(
-        reads=["lander.world_pos", "lander.world_vel", "lander.altitude",
-               "lander.vertical_speed", "lander.propellant"]
-    )
-    altitude = float(reads["lander.altitude"][0])
-    # ... assemble `state` from the readings and the reference profile ...
+components = world.prepare_batch({
+    "altitude": world.prepare_component("altitude", [lander]),
+    "throttle_cmd": world.prepare_component("throttle_cmd", [lander], access="write"),
+})
 
-    # Ordinary Python: open the UDP socket once, then trade packets with the
-    # live flight-software process.
-    global bridge
-    if bridge is None:
-        bridge = SitlBridge(last_throttle, last_attitude)
-    last_throttle, last_attitude, _ = bridge.step(state)
+def guidance(tick, rows):
+    # One row per prepared entity. The full bridge exchanges kinematics over UDP.
+    rows.throttle_cmd[0, 0] = controller_throttle(rows.altitude[0, 0])
 
-    # Write the commands back into the sim.
-    ctx.component_batch_operation(
-        writes={
-            "lander.throttle_cmd": np.array([last_throttle]),
-            "lander.attitude_setpoint": np.array(last_attitude),
-        }
-    )
+world.run(system, simulation_rate=120, telemetry_rate=40,
+          tick_exchange=el.TickExchange(5, components, guidance))
 ```
 
-`StepContext` also offers single-component `read_component` / `write_component` and
-the current `ctx.tick` / `ctx.timestamp`; `component_batch_operation` just does many
-reads and writes under one database lock.
+Apollo also uses `post_step(tick, ctx)` to score the descent. It reads the
+committed telemetry through `StepContext` at frame-end ticks 2, 5, 8, … .
 
 But how do externally-written commands survive the next physics tick? The components
 the controller drives are tagged as externally controlled (`sim.py`):
@@ -231,10 +206,10 @@ simulation, before they reach hardware.
 
 #### Ways to connect your flight software
 
-The `post_step` bridge is one option of several. Pick based on where your software
+The physics-tick bridge is one option of several. Pick based on where your software
 runs:
 
-- **In-process bridge** via `post_step` / `pre_step` + `StepContext` (sockets or IPC
+- **In-process bridge** via `TickExchange` (sockets or IPC
   you open yourself) — what this example does. Lockstep, lowest latency, same
   process.
 - **A managed external process** via `world.recipe(...)` — Elodin launches and

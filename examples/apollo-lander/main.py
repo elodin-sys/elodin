@@ -97,7 +97,7 @@ class SitlBridge:
 
 
 params = el.monte_carlo.params(PARAMS)
-world, system = build(params)
+world, system, lander = build(params)
 bridge: SitlBridge | None = None
 altitude_error_sum = 0.0
 pitch_error_sum = 0.0
@@ -121,7 +121,6 @@ guidance_period_ticks = max(1, round(SIMULATION_RATE_HZ / GUIDANCE_RATE_HZ))
 last_throttle = DPS_FTP_THROTTLE
 _half_pitch = math.radians(init_pitch_deg) * 0.5
 last_attitude = [0.0, math.sin(_half_pitch), 0.0, math.cos(_half_pitch)]
-last_rate_setpoint = 0.0
 
 controller_dir = Path(__file__).parent / "controller"
 if os.environ.get("ELODIN_MONTE_CARLO_PLANNING") == "1":
@@ -172,14 +171,53 @@ def _slew_quat(current: list[float], target: list[float], max_deg: float = 3.0) 
     return _normalize_quat(blended)
 
 
+def guidance(tick: int, rows: el.BatchView) -> None:
+    global bridge, last_throttle, last_attitude
+    if rows.landed[0, 0] > 0.5:
+        return
+    t_s = tick * SIM_TIME_STEP
+    altitude = float(rows.altitude[0, 0])
+    vertical_speed = float(rows.vertical_speed[0, 0])
+    propellant = float(rows.propellant[0, 0])
+    state = {
+        "tick": float(tick),
+        "time_s": t_s,
+        "altitude": altitude,
+        "vertical_speed": vertical_speed,
+        "world_pos": [float(x) for x in rows.world_pos[0, 4:7]],
+        "world_vel": [float(x) for x in rows.world_vel[0, 3:6]],
+        "mass": dry_mass + propellant + float(rows.rcs_propellant[0, 0]),
+        "propellant": propellant,
+        "dry_mass": dry_mass,
+        "thrust_scale": thrust_scale,
+        "gravity": gravity,
+        "max_thrust": DPS_MAX_THRUST_N,
+        "ref_alt": REFERENCE.altitude(t_s),
+        "ref_rate": REFERENCE.descent_rate(t_s),
+        "ref_downrange": REFERENCE.downrange(t_s),
+        "ref_hspeed": REFERENCE.horizontal_speed(t_s),
+        # Feed-forward braking deceleration from the reconstructed profile.
+        "ref_hdecel": REFERENCE.horizontal_speed(t_s) - REFERENCE.horizontal_speed(t_s + 1.0),
+        "initial_altitude": initial_altitude,
+        "track_gain": track_gain,
+        "vertical_gain": vertical_gain,
+        "horizontal_gain": horizontal_gain,
+    }
+    if bridge is None:
+        bridge = SitlBridge(last_throttle, last_attitude)
+    last_throttle, target_attitude, _ = bridge.step(state)
+    last_attitude = _slew_quat(last_attitude, target_attitude)
+
+    rows.throttle_cmd[0, 0] = last_throttle
+    rows.attitude_setpoint[0] = last_attitude
+
+
 def post_step(tick: int, ctx: el.StepContext) -> None:
-    global altitude_error_sum, bridge, error_samples, last_attitude, last_rate_setpoint
-    global last_throttle, pitch_error_sum, result_emitted
+    global altitude_error_sum, error_samples, pitch_error_sum, result_emitted
 
     reads = ctx.component_batch_operation(
         reads=[
             "lander.world_pos",
-            "lander.world_vel",
             "lander.altitude",
             "lander.vertical_speed",
             "lander.horizontal_speed",
@@ -192,7 +230,6 @@ def post_step(tick: int, ctx: el.StepContext) -> None:
         ]
     )
     world_pos = np.asarray(reads["lander.world_pos"], dtype=np.float64)
-    world_vel = np.asarray(reads["lander.world_vel"], dtype=np.float64)
     altitude = float(reads["lander.altitude"][0])
     vertical_speed = float(reads["lander.vertical_speed"][0])
     horizontal_speed = float(reads["lander.horizontal_speed"][0])
@@ -209,43 +246,6 @@ def post_step(tick: int, ctx: el.StepContext) -> None:
     altitude_error_sum += (altitude - real_altitude) ** 2
     pitch_error_sum += (pitch - truth_pitch_now) ** 2
     error_samples += 1
-
-    if tick % guidance_period_ticks == 0 and not landed:
-        state = {
-            "tick": float(tick),
-            "time_s": t_s,
-            "altitude": altitude,
-            "vertical_speed": vertical_speed,
-            "world_pos": [float(x) for x in world_pos[4:7]],
-            "world_vel": [float(x) for x in world_vel[3:6]],
-            "mass": dry_mass + propellant + rcs_propellant,
-            "propellant": propellant,
-            "dry_mass": dry_mass,
-            "thrust_scale": thrust_scale,
-            "gravity": gravity,
-            "max_thrust": DPS_MAX_THRUST_N,
-            "ref_alt": REFERENCE.altitude(t_s),
-            "ref_rate": REFERENCE.descent_rate(t_s),
-            "ref_downrange": REFERENCE.downrange(t_s),
-            "ref_hspeed": REFERENCE.horizontal_speed(t_s),
-            # Feed-forward braking deceleration from the reconstructed profile.
-            "ref_hdecel": REFERENCE.horizontal_speed(t_s) - REFERENCE.horizontal_speed(t_s + 1.0),
-            "initial_altitude": initial_altitude,
-            "track_gain": track_gain,
-            "vertical_gain": vertical_gain,
-            "horizontal_gain": horizontal_gain,
-        }
-        if bridge is None:
-            bridge = SitlBridge(last_throttle, last_attitude)
-        last_throttle, target_attitude, last_rate_setpoint = bridge.step(state)
-        last_attitude = _slew_quat(last_attitude, target_attitude)
-
-    ctx.component_batch_operation(
-        writes={
-            "lander.throttle_cmd": np.array([last_throttle], dtype=np.float64),
-            "lander.attitude_setpoint": np.array(last_attitude, dtype=np.float64),
-        }
-    )
 
     if not result_emitted and (landed or tick >= max_ticks - 1):
         if not landed:
@@ -279,6 +279,21 @@ def post_step(tick: int, ctx: el.StepContext) -> None:
         result_emitted = True
 
 
+guidance_components = {
+    name: world.prepare_component(name, [lander])
+    for name in (
+        "world_pos",
+        "world_vel",
+        "altitude",
+        "vertical_speed",
+        "propellant",
+        "rcs_propellant",
+        "landed",
+    )
+}
+for name in ("throttle_cmd", "attitude_setpoint"):
+    guidance_components[name] = world.prepare_component(name, [lander], access="write")
+
 world.run(
     system,
     simulation_rate=SIMULATION_RATE_HZ,
@@ -286,6 +301,9 @@ world.run(
     default_playback_speed=30.0,
     max_ticks=max_ticks,
     db_path=params.db_path or os.environ.get("ELODIN_DB_PATH"),
+    tick_exchange=el.TickExchange(
+        guidance_period_ticks, world.prepare_batch(guidance_components), guidance
+    ),
     post_step=post_step,
     interactive=_interactive(),
     start_timestamp=START_TIMESTAMP_US,

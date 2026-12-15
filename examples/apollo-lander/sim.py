@@ -14,9 +14,7 @@ from schematic import build as build_schematic
 
 SIMULATION_RATE_HZ = 120.0
 SIM_TIME_STEP = 1.0 / SIMULATION_RATE_HZ
-# post_step sees only the last tick of each telemetry frame. Give the
-# guidance loop every tick so its five-tick period stays at 24 Hz.
-TELEMETRY_RATE_HZ = SIMULATION_RATE_HZ
+TELEMETRY_RATE_HZ = 40.0
 GUIDANCE_RATE_HZ = 24.0
 PDI_START = datetime(1969, 7, 20, 20, 9, 53, 164000, tzinfo=timezone.utc)
 START_TIMESTAMP_US = int(PDI_START.timestamp() * 1_000_000)
@@ -236,7 +234,7 @@ def _quat_from_pitch_deg(deg: float) -> el.Quaternion:
     return el.Quaternion.from_axis_angle(jnp.array([0.0, 1.0, 0.0]), jnp.deg2rad(deg))
 
 
-def build(params: el.monte_carlo.Params) -> tuple[el.World, el.System]:
+def build(params: el.monte_carlo.Params) -> tuple[el.World, el.System, el.EntityId]:
     world = el.World()
 
     init_altitude = float(params.get("init_altitude_m", REF_INIT_ALTITUDE))
@@ -270,7 +268,7 @@ def build(params: el.monte_carlo.Params) -> tuple[el.World, el.System]:
     lunar_g = LUNAR_GRAVITY * gravity_scale
 
     initial_attitude = _quat_from_pitch_deg(init_pitch)
-    world.spawn(
+    lander = world.spawn(
         [
             el.Body(
                 world_pos=el.SpatialTransform(
@@ -527,4 +525,5 @@ def build(params: el.monte_carlo.Params) -> tuple[el.World, el.System]:
         | el.six_dof(sys=effectors, integrator=el.Integrator.SemiImplicit)
         | ground_contact
         | derive_telemetry,
+        lander,
     )

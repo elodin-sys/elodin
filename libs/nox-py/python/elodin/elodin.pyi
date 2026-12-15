@@ -51,6 +51,11 @@ class HistoryHandle:
 class TimestampedWriter:
     """Components marked `external_control`, from `World.prepare_timestamped_writer`."""
 
+class TickExchange:
+    def __init__(
+        self, period_ticks: int, components: BatchHandle, callback: Callable[[int, BatchView], None]
+    ): ...
+
 class WorldStepContext:
     """Passed to a `pre_commit` callback, which runs after the tick and before the commit.
 
@@ -470,6 +475,7 @@ class WorldBuilder:
         timing: Optional[Timing] = None,
         synchronous_commits: bool = False,
         determinism_trace: Optional[DeterminismTrace] = None,
+        tick_exchange: Optional[TickExchange] = None,
     ): ...
     def prepare_component(
         self,

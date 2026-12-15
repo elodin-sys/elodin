@@ -23,8 +23,8 @@ graphs and the green truth trail compare it against the reconstructed descent.
 - A full 6-DOF `el.six_dof` simulation: lunar gravity (with the centrifugal
   relief of the residual orbital velocity), a throttleable body-axis descent
   engine, RCS attitude control, and propellant burn-down updating mass. All
-  physics lives in JAX systems; the `post_step` callback only reads kinematics
-  and writes external-control commands (throttle + attitude setpoint).
+  physics runs at 120 Hz. A `TickExchange` reads kinematics and writes throttle
+  and attitude commands at 24 Hz. The DB records telemetry at 40 Hz.
 - The full braking problem: the LM starts ~107 km uprange pitched back ~77 deg,
   brakes off ~800 m/s of horizontal velocity at the fixed throttle point,
   throttles down and pitches over near the historical times, and lands on the
