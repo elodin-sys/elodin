@@ -35,9 +35,7 @@ In this tutorial you'll learn to:
 Rather than re-typing the whole example, we'll *tour* its key pieces and run them.
 
 {% alert(kind="info") %}
-This tutorial assumes you've installed the Elodin CLI and Python SDK (see the
-[Quick Start](/home/quickstart)) and cloned the repo. We'll run everything from the
-repository root.
+Use the CLI and Python SDK from the same checkout as this example. From the repository root, enter `nix develop` and run `just install` to build the SDK with `TickExchange` support.
 {% end %}
 
 ### The big picture
@@ -173,7 +171,7 @@ world.run(system, simulation_rate=120, telemetry_rate=40,
 ```
 
 Apollo also uses `post_step(tick, ctx)` to score the descent. It reads the
-committed telemetry through `StepContext` at frame-end ticks 2, 5, 8, … .
+committed telemetry through `StepContext` at frame-end ticks 2, 5, 8, and so on.
 
 But how do externally-written commands survive the next physics tick? The components
 the controller drives are tagged as externally controlled (`sim.py`):

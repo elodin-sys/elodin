@@ -1,6 +1,6 @@
 +++
 title = "SITL & HITL"
-description = "Put your flight software, and then your flight hardware, in the loop with an Elodin simulation, and choose between the post-step and pre-commit bridge styles"
+description = "Put your flight software, and then your flight hardware, in the loop with an Elodin simulation, and choose how to exchange sensor data and commands at the rates your controller needs"
 draft = false
 weight = 105
 sort_by = "weight"
@@ -25,19 +25,22 @@ Work up to it in three steps. Write the controller as an Elodin system to design
 - **The simulation launches the flight software.** [s10 recipes](/reference/s10) start the flight software processes with the simulation, hold the first tick until they are ready, and stop them at the end.
 - **Every run is recorded.** Replay it in the editor, run it as a Monte Carlo campaign, or merge it with a flight log using [`elodin-db merge`](/reference/elodin-cli#elodin-db-merge).
 
-## Inside one tick
+## Inside one telemetry frame
 
-Every tick runs the same phases in order. The two bridge styles attach at different points:
+A telemetry frame contains one or more physics ticks. The runtime advances the world through those ticks before committing the frame.
 
 ```mermaid
 flowchart TB
   pre["pre_step"] --> read["Read outside writes"]
-  read --> systems["Systems"]
-  systems --> hooks["pre_commit hooks"]
+  read --> systems["Advance physics to the next exchange or frame end"]
+  systems -->|exchange due| exchange["TickExchange"]
+  exchange -->|ticks left in frame| systems
+  exchange -->|frame complete| hooks
+  systems -->|frame complete| hooks["pre_commit hooks"]
   hooks --> commit["Commit to the DB"]
   commit --> post["post_step"]
   post --> pace["Pacing"]
-  pace -->|next tick| pre
+  pace -->|next frame| pre
   classDef postStep stroke:#e8a33d,stroke-width:3px
   classDef preCommit stroke:#4a90e2,stroke-width:3px
   class pre,post postStep
@@ -46,9 +49,11 @@ flowchart TB
 
 - `pre_step` and `post_step` (orange) are the **post-step style**. They get an [`el.StepContext`](/reference/python-api/#class-elodin-stepcontext) and work through the database.
 - `pre_commit` hooks (blue) are the **pre-commit style**. They get an [`el.WorldStepContext`](/reference/python-api/#class-elodin-worldstepcontext) and work on the world's arrays before the commit.
-- "Read outside writes" copies into the world what a bridge or a database client wrote to the database since the last tick, such as commands in `external_control` components.
+- "Read outside writes" copies into the world what a bridge or a database client wrote to the database since the last frame, such as commands in `external_control` components.
 
-In both styles, a command written at tick N is recorded at tick N and used by the systems at tick N+1. The [run receipt](/reference/python-api/#run-receipts) times each phase: `pre_step`, `copy_db_to_world`, `world_run`, `pre_commit`, `commit`, and `post_step`.
+A `TickExchange` runs after its scheduled physics tick and applies commands before the next tick. The database samples the resulting world at frame end. For example, Apollo starts exchanging at ticks 0, 5 and 10. Its first four frame commits fall on ticks 2, 5, 8 and 11. The command from tick 10 drives tick 11. [Apollo tutorial](/home/apollo-lander/#exchange-guidance-on-physics-ticks)
+
+The [run receipt](/reference/python-api/#run-receipts) includes time spent in `TickExchange` in `world_run`.
 
 ## Post-step style
 
@@ -89,7 +94,7 @@ world.run(system, simulation_rate=1000.0, post_step=post_step)
 
 ## Pre-commit style
 
-A `pre_commit` hook runs after the systems and before the commit. Instead of looking components up by name on every tick, you choose the rows once, after spawning, with `world.prepare_component`, and group them with `world.prepare_batch`. On each tick, the hook gets those rows as NumPy arrays holding the tick's result, and writes its commands in place. The commands go into the same commit.
+A `pre_commit` hook runs after the systems and before the commit. Instead of looking components up by name on every tick, you choose the rows once, after spawning, with `world.prepare_component`, and group them with `world.prepare_batch`. At frame end, the hook gets those rows as NumPy arrays holding the final tick's result, and writes its commands in place. The commands go into the same commit.
 
 This is the [many-agents](https://github.com/elodin-sys/elodin/tree/main/examples/many-agents) exchange, abridged. One hook talks to 24 controller processes, one per agent, at 1 kHz. `agents` and `objects` are the spawned entities:
 
@@ -157,11 +162,13 @@ def history_step(tick: int, ctx: el.WorldStepContext) -> None:
 **Costs and cautions:**
 
 - Prepare handles after spawning the entities and before `world.run`.
-- A hook can only write components marked `external_control = "true"`. Preparing a write handle on any other component raises an error.
+- Use a write handle for a component owned by the callback. The run rejects a component written by both a system and a callback.
 - A native hook runs inside the simulation's process, so a crash in it takes the simulation down.
 - Without step callbacks, a writer thread appends each commit to the database while the next tick runs. History handles, timestamped writers, and `synchronous_commits=True` make commits synchronous instead, so history reads see every earlier commit.
 
 ## Choosing a style
+
+Use `TickExchange` when a controller needs a fresh world state between telemetry frames. For work at frame boundaries, choose between the following callbacks.
 
 | | Post-step | Pre-commit |
 |---|---|---|

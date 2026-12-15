@@ -102,7 +102,7 @@ The Elodin simulation world.
     world.sensor_camera(entity=aircraft, name="ir_cam", **BOSON_640P)
     ```
 
-- `run(system, simulation_rate, generate_real_time, telemetry_rate, default_playback_speed, max_ticks, optimize, is_canceled, pre_step, post_step, db_path, interactive, start_timestamp, log_level, backend, on_receipt, workers, pre_commit, timing, synchronous_commits, determinism_trace)` -> None
+- `run(system, simulation_rate, generate_real_time, telemetry_rate, default_playback_speed, max_ticks, optimize, is_canceled, pre_step, post_step, db_path, interactive, start_timestamp, log_level, backend, on_receipt, workers, pre_commit, timing, synchronous_commits, determinism_trace, tick_exchange)` -> None
 
     Run the simulation.
     - `system` : [elodin.System], the systems to run, can be supplied as a list of systems delineated by pipes.
@@ -115,7 +115,7 @@ The Elodin simulation world.
     - `is_canceled` : `Callable[[], bool]`, optional, a polling function checked during the simulation loop. If it returns `True`, the simulation exits gracefully. Useful for integrating with external control systems (e.g., a GUI stop button, or a watchdog timeout).
     - `pre_step` : `Callable[[int, StepContext], None]`, optional, a callback function called **before** each telemetry frame. Receives the frame's first simulation tick number and a [elodin.StepContext] for direct database access. Useful for injecting external data (e.g., from hardware-in-the-loop systems) before the physics step runs.
     - `post_step` : `Callable[[int, StepContext], None]`, optional, a callback function called **after** each telemetry frame. Receives the frame's last simulation tick number and a [elodin.StepContext] for direct database access. Useful for reading simulation results and sending data to external systems (e.g., SITL flight controllers).
-    - `tick_exchange` : optional `elodin.TickExchange(period_ticks, components, callback)` for a live run. Supply a positive integer period and a `World.prepare_batch` of read/write handles. After physics ticks 0, period, 2 × period, …, the runtime calls `callback(tick, rows)` with a snapshot of those components. Edit write fields in place. The next physics tick uses the commands. Telemetry retains its configured frame boundaries. An exception stops the run before it records the incomplete frame.
+    - `tick_exchange` : optional `elodin.TickExchange(period_ticks, components, callback)` for a live run. Supply a positive integer period and a `World.prepare_batch` of read/write handles. After physics ticks 0, period, 2 × period, …, the runtime calls `callback(tick, rows)` with a snapshot of those components. Prepare the handles on this world after spawning its entities. The callback receives an `elodin.BatchView`. Each field has one row per prepared entity. Edit write fields in place, preserving their shape and dtype. The next physics tick uses the commands. Telemetry retains its configured frame boundaries. An exception stops the run before it records the incomplete frame.
     - `db_path` : `string`, optional, the path to the database directory. If not provided, a temporary database is created. When provided, Elodin records project-local Python source files to `{db_path}/simulation_source/` for analysis and provenance.
     - `interactive` : `bool`, optional, controls simulation behavior after reaching `max_ticks`, defaults to `True`. When `True`, the simulation pauses but remains running for continued interaction in the Elodin editor. When `False`, the simulation terminates completely after reaching `max_ticks`.
     - `start_timestamp` : `int`, optional, the starting timestamp for the simulation in microseconds. If `None` (default), uses the current system time (epoch-based). Set to `0` for zero-based timing where the simulation starts at `t=0`.
@@ -123,7 +123,7 @@ The Elodin simulation world.
     - `backend` : `str`, optional, execution backend. Defaults to `"cranelift"`. Supported values are `"cranelift"` (CPU), `"jax-cpu"`, and `"jax-gpu"`.
     - `on_receipt` : `Callable[[dict], None]`, optional, called with the run's [receipt](#run-receipts) when it stops.
     - `workers` : `int`, optional, threads the Cranelift backend runs independent calls on, the simulation thread included: entity chunks of `@el.map` systems and the per-entity calls of `@el.map_seq`. Defaults to `1`. Results do not depend on the count once it is above `1`; going from `1` to more can change the last bits of reductions. `to_jax(workers=...)` traces systems the same way.
-    - `pre_commit` : a callable `(tick, WorldStepContext)`, an [elodin.NativeStepHook], or a list of them run in order, called after each tick and before its DB commit. See [pre-commit hooks](#pre-commit-hooks).
+    - `pre_commit` : a callable `(tick, WorldStepContext)`, an [elodin.NativeStepHook], or a list of them run in order, called after the last physics tick of each telemetry frame and before its DB commit. See [pre-commit hooks](#pre-commit-hooks).
     - `timing` : [elodin.Timing], optional, what the receipt measures. Defaults to `Timing.summary()`.
     - `synchronous_commits` : `bool`, optional, has each commit in the DB, and `last_updated` past it, before the next cycle's `pre_commit` hooks run, so at most one commit is ever in flight. The writer thread still appends it, during the pacing and the next systems step, and the next cycle waits for it before its hooks; the receipt counts that wait in `commit`. The loop then also waits out DB write stalls, so keep the DB on storage that does not stall. Defaults to `False`.
     - `determinism_trace` : [elodin.DeterminismTrace], optional, records the run's [deterministic witness](#deterministic-witnesses).
@@ -162,11 +162,11 @@ The Elodin simulation world.
 
 - `prepare_component(name, entities, access="read")` -> `elodin.ComponentHandle`
 
-    Resolve once the rows of component `name` for `entities`, in that order, for [pre-commit hooks](#pre-commit-hooks). `access="write"` lets hooks write them; building the world fails if a system also writes the component. Spawning afterwards invalidates the handle.
+    Resolve once the rows of component `name` for `entities`, in that order, for `TickExchange` callbacks and [pre-commit hooks](#pre-commit-hooks). `access="write"` lets hooks write them; building the world fails if a system also writes the component. Spawning afterwards invalidates the handle.
 
 - `prepare_batch(fields)` -> `elodin.BatchHandle`
 
-    Group handles over the same number of rows, keyed by field name, so a hook views them together.
+    Group handles over the same number of rows, keyed by field name, for use as the `components` of a `TickExchange` or through `ctx.batch` in a pre-commit hook.
 
 - `prepare_component_history(name)` -> `elodin.HistoryHandle`
 
@@ -339,7 +339,7 @@ Integer reference identifier for entities in Elodin.
 
 ### _class_ `elodin.StepContext`
 
-Context object passed to `pre_step` and `post_step` callbacks, providing direct database read/write access. This enables Software-In-The-Loop (SITL) and Hardware-In-The-Loop (HITL) workflows where external systems need to exchange data with the simulation at each tick.
+Context object passed to `pre_step` and `post_step` callbacks, providing direct database read/write access. This enables Software-In-The-Loop (SITL) and Hardware-In-The-Loop (HITL) workflows where external systems need to exchange data with the simulation at telemetry frame boundaries.
 
 `StepContext` provides direct database access within the same process, avoiding the overhead of a separate TCP connection. This is essential for high-frequency lockstep synchronization with external flight controllers or sensor systems. [SITL & HITL](/reference/sitl-hitl) compares it with `pre_commit` hooks.
 
@@ -517,7 +517,7 @@ def log_with_timestamps(tick: int, ctx: el.StepContext):
 
 ### Pre-commit hooks
 
-A `pre_commit` hook runs after each tick and before its DB commit, on world columns resolved once with `World.prepare_component` and `World.prepare_batch`. Unlike `post_step`, it does not go through the DB: what it reads is the tick's result, and what it writes reaches the world, the same commit, and the systems on the next tick. [SITL & HITL](/reference/sitl-hitl) explains when to use each.
+A `pre_commit` hook runs at the end of each telemetry frame, before its DB commit, on world columns resolved once with `World.prepare_component` and `World.prepare_batch`. Unlike `post_step`, it does not go through the DB: what it reads is the tick's result, and what it writes reaches the world, the same commit, and the systems on the next tick. [SITL & HITL](/reference/sitl-hitl) explains when to use each.
 
 ```python
 exchange = world.prepare_batch({

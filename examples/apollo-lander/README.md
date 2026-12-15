@@ -140,9 +140,7 @@ working directory, set:
 ELODIN_ASSETS=/home/dan/dev/elodin/assets
 ```
 
-Set `ELODIN_KDL_DIR=examples/apollo-lander` before launching the editor to
-enable hot-reload of `apollo-lander.kdl`; otherwise the editor falls back to
-the schematic content embedded by the simulation (no hot-reload).
+The simulation builds its editor schematic from [`schematic.py`](schematic.py) and registers it as `apollo-lander.kdl`.
 
 ## Flight Model
 
@@ -307,11 +305,9 @@ Use `--dry-run` to only write the narrowed specs.
     intensity from `lander.dust_viz` (throttle × surface proximity) — the
     regolith sheet ramps in below ~12 m and dies at engine cutoff.
   Spawn rates come from the effect files and scale with intensity; nozzle
-  geometry lives in `apollo-lander.kdl` (schematic Z-up body offsets, tuned to
+  geometry is defined in [`schematic.py`](schematic.py) (schematic Z-up body offsets, tuned to
   the four-quad layout after the Y-up GLB is lifted with `rotate="(90, 0, 0)"`).
   The schematic
   `environment` node (harsh sun + shadows, near-zero ambient, black sky) and
   the viewport's `hdr`/`ev100`/`bloom` reproduce the pyrotechnique lighting;
-  effect assets are ingested into the DB and served like the GLBs. Reference
-  frames from the descent (braking burn, low gate, touchdown) live in
-  [`shots/`](./shots/).
+  effect assets are ingested into the DB and served like the GLBs.

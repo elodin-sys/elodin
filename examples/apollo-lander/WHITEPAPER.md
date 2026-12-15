@@ -304,7 +304,7 @@ component, so the ground is the plane `z = 0` (pads contact when the entity is a
 `FOOTPAD_HEIGHT_M`). The vehicle's body `+Z` axis is its
 thrust ("up") axis; tilting the body steers the engine.
 
-The vehicle is an [`el.Body`](sim.py#L253-L292), which carries the standard 6-DOF
+The vehicle is an [`el.Body`](sim.py#L271-L313), which carries the standard 6-DOF
 state Elodin needs:
 
 - `world_pos` — an `el.SpatialTransform` (orientation quaternion + position)
@@ -312,7 +312,7 @@ state Elodin needs:
 - `inertia` — an `el.SpatialInertia` (mass + diagonal inertia tensor)
 
 On top of that we attach domain components (defined at
-[`sim.py#L106-L185`](sim.py#L106-L185)) such as `Altitude`, `VerticalSpeed`,
+[`sim.py#L102-L199`](sim.py#L102-L199)) such as `Altitude`, `VerticalSpeed`,
 `Throttle`, `Propellant`, `RcsTorque`, and the two **external-control** inputs the
 flight software writes:
 
@@ -346,7 +346,7 @@ automatically tracks the vehicle getting lighter as it burns propellant.
 
 ### 4.3 The descent engine (throttle, lag, and thrust)
 
-A real engine cannot change thrust instantaneously. [`engine_response`](sim.py#L322-L331)
+A real engine cannot change thrust instantaneously. [`engine_response`](sim.py#L336-L345)
 models the throttle as a **first-order lag** toward the commanded value:
 
 ```text
@@ -360,7 +360,7 @@ step gives `α ≈ 0.025`, i.e. a ~⅓-second time constant. The throttle floor 
 reflects the DPS's real minimum thrust — the engine cannot be commanded below it.
 
 The thrust acts along body `+Z` and is rotated into the world by the attitude
-quaternion `q` ([`apply_main_thrust`](sim.py#L379-L383)):
+quaternion `q` ([`apply_main_thrust`](sim.py#L393-L396)):
 
 ```text
 F_thrust = q ⊗ (0, 0, thrust)
@@ -372,7 +372,7 @@ engine now has a horizontal thrust component to cancel cross-track velocity.
 ### 4.4 Mass and inertia burn-down
 
 Propellant mass follows the classic rocket mass-flow relation (the differential
-form of the Tsiolkovsky equation), in [`mass_props`](sim.py#L333-L353):
+form of the Tsiolkovsky equation), in [`mass_props`](sim.py#L347-L367):
 
 ```text
 ṁ = T / (Isp · g₀)            g₀ = 9.80665 m/s²   (standard gravity)
@@ -398,7 +398,7 @@ from the Apollo 11 Mission Report (Table A-I).
 ### 4.5 Attitude control (quaternion-error PD)
 
 The RCS holds the vehicle on the attitude the flight software requests. The
-in-sim controller ([`attitude_control`](sim.py#L355-L366)) is a
+in-sim controller ([`attitude_control`](sim.py#L369-L379)) is a
 **proportional-derivative (PD) law on the quaternion error**:
 
 ```text
@@ -414,7 +414,7 @@ half the rotation-angle times the rotation axis, so `q_err.xyz` is a clean
 proportional error signal. The `−ω_body · k_d` term is damping. The per-axis
 torque is then clipped to the available RCS authority,
 `4 × 445 N × 2 m ≈ 3,560 N·m`, and applied as a body torque rotated into the world
-([`apply_rcs_torque`](sim.py#L384-L387)). The proportional gains scale with the
+([`apply_rcs_torque`](sim.py#L398-L400)). The proportional gains scale with the
 Monte Carlo `attitude_gain` parameter.
 
 ### 4.6 Ground contact
@@ -433,7 +433,7 @@ would score every landing as a perfect `0 m/s` touchdown.)
 
 ### 4.7 Derived telemetry
 
-[`derive_telemetry`](sim.py#L420-L431) computes the human-readable signals shown
+[`derive_telemetry`](sim.py#L435-L446) computes the human-readable signals shown
 in the graphs: altitude and vertical speed (the `z` components), horizontal speed
 (`‖v_xy‖`), and pitch-from-vertical:
 
@@ -469,7 +469,7 @@ Each `@el.map` function declares the components it reads and writes; Elodin wire
 them into a dependency graph and compiles the whole thing (via JAX → StableHLO →
 native code) so the per-step physics runs with no Python in the hot loop.
 
-The assembly lives at the end of [`build`](sim.py#L485-L494):
+The assembly lives at the end of [`build`](sim.py#L519-L529):
 
 ```python
 non_effectors = engine_response | attitude_control | mass_props | thrust_visualization
@@ -641,7 +641,7 @@ compiled simulation by the `truth_playback` system, Section 4.8.)
 
 ### 7.1 The wire protocol
 
-The [`SitlBridge`](main.py#L41-L95) speaks a fixed binary protocol — little-endian
+The [`SitlBridge`](main.py#L49-L96) speaks a fixed binary protocol — little-endian
 `f64` arrays packed with Python's `struct` and Rust's `to_le_bytes`. Fixed-size
 packets mean no parsing ambiguity and no allocation in the loop.
 
@@ -674,7 +674,7 @@ recompiling.
 
 Running guidance slower than the physics is realistic (autopilots run at tens of
 Hz, not kHz) and keeps the SITL exchange cheap. The run is configured at
-[`world.run`](main.py#L263-L274), which also sets the historical
+[`world.run`](main.py#L297-L311), which also sets the historical
 `start_timestamp` so every telemetry sample is stamped with its 1969 wall-clock
 time. Elodin-DB timestamps native writes from the simulation clock, so no manual
 time component is needed.
@@ -682,7 +682,7 @@ time component is needed.
 ### 7.3 One controller, two launch modes
 
 The same Rust program is launched two ways via an `s10` recipe
-([`main.py#L118-L130`](main.py#L118-L130)):
+([`main.py#L125-L147`](main.py#L125-L147)):
 
 - **Single run** (editor/headless): `el.s10.PyRecipe.cargo(...)` builds and runs
   the controller straight from source — convenient while iterating.
@@ -696,7 +696,7 @@ The same Rust program is launched two ways via an `s10` recipe
 ## 8. Visualization: the KDL schematic and model scaling
 
 Elodin describes its 3D scene and dashboards declaratively in **KDL**
-([`apollo-lander.kdl`](apollo-lander.kdl), registered by the
+([`schematic.py`](schematic.py), registered by the
 [`world.schematic`](sim.py) call). The schematic lays out:
 
 - one **viewport** ("Tranquility Base" follow cam — Bevy allows a single
@@ -774,14 +774,14 @@ into three groups:
 - **Controller gains** — `track_gain`, `vertical_gain`, `horizontal_gain`,
   `attitude_gain`, `throttle_response_hz`.
 
-The Python side mirrors these as a typed [`params_spec`](sim.py#L70-L104) with
+The Python side mirrors these as a typed [`params_spec`](sim.py#L66-L100) with
 defaults and bounds, so the same simulation runs standalone (defaults) or under a
 campaign (sampled).
 
 ### 9.2 Scoring a run
 
 Each run emits a result via `el.monte_carlo.result(...)`
-([`main.py#L228-L260`](main.py#L228-L260)). A landing counts as **soft** when:
+([`main.py#L250-L279`](main.py#L250-L279)). A landing counts as **soft** when:
 
 ```text
 landed AND
@@ -847,19 +847,20 @@ python examples/apollo-lander/calibrate.py \
 
 | Feature | What it does here | Where |
 | --- | --- | --- |
-| `el.World` / `el.Body` | The simulated entity and its 6-DOF state | [`sim.py#L253-L292`](sim.py#L253-L292) |
-| `el.Component` (+ metadata) | Custom telemetry & `external_control` inputs | [`sim.py#L106-L185`](sim.py#L106-L185) |
-| `el.Archetype` | Kinematic, non-integrated entities (truth ghost, terrain) | [`sim.py#L187-L190`](sim.py#L187-L190) |
-| `@el.map` + `\|` composition | Pure-function physics systems wired into a graph | [`sim.py#L322-L440`](sim.py#L322-L440) |
-| `el.system` + `el.SimulationTick` | The in-sim truth replay (`truth_playback`) | [`sim.py#L450-L481`](sim.py#L450-L481) |
-| `el.six_dof` | Rigid-body translational + rotational integration | [`sim.py#L485-L494`](sim.py#L485-L494) |
+| `el.World` / `el.Body` | The simulated entity and its 6-DOF state | [`sim.py#L271-L313`](sim.py#L271-L313) |
+| `el.Component` (+ metadata) | Custom telemetry & `external_control` inputs | [`sim.py#L102-L199`](sim.py#L102-L199) |
+| `el.Archetype` | Kinematic, non-integrated entities (truth ghost, terrain) | [`sim.py#L202-L205`](sim.py#L202-L205) |
+| `@el.map` + `\|` composition | Pure-function physics systems wired into a graph | [`sim.py#L336-L468`](sim.py#L336-L468) |
+| `el.system` + `el.SimulationTick` | The in-sim truth replay (`truth_playback`) | [`sim.py#L484-L515`](sim.py#L484-L515) |
+| `el.six_dof` | Rigid-body translational + rotational integration | [`sim.py#L519-L529`](sim.py#L519-L529) |
 | `el.Spatial*` / `el.Force` / `el.Inertia` | Spatial-vector state, force/torque, live inertia | throughout `sim.py` |
-| `el.monte_carlo` | Typed parameter spec, sampling, per-run results | [`sim.py#L70-L104`](sim.py#L70-L104), [`main.py#L228-L260`](main.py#L228-L260) |
-| `world.schematic` (KDL) | Viewport, graphs, GLB models, arrows, trails | [`apollo-lander.kdl`](apollo-lander.kdl), [`sim.py#L483`](sim.py#L483) |
-| `world.run` (`post_step`) | Telemetry-frame scoring | [`main.py#L263-L274`](main.py#L263-L274) |
-| `ctx.component_batch_operation` | Batched reads of committed telemetry | [`main.py#L161-L231`](main.py#L161-L231) |
-| `el.s10.PyRecipe` | Launching the external FSW process | [`main.py#L118-L130`](main.py#L118-L130) |
-| `start_timestamp` | Pins the sim clock to the 1969 mission epoch | [`main.py#L263-L274`](main.py#L263-L274) |
+| `el.monte_carlo` | Typed parameter spec, sampling, per-run results | [`sim.py#L66-L100`](sim.py#L66-L100), [`main.py#L250-L279`](main.py#L250-L279) |
+| `world.schematic` (KDL) | Viewport, graphs, GLB models, arrows, trails | [`schematic.py`](schematic.py), [`sim.py#L517`](sim.py#L517) |
+| `el.TickExchange` | Controller exchange every five physics ticks | [Guidance callback](main.py#L174-L212), [prepared components](main.py#L282-L295) |
+| `world.run` (`post_step`) | Telemetry-frame scoring | [`main.py#L297-L311`](main.py#L297-L311) |
+| `ctx.component_batch_operation` | Batched reads of committed telemetry | [`main.py#L215-L231`](main.py#L215-L231) |
+| `el.s10.PyRecipe` | Launching the external FSW process | [`main.py#L125-L147`](main.py#L125-L147) |
+| `start_timestamp` | Pins the sim clock to the 1969 mission epoch | [`main.py#L297-L311`](main.py#L297-L311) |
 | `elodin monte-carlo` `[[build]]` | One-time controller build before workers | [`campaign.toml`](campaign.toml) |
 
 ---
