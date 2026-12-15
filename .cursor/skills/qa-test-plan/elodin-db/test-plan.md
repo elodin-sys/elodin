@@ -292,7 +292,7 @@ nix develop --command elodin-db query --eql "lander.thrust" --offset -2 --limit 
 **Pass criteria**
 
 - [ ] Run log contains the `elodin simulation summary` block (all 3600 ticks stepped, SITL `post_step` timing reported)
-- [ ] `list-components --long` shows `lander.*` components with ~1201 entries each and **1969** first/last timestamps
+- [ ] `list-components --long` shows `lander.*` components with ~721 entries each and **1969** first/last timestamps
 - [ ] `lander.thrust` is non-zero at the end of the run (LGC guidance commanded the DPS — the SITL loop actually controlled the vehicle)
 - [ ] No traceback / panic
 
