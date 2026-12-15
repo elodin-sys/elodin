@@ -9,10 +9,10 @@ A bouncing ball with two video panels, both read by `ctx.read_video_at` at the s
 
 On startup the example writes `examples/read-video/clip.mp4` with `ffmpeg` when that file is missing: 320×240, 25 fps, 30 seconds, H.264, no B-frames. It imports the clip when `read-video-db/assets/videos/archive.cam.mp4` is missing.
 
-Create the database, then stop the server with Ctrl-C:
+Create the database (or delete `read-video-db` if it already exists), then stop the server with Ctrl-C:
 
 ```bash
-elodin-db run --start-timestamp 1000000000s 127.0.0.1:2240 read-video-db
+elodin editor examples/read-video
 ```
 
 Import the clip into it:
