@@ -5,6 +5,8 @@ use std::time::Duration;
 
 const STATE_F64S: usize = 20;
 const COMMAND_F64S: usize = 6;
+const STATE_BYTES: usize = 8 + STATE_F64S * 8;
+const COMMAND_BYTES: usize = 8 + COMMAND_F64S * 8;
 const MIN_THROTTLE: f64 = 4_670.0 / 45_040.0;
 // The DPS fixed throttle point flown through the braking phase. The engine
 // must not run between ~65% and FTP (nozzle erosion), so guidance commands
@@ -72,10 +74,11 @@ fn port_env(name: &str, default: u16) -> u16 {
         .unwrap_or(default)
 }
 
-fn parse_state(bytes: &[u8]) -> Option<State> {
-    if bytes.len() < STATE_F64S * 8 {
+fn parse_state(bytes: &[u8]) -> Option<(u64, State)> {
+    if bytes.len() != STATE_BYTES {
         return None;
     }
+    let (tick, bytes) = bytes.split_first_chunk::<8>()?;
     let mut values = [0.0_f64; STATE_F64S];
     for (idx, value) in values.iter_mut().enumerate() {
         let start = idx * 8;
@@ -83,25 +86,28 @@ fn parse_state(bytes: &[u8]) -> Option<State> {
         raw.copy_from_slice(&bytes[start..start + 8]);
         *value = f64::from_le_bytes(raw);
     }
-    Some(State {
-        altitude: values[1],
-        vertical_speed: values[2],
-        world_vel: [values[3], values[4], values[5]],
-        mass: values[6],
-        ref_alt: values[7],
-        ref_rate: values[8],
-        gravity: values[9],
-        max_thrust: values[10],
-        thrust_scale: values[11],
-        track_gain: values[12],
-        vertical_gain: values[13],
-        horizontal_gain: values[14],
-        pos_x: values[15],
-        pos_y: values[16],
-        ref_downrange: values[17],
-        ref_hspeed: values[18],
-        ref_hdecel: values[19],
-    })
+    Some((
+        u64::from_le_bytes(*tick),
+        State {
+            altitude: values[1],
+            vertical_speed: values[2],
+            world_vel: [values[3], values[4], values[5]],
+            mass: values[6],
+            ref_alt: values[7],
+            ref_rate: values[8],
+            gravity: values[9],
+            max_thrust: values[10],
+            thrust_scale: values[11],
+            track_gain: values[12],
+            vertical_gain: values[13],
+            horizontal_gain: values[14],
+            pos_x: values[15],
+            pos_y: values[16],
+            ref_downrange: values[17],
+            ref_hspeed: values[18],
+            ref_hdecel: values[19],
+        },
+    ))
 }
 
 fn normalize(v: [f64; 3]) -> [f64; 3] {
@@ -246,10 +252,11 @@ fn command(state: State, throttle_logic: &mut ThrottleLogic) -> [f64; COMMAND_F6
     [throttle, q[0], q[1], q[2], q[3], rate_cmd]
 }
 
-fn encode(values: [f64; COMMAND_F64S]) -> [u8; COMMAND_F64S * 8] {
-    let mut out = [0_u8; COMMAND_F64S * 8];
+fn encode(tick: u64, values: [f64; COMMAND_F64S]) -> [u8; COMMAND_BYTES] {
+    let mut out = [0_u8; COMMAND_BYTES];
+    out[..8].copy_from_slice(&tick.to_le_bytes());
     for (idx, value) in values.iter().enumerate() {
-        out[idx * 8..idx * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        out[8 + idx * 8..16 + idx * 8].copy_from_slice(&value.to_le_bytes());
     }
     out
 }
@@ -260,14 +267,14 @@ fn main() -> io::Result<()> {
     let recv = UdpSocket::bind(("127.0.0.1", state_port))?;
     let send = UdpSocket::bind(("127.0.0.1", 0))?;
     recv.set_read_timeout(Some(Duration::from_millis(250)))?;
-    let mut buf = [0_u8; STATE_F64S * 8];
+    let mut buf = [0_u8; STATE_BYTES + 1];
     // The window opens mid-braking-burn with the DPS held at FTP.
     let mut throttle_logic = ThrottleLogic { ftp_latched: true };
     loop {
         match recv.recv_from(&mut buf) {
             Ok((n, _)) => {
-                if let Some(state) = parse_state(&buf[..n]) {
-                    let out = encode(command(state, &mut throttle_logic));
+                if let Some((tick, state)) = parse_state(&buf[..n]) {
+                    let out = encode(tick, command(state, &mut throttle_logic));
                     send.send_to(&out, ("127.0.0.1", command_port))?;
                 }
             }

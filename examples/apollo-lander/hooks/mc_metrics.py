@@ -86,7 +86,13 @@ def run_passed(row: dict) -> bool:
 
 def guidance_valid(result: dict) -> bool:
     """Require a complete exchange history when the sim reports counters."""
-    if "guidance_exchanges" not in result and "guidance_timeouts" not in result:
-        # Preserve the scoring behavior of archived campaigns without counters.
-        return bool(result)
-    return result.get("guidance_exchanges", 0) > 0 and result.get("guidance_timeouts") == 0
+    keys = ("guidance_exchanges", "guidance_replies", "guidance_timeouts")
+    if not any(key in result for key in keys):
+        return bool(result)  # Archived result, before exchange counters were recorded.
+    attempts, replies, timeouts = (result.get(key) for key in keys)
+    return (
+        all(type(value) is int for value in (attempts, replies, timeouts))
+        and attempts > 0
+        and replies == attempts
+        and timeouts == 0
+    )

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import math
 import os
-import socket
-import struct
+import sys
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 import elodin as el
@@ -29,9 +29,8 @@ from sim import (
     truth_altitude,
     truth_pitch,
 )
+from sitl_bridge import SitlBridge
 
-DEFAULT_STATE_PORT = 9013
-DEFAULT_COMMAND_PORT = 9012
 MAX_TICKS_ENV = "ELODIN_APOLLO_MAX_TICKS"
 
 
@@ -43,63 +42,6 @@ def _interactive() -> bool:
         os.environ.get("ELODIN_MONTE_CARLO_CONTEXT") is None
         and os.environ.get("ELODIN_NON_INTERACTIVE") != "1"
     )
-
-
-class SitlBridge:
-    def __init__(self, throttle: float, attitude: list[float]) -> None:
-        self.exchanges = 0
-        self.timeouts = 0
-        self.state_port = el.monte_carlo.port("state", DEFAULT_STATE_PORT)
-        self.command_port = el.monte_carlo.port("command", DEFAULT_COMMAND_PORT)
-        self.command_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            self.command_sock.bind(("127.0.0.1", self.command_port))
-            self.command_sock.settimeout(0.25)
-            self.state_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        except OSError:
-            self.command_sock.close()
-            raise
-        self.last_throttle = throttle
-        self.last_attitude = list(attitude)
-        self.last_rate_setpoint = 0.0
-
-    def step(self, state: dict[str, float | list[float]]) -> tuple[float, list[float], float]:
-        world_vel = [float(x) for x in state["world_vel"]]
-        world_pos = [float(x) for x in state["world_pos"]]
-        payload = struct.pack(
-            "<20d",
-            float(state["time_s"]),
-            float(state["altitude"]),
-            float(state["vertical_speed"]),
-            world_vel[0],
-            world_vel[1],
-            world_vel[2],
-            float(state["mass"]),
-            float(state["ref_alt"]),
-            float(state["ref_rate"]),
-            float(state["gravity"]),
-            float(state["max_thrust"]),
-            float(state["thrust_scale"]),
-            float(state["track_gain"]),
-            float(state["vertical_gain"]),
-            float(state["horizontal_gain"]),
-            world_pos[0],
-            world_pos[1],
-            float(state["ref_downrange"]),
-            float(state["ref_hspeed"]),
-            float(state["ref_hdecel"]),
-        )
-        self.exchanges += 1
-        self.state_sock.sendto(payload, ("127.0.0.1", self.state_port))
-        try:
-            raw, _ = self.command_sock.recvfrom(48)
-            values = struct.unpack("<6d", raw[:48])
-            self.last_throttle = values[0]
-            self.last_attitude = [values[1], values[2], values[3], values[4]]
-            self.last_rate_setpoint = values[5]
-        except TimeoutError:
-            self.timeouts += 1
-        return self.last_throttle, self.last_attitude, self.last_rate_setpoint
 
 
 params = el.monte_carlo.params(PARAMS)
@@ -152,10 +94,6 @@ else:
         ready_timeout="1s",
     )
 world.recipe(controller)
-
-# Bind before entering the callback loop so a port conflict fails at setup.
-# Planning only enumerates recipes and must not reserve a worker's UDP port.
-bridge = None if planning else SitlBridge(last_throttle, last_attitude)
 
 
 def _normalize_quat(q: list[float]) -> list[float]:
@@ -222,7 +160,6 @@ def post_step(tick: int, ctx: el.StepContext) -> None:
 
     if tick % guidance_period_ticks == 0 and not landed:
         state = {
-            "tick": float(tick),
             "time_s": t_s,
             "altitude": altitude,
             "vertical_speed": vertical_speed,
@@ -245,10 +182,10 @@ def post_step(tick: int, ctx: el.StepContext) -> None:
             "vertical_gain": vertical_gain,
             "horizontal_gain": horizontal_gain,
         }
-        if bridge is None:
-            raise RuntimeError("Cannot exchange guidance while planning")
-        last_throttle, target_attitude, last_rate_setpoint = bridge.step(state)
-        last_attitude = _slew_quat(last_attitude, target_attitude)
+        reply = bridge.step(tick, state)
+        if reply is not None:
+            last_throttle, target_attitude, last_rate_setpoint = reply
+            last_attitude = _slew_quat(last_attitude, target_attitude)
 
     ctx.component_batch_operation(
         writes={
@@ -275,8 +212,9 @@ def post_step(tick: int, ctx: el.StepContext) -> None:
         )
         if os.environ.get("ELODIN_MONTE_CARLO_CONTEXT"):
             el.monte_carlo.result(
-                guidance_exchanges=bridge.exchanges if bridge else 0,
-                guidance_timeouts=bridge.timeouts if bridge else 0,
+                guidance_exchanges=bridge.attempts,
+                guidance_replies=bridge.replies,
+                guidance_timeouts=bridge.timeouts,
                 touchdown_speed=touchdown_speed,
                 horizontal_speed=touchdown_horizontal_speed,
                 fuel_remaining=propellant,
@@ -291,15 +229,22 @@ def post_step(tick: int, ctx: el.StepContext) -> None:
         result_emitted = True
 
 
-world.run(
-    system,
-    simulation_rate=SIMULATION_RATE_HZ,
-    telemetry_rate=TELEMETRY_RATE_HZ,
-    default_playback_speed=30.0,
-    max_ticks=max_ticks,
-    db_path=params.db_path or os.environ.get("ELODIN_DB_PATH"),
-    post_step=post_step,
-    interactive=_interactive(),
-    start_timestamp=START_TIMESTAMP_US,
-    log_level="warn",
-)
+# The SDK only flies the simulation in run mode. Offline commands such as
+# plan and params can run while another flight owns the command port.
+with (
+    closing(SitlBridge(el.monte_carlo.port("state", 9013), el.monte_carlo.port("command", 9012)))
+    if sys.argv[1:2] == ["run"]
+    else nullcontext()
+) as bridge:
+    world.run(
+        system,
+        simulation_rate=SIMULATION_RATE_HZ,
+        telemetry_rate=TELEMETRY_RATE_HZ,
+        default_playback_speed=30.0,
+        max_ticks=max_ticks,
+        db_path=params.db_path or os.environ.get("ELODIN_DB_PATH"),
+        post_step=post_step,
+        interactive=_interactive(),
+        start_timestamp=START_TIMESTAMP_US,
+        log_level="warn",
+    )

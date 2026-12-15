@@ -10,10 +10,11 @@ import score
 from mc_metrics import soft_landing
 
 
-@pytest.mark.parametrize("attempts,misses", [(0, 0), (4, 1)])
-def test_incomplete_guidance_is_invalid(tmp_path, attempts, misses):
+@pytest.mark.parametrize("attempts,replies,misses", [(0, 0, 0), (4, 3, 1), (4, 3, 0)])
+def test_incomplete_guidance_is_invalid(tmp_path, attempts, replies, misses):
     result = {
         "guidance_exchanges": attempts,
+        "guidance_replies": replies,
         "guidance_timeouts": misses,
         "soft_landing": True,
         "traj_rmse": 1.0,
@@ -48,6 +49,7 @@ def test_report_excludes_invalid_runs_but_keeps_hard_landings(tmp_path):
         folder.mkdir()
         result = {
             "guidance_exchanges": 4,
+            "guidance_replies": 4 - missed,
             "guidance_timeouts": missed,
             "soft_landing": soft,
             "traj_rmse": error,
