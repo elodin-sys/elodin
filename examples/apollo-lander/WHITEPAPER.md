@@ -457,7 +457,7 @@ entity, so the playback never collides with the simulated lander's physics.
 
 Because the replay runs inside the compiled simulation, the reference arrays
 become JIT-time constants, the replay costs a few interpolations per tick, and
-the truth telemetry lands on exactly the same 40 Hz commit clock as the
+the truth telemetry lands on exactly the same 24 Hz commit clock as the
 simulated vehicle — so exports line up row-for-row.
 
 ---
@@ -631,11 +631,11 @@ if guidance changes its mind abruptly.
 ## 7. Software-in-the-loop: the bridge and lockstep
 
 [`main.py`](main.py) is the harness that connects the plant to the flight
-software. Elodin exposes `pre_step`/`post_step` callbacks around each physics
-step; the example needs only one, and keeps it deliberately thin so the physics
-stays in JAX and the only Python work per tick is moving bytes:
+software. Elodin exposes `pre_step`/`post_step` callbacks around each telemetry
+frame; the example needs only one, and keeps it deliberately thin so the physics
+stays in JAX and the only Python work per frame is moving bytes:
 
-- [`post_step`](main.py#L157-L260) — after the step, **read** the simulated
+- [`post_step`](main.py#L173-L277) — after each frame, **read** the simulated
   kinematics, exchange them with the controller over UDP, and **write** the
   resulting `throttle_cmd` and `attitude_setpoint`.
 
@@ -670,16 +670,18 @@ recompiling.
 | Clock | Rate | Notes |
 | --- | --- | --- |
 | Physics step | 120 Hz | `SIMULATION_RATE_HZ` |
-| Guidance update | 24 Hz | every 5th tick; matches a modest autopilot rate |
+| Guidance update | 24 Hz | once per telemetry frame (every 5th physics tick); matches a modest autopilot rate |
 | Truth replay | 120 Hz | in-sim `truth_playback` system, every tick |
-| Telemetry to DB | 40 Hz | `telemetry_rate` |
+| Telemetry to DB | 24 Hz | `telemetry_rate` (5× decimation from physics; sets the `post_step` cadence) |
 | Editor playback | 30× real time | `default_playback_speed` |
 
 Running guidance slower than the physics is realistic (autopilots run at tens of
-Hz, not kHz) and keeps the SITL exchange cheap. The run is configured at
-[`world.run`](main.py#L263-L274), which also sets the historical
-`start_timestamp` so every telemetry sample is stamped with its 1969 wall-clock
-time. Elodin-DB timestamps native writes from the simulation clock, so no manual
+Hz, not kHz) and keeps the SITL exchange cheap. Setting `telemetry_rate` to 24 Hz
+batches five physics ticks per commit and runs `post_step` once per frame, so DB
+writes and guidance updates stay aligned without extra callback overhead. The
+run is configured at [`world.run`](main.py#L280-L291), which also sets the
+historical `start_timestamp` so every telemetry sample is stamped with its 1969
+wall-clock time. Elodin-DB timestamps native writes from the simulation clock, so no manual
 time component is needed.
 
 ### 7.3 One controller, two launch modes
@@ -860,7 +862,7 @@ python examples/apollo-lander/calibrate.py \
 | `el.monte_carlo` | Typed parameter spec, sampling, per-run results | [`sim.py#L70-L104`](sim.py#L70-L104), [`main.py#L228-L260`](main.py#L228-L260) |
 | `world.schematic` (KDL) | Viewport, graphs, GLB models, arrows, trails | [`apollo-lander.kdl`](apollo-lander.kdl), [`sim.py#L483`](sim.py#L483) |
 | `world.run` (`post_step`) | The harness + SITL callback | [`main.py#L263-L274`](main.py#L263-L274) |
-| `ctx.component_batch_operation` | Batched component reads/writes per tick | [`main.py#L161-L231`](main.py#L161-L231) |
+| `ctx.component_batch_operation` | Batched component reads/writes per frame | [`main.py#L177-L246`](main.py#L177-L246) |
 | `el.s10.PyRecipe` | Launching the external FSW process | [`main.py#L118-L130`](main.py#L118-L130) |
 | `start_timestamp` | Pins the sim clock to the 1969 mission epoch | [`main.py#L263-L274`](main.py#L263-L274) |
 | `elodin monte-carlo` `[[build]]` | One-time controller build before workers | [`campaign.toml`](campaign.toml) |

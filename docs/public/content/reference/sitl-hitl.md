@@ -48,7 +48,7 @@ flowchart TB
 - `pre_commit` hooks (blue) are the **pre-commit style**. They get an [`el.WorldStepContext`](/reference/python-api/#class-elodin-worldstepcontext) and work on the world's arrays before the commit.
 - "Read outside writes" copies into the world what a bridge or a database client wrote to the database since the last tick, such as commands in `external_control` components.
 
-In both styles, a command written at tick N is recorded at tick N and used by the systems at tick N+1. The [run receipt](/reference/python-api/#run-receipts) times each phase: `pre_step`, `copy_db_to_world`, `world_run`, `pre_commit`, `commit`, and `post_step`.
+In both styles, a command written at tick N is recorded at tick N and used by the systems at tick N+1. When `telemetry_rate` is set below `simulation_rate`, the Systems phase batches `simulation_rate / telemetry_rate` physics ticks and the callbacks and commit run once per telemetry frame (`pre_step` receives the frame's first tick; `pre_commit` and `post_step` receive its last tick). The [run receipt](/reference/python-api/#run-receipts) times each phase: `pre_step`, `copy_db_to_world`, `world_run`, `pre_commit`, `commit`, and `post_step`.
 
 ## Post-step style
 
