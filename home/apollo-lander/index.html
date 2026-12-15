@@ -496,7 +496,7 @@
                         </li>
                         
                         <li>
-                            <a href="/home/apollo-lander/#run-real-python-every-tick-post-step-and-stepcontext">Run real Python every tick: post_step and StepContext</a>
+                            <a href="/home/apollo-lander/#run-real-python-on-each-telemetry-frame-post-step-and-stepcontext">Run real Python on each telemetry frame: post_step and StepContext</a>
                             
                         </li>
                         
@@ -682,13 +682,17 @@ descent every tick. Authoring physics systems is covered in the
 won't dwell on it here.</p>
 <p>The important distinction for SITL is this: <strong>the deterministic physics runs as JAX
 systems, but everything that talks to the outside world happens in a <code>post_step</code>
-callback</strong> — plain Python that runs after each tick.</p>
-<h4 id="run-real-python-every-tick-post-step-and-stepcontext">Run real Python every tick: <code>post_step</code> and <code>StepContext</code></h4>
-<p><code>world.run(..., post_step=fn)</code> calls your function after each simulation tick (and
-<code>pre_step=fn</code> before it). Your callback receives the tick number and a
+callback</strong> — plain Python that runs after each telemetry frame.</p>
+<h4 id="run-real-python-on-each-telemetry-frame-post-step-and-stepcontext">Run real Python on each telemetry frame: <code>post_step</code> and <code>StepContext</code></h4>
+<p><code>world.run(..., post_step=fn)</code> calls your function after each telemetry frame with
+the frame's last simulation tick (and <code>pre_step=fn</code> before it with the frame's
+first tick). When <code>telemetry_rate</code> equals <code>simulation_rate</code> (the default), that is
+every tick; Apollo sets <code>simulation_rate=120.0</code> and <code>telemetry_rate=24.0</code>, so
+Elodin batches five physics ticks per frame and runs <code>post_step</code> at 24 Hz to match
+the guidance rate. Your callback receives the tick number and a
 <code>StepContext</code>, which gives you direct read/write access to the simulation database.
 Crucially, <strong>this is normal Python, not JAX</strong> — so you can open sockets, call
-libraries, and manage state across ticks.</p>
+libraries, and manage state across frames.</p>
 <p>The Apollo example uses exactly this to drive the live controller (<code>main.py</code>,
 abbreviated):</p>
 <pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="python"><span class="giallo-l"><span style="color: light-dark(#586E75, #93A1A1);font-weight: bold;">def</span><span style="color: light-dark(#268BD2, #268BD2);"> post_step</span><span>(</span><span>tick</span><span>:</span><span style="color: light-dark(#859900, #859900);"> int</span><span>,</span><span> ctx</span><span>:</span><span> el</span><span>.</span><span>StepContext</span><span>)</span><span> -&gt;</span><span style="color: light-dark(#B58900, #B58900);"> None</span><span>:</span></span>
