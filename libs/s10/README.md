@@ -383,4 +383,4 @@ While S10 supports complex orchestration scenarios, its primary role in Elodin i
 
 ## License
 
-Licensed under the [Apache License v2.0](LICENSE-APACHE2), or the [MIT License](LICENSE-MIT).
+Licensed under the [Apache License v2.0](../../LICENSE-APACHE2), or the [MIT License](../../LICENSE-MIT).
