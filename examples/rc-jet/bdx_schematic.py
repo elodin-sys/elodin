@@ -19,7 +19,18 @@ def build() -> ui.Schematic:
                     ui.horizon_gauge(
                         "bdx.world_pos",
                         name="ADI",
-                        share=3.0,
+                        share=2.4,
+                    ),
+                    # Telemetry mode hides singleton tab titles. Pair the
+                    # live cards with history so the mode key stays visible.
+                    ui.tabs(
+                        ui.component_monitor(
+                            "bdx.flight_mode",
+                            name="5 FBWA · 4 ACRO · 0 MANUAL",
+                        ),
+                        ui.graph("bdx.flight_mode", name="History"),
+                        # Keep all three cards visible on a 1280 × 800 display.
+                        share=3.3,
                     ),
                     ui.graph(
                         "bdx.alpha",
@@ -27,7 +38,7 @@ def build() -> ui.Schematic:
                     ),
                     ui.graph(
                         "bdx.aero_valid",
-                        name="Aero Validity Flag",
+                        name="Aero · 0 = outside envelope",
                     ),
                     share=0.4,
                 ),

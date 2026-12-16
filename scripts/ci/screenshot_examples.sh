@@ -16,7 +16,6 @@ if [ ${#EXAMPLES[@]} -eq 0 ]; then
 fi
 
 ELODIN_BIN="${ELODIN_BIN:-$REPO_ROOT/target/release/elodin}"
-DELAY="${ELODIN_SCREENSHOT_DELAY:-20}"
 WATCHDOG="${SCREENSHOT_WATCHDOG:-180}"
 
 mkdir -p "$OUT_DIR"
@@ -45,11 +44,23 @@ for example in "${EXAMPLES[@]}"; do
     log="$OUT_DIR/$example.log"
     echo "=== $example -> $out"
     rm -f "$out"
+    delay=${ELODIN_SCREENSHOT_DELAY:-20}
+    launch=()
+    if [[ $example == rc-jet && -f $REPO_ROOT/examples/rc-jet/sitl/build.sh ]]; then
+        if ! bash "$REPO_ROOT/examples/rc-jet/sitl/build.sh" --if-missing >"$log" 2>&1; then
+            echo "    FAILED (see $log)"
+            continue
+        fi
+        # Seek to the same bank on fast and slow renderers after FBWA handover.
+        delay=${ELODIN_SCREENSHOT_DELAY:-35}
+        launch=(env "ELODIN_RC_JET_SCRIPT=${ELODIN_RC_JET_SCRIPT:-flyby}"
+            "ELODIN_SCREENSHOT_TIME=${ELODIN_SCREENSHOT_TIME:-34}")
+    fi
     ELODIN_SCREENSHOT="$out" \
-    ELODIN_SCREENSHOT_DELAY="$DELAY" \
+    ELODIN_SCREENSHOT_DELAY="$delay" \
     ELODIN_SCREENSHOT_EXIT=1 \
     run_with_watchdog "$WATCHDOG" \
-        "$ELODIN_BIN" editor "$REPO_ROOT/examples/$example/main.py" >"$log" 2>&1
+        "${launch[@]}" "$ELODIN_BIN" editor "$REPO_ROOT/examples/$example/main.py" >"$log" 2>&1
     if [ -s "$out" ]; then
         echo "    ok"
     else
