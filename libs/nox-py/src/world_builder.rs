@@ -1101,7 +1101,7 @@ impl WorldBuilder {
                 // from within the simulation callbacks (e.g., post_step)
                 // Also store the thread handle so we can join it before Python cleanup
                 let (recipe_cancel_token, s10_thread_handle) = if !no_s10 && !recipes.is_empty() {
-                    let token = CancelToken::new();
+                    let token = ::s10::CancellationToken::new();
                     let s10_token = token.clone();
                     let handle = std::thread::spawn(move || {
                         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2352,7 +2352,7 @@ fn hook_runner(
     channels: &Channels,
     db: Option<Arc<elodin_db::DB>>,
     counters: &Arc<CallbackCounters>,
-    recipe_cancel_token: Option<CancelToken>,
+    recipe_cancel_token: Option<::s10::CancellationToken>,
 ) -> Box<dyn PreCommit + Send> {
     if let Ok(native) = hook.downcast_bound::<NativeStepHook>(py) {
         return native.get().runner(channels);

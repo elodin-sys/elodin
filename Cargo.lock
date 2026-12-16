@@ -9760,7 +9760,6 @@ dependencies = [
  "s10",
  "serde",
  "serde_json",
- "stellarator",
  "sysinfo 0.34.2",
  "tempfile",
  "thiserror 2.0.21",
@@ -13317,22 +13316,21 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "s10"
-version = "0.23.1-alpha.0"
+version = "0.1.0"
 dependencies = [
  "async-watcher",
  "cargo_metadata",
  "clap 4.6.7",
  "futures",
- "futures-lite",
  "ignore",
  "miette 7.6.0",
  "nix 0.29.0",
  "nu-ansi-term 0.49.0",
  "serde",
- "smallvec",
  "stellarator",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
@@ -14981,6 +14979,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

@@ -151,7 +151,7 @@ pub async fn run_recipe_at_with_execution(
                 .insert(s10::PLAN_ENV.to_string(), path.display().to_string());
         }
         // A group that ends cancels its token, and a replan must not end the launch.
-        let attempt = CancelToken::new();
+        let attempt = s10::CancellationToken::new();
         let run = s10::cli::execute_recipe_with_token_in_cgroup(
             "sim".to_string(),
             recipe,

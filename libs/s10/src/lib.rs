@@ -9,6 +9,8 @@ pub mod recipe;
 pub mod sim;
 pub mod watch;
 
+pub use tokio_util::sync::CancellationToken;
+
 pub use cgroup::*;
 pub use error::*;
 pub use probe::*;
