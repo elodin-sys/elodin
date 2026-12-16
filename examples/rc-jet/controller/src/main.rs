@@ -26,10 +26,7 @@ fn serve(
     Ok(())
 }
 
-fn main() -> io::Result<()> {
-    if std::env::args().any(|arg| arg == "--monitor") {
-        return radio::Radio::monitor();
-    }
+fn run() -> io::Result<()> {
     let input = io::stdin().lock();
     let output = io::BufWriter::new(io::stdout().lock());
     let name = std::env::var("ELODIN_RC_JET_SCRIPT").unwrap_or_default();
@@ -40,6 +37,58 @@ fn main() -> io::Result<()> {
         || std::env::var("ELODIN_RC_JET_MODE").as_deref() == Ok("1");
     let mut devices = InputReader::new(mode1)?;
     serve(input, output, |tick| devices.read(tick))
+}
+
+// macOS has no PR_SET_PDEATHSIG; if the host dies abruptly, stdin hits EOF and
+// launchd (ppid 1) adopts our sibling arduplane. Reap it only when orphaned.
+#[cfg(target_os = "macos")]
+fn reap_orphaned_arduplane() {
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let Ok(raw) = std::env::var("ELODIN_RC_JET_PEER_PID") else {
+        return;
+    };
+    let Ok(pid) = raw.parse::<u32>() else {
+        return;
+    };
+    let pid_str = pid.to_string();
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        let Ok(out) = Command::new("/bin/ps")
+            .args(["-p", &pid_str, "-o", "ppid=,comm="])
+            .output()
+        else {
+            return;
+        };
+        let line = String::from_utf8_lossy(&out.stdout);
+        let mut parts = line.trim().splitn(2, char::is_whitespace);
+        let (Some(ppid), Some(comm)) = (parts.next(), parts.next()) else {
+            return;
+        };
+        if Path::new(comm.trim()).file_name().and_then(|n| n.to_str()) != Some("arduplane") {
+            return;
+        }
+        if ppid == "1" {
+            let _ = Command::new("/bin/kill").args(["-9", &pid_str]).status();
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn main() -> io::Result<()> {
+    if std::env::args().any(|arg| arg == "--monitor") {
+        return radio::Radio::monitor();
+    }
+    let result = run();
+    #[cfg(target_os = "macos")]
+    reap_orphaned_arduplane();
+    result
 }
 
 #[cfg(test)]

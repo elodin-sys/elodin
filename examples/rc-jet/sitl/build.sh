@@ -65,10 +65,11 @@ uv pip install --python "$py" empy==3.3.4 intelhex==2.3.0 lxml==5.4.0 \
 jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 ap_out="$build/ardupilot"
 
-# The Nix dev shell's -isystem flags exceed Linux's 128 KiB ARG_MAX limit in gcc/cc1
+# The Nix dev shell's -isystem and hardening flags exceed Linux's 128 KiB ARG_MAX limit in gcc/cc1,
+# trigger -Werror=maybe-uninitialized in ArduPilot's gen-bindings under GCC 15 + _FORTIFY_SOURCE,
 # and interfere with Xcode SDK selection on macOS; SITL needs none of them.
 (
-    unset NIX_CFLAGS_COMPILE
+    unset NIX_CFLAGS_COMPILE NIX_CFLAGS_COMPILE_FOR_TARGET NIX_HARDENING_ENABLE
     if [[ "$os" == Darwin ]]; then
         unset NIX_LDFLAGS NIX_CFLAGS_LINK SDKROOT DEVELOPER_DIR CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
         export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"

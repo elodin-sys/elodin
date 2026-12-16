@@ -166,9 +166,19 @@ def run(root: Path, kill: str | None = None, dataflash=False):
     handles = {}
     try:
         handles = children(process)
-        if kill:
-            interrupt(handles[kill])
-        log, _ = process.communicate(timeout=30)
+        if kill == "host":
+            process.kill()
+            process.wait(timeout=5)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not all(
+                child_exited(name, handle) for name, handle in handles.items()
+            ):
+                time.sleep(0.02)
+            log = ""
+        else:
+            if kill:
+                interrupt(handles[kill])
+            log, _ = process.communicate(timeout=30)
         for name, handle in handles.items():
             if not child_exited(name, handle):
                 raise RuntimeError(f"{name} survived its host")
@@ -180,6 +190,9 @@ def run(root: Path, kill: str | None = None, dataflash=False):
             for handle in handles.values():
                 os.close(handle)
 
+    if kill == "host":
+        print("Both children exited after abrupt host termination (SIGKILL)")
+        return
     if kill:
         expected = "ArduPlane" if kill == "arduplane" else "controller"
         if process.returncode != 1 or expected not in log or "armed in FBWA" in log:
@@ -218,6 +231,7 @@ def main():
         run(root, dataflash=args.dataflash)
         for name in sorted(CHILDREN):
             run(root, kill=name)
+        run(root, kill="host")
 
 
 if __name__ == "__main__":

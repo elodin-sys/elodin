@@ -123,7 +123,6 @@ struct Flight {
         disable_sigpipe(controller.fd);
         Fd log(
             checked(open((work.dir / "sitl.log").c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600), "log"));
-        input.launch(work.dir, {stick.string()}, peer.fd, log.fd);
         char home[160];
         std::snprintf(home, sizeof(home), "%.9f,%.9f,%.5f,%.5f", c.site[0], c.site[1], c.site[2],
                       c.site[3]);
@@ -161,6 +160,12 @@ struct Flight {
                       "--defaults",
                       parm.string()},
                      log.fd, log.fd);
+        // On macOS (no PR_SET_PDEATHSIG), the controller reaps an orphaned arduplane if the host crashes.
+        std::vector<std::string> controller_env;
+#ifdef __APPLE__
+        controller_env.push_back("ELODIN_RC_JET_PEER_PID=" + std::to_string(plane.pid));
+#endif
+        input.launch(work.dir, {stick.string()}, peer.fd, log.fd, controller_env);
     }
 
     void request_mode(int mode) {

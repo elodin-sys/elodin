@@ -107,7 +107,8 @@ struct Child {
     Fd handle;
     pid_t pid = -1;
 
-    void launch(const fs::path& cwd, const std::vector<std::string>& args, int io, int log) {
+    void launch(const fs::path& cwd, const std::vector<std::string>& args, int io, int log,
+                const std::vector<std::string>& extra_env = {}) {
         std::vector<char*> argv;
         for (const auto& a : args)
             argv.push_back(const_cast<char*>(a.c_str()));
@@ -117,6 +118,8 @@ struct Child {
         for (char** var = ::environ; *var; ++var)
             if (keep_path || std::string_view(*var).find("LD_LIBRARY_PATH=") != 0)
                 env.push_back(*var);
+        for (const auto& entry : extra_env)
+            env.push_back(const_cast<char*>(entry.c_str()));
         env.push_back(nullptr);
         // Build all buffers in the parent. The child's execve environment is
         // private and preserves DISPLAY, XAUTHORITY and the selected script.
@@ -195,7 +198,8 @@ struct Child {
     pid_t pid = -1;
     mutable bool done = false;
 
-    void launch(const fs::path& cwd, const std::vector<std::string>& args, int io, int log) {
+    void launch(const fs::path& cwd, const std::vector<std::string>& args, int io, int log,
+                const std::vector<std::string>& extra_env = {}) {
         std::vector<char*> argv;
         for (const auto& a : args)
             argv.push_back(const_cast<char*>(a.c_str()));
@@ -204,9 +208,12 @@ struct Child {
         for (char** var = *_NSGetEnviron(); var && *var; ++var) {
             std::string_view entry(*var);
             if (entry.rfind("DYLD_LIBRARY_PATH=", 0) != 0 &&
-                entry.rfind("DYLD_FALLBACK_LIBRARY_PATH=", 0) != 0)
+                entry.rfind("DYLD_FALLBACK_LIBRARY_PATH=", 0) != 0 &&
+                entry.rfind("ELODIN_RC_JET_PEER_PID=", 0) != 0)
                 env.push_back(*var);
         }
+        for (const auto& entry : extra_env)
+            env.push_back(const_cast<char*>(entry.c_str()));
         env.push_back(nullptr);
 
         SpawnActions actions;

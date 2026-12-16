@@ -18,6 +18,8 @@ public class RcJet : ModuleRules
         PublicIncludePaths.Add(Path.Combine(runtime, "include"));
         PublicAdditionalLibraries.Add(Path.Combine(runtime, "lib/" + flightLib));
         // Keep binaries and the editable SITL profile outside the pak, beside the game.
+        // On Mac, UBT automatically adds @executable_path/ and staged RPATHs and copies
+        // $(BinaryOutputDir)/*.dylib into RcJet.app/Contents/MacOS/.
         foreach (string path in new[] { hookLib, "bin/arduplane", "bin/rc-jet-controller", "bdx.parm", "bdx.mesh" })
             RuntimeDependencies.Add("$(BinaryOutputDir)/Flight/" + path, Path.Combine(runtime, path));
         RuntimeDependencies.Add("$(BinaryOutputDir)/" + flightLib, Path.Combine(runtime, "lib/" + flightLib));
