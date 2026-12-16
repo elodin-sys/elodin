@@ -109,7 +109,19 @@ void AJetGameMode::BeginPlay()
 {
     Super::BeginPlay();
     GetWorld()->GetWorldSettings()->bEnableWorldBoundsChecks = false;
-    Runtime = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Binaries/Linux/Flight"));
+    const FString RuntimeCandidates[] = {
+        FPaths::ConvertRelativePathToFull(FPaths::Combine(FPlatformProcess::BaseDir(), TEXT("Flight"))),
+        FPaths::ConvertRelativePathToFull(
+            FPaths::ProjectDir() / TEXT("Binaries") / FPlatformProcess::GetBinariesSubdirectory() / TEXT("Flight")),
+        FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Flight")),
+    };
+    Runtime = RuntimeCandidates[0];
+    for (const FString& Candidate : RuntimeCandidates) {
+        if (FPaths::FileExists(Candidate / TEXT("bdx.parm"))) {
+            Runtime = Candidate;
+            break;
+        }
+    }
     FParse::Value(FCommandLine::Get(), TEXT("JetCapture="), CapturePath);
     RestartPending = FParse::Param(FCommandLine::Get(), TEXT("JetRestartCheck"));
     Aerobatics = !CapturePath.IsEmpty() && FParse::Param(FCommandLine::Get(), TEXT("JetAerobatics"));

@@ -1,0 +1,3 @@
+# Ignore ArduPilot submodule tree so linters and s10 file watching skip it
+ardupilot/
+__pycache__/

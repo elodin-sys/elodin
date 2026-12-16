@@ -114,7 +114,11 @@ struct RcJetFlight {
         BIND(status);
         BIND(flight_mode);
 #undef BIND
+#ifdef __APPLE__
+        const auto lib = root + "/lib/librc_jet_hook.dylib";
+#else
         const auto lib = root + "/lib/librc_jet_hook.so";
+#endif
         hook = require(elodin_hook_open(lib.c_str(), "rc_jet_step"));
         if (schema || output) {
             if (!schema || !output)

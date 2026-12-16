@@ -17,6 +17,7 @@ import shutil
 import signal
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -68,18 +69,29 @@ def observations(text, out):
 
 
 def flight_processes(session):
-    # The packaged shell, game and SITL pair inherit our new Linux session.
-    pids = subprocess.run(
-        ["ps", "--sid", str(session), "-o", "pid="], capture_output=True, text=True, check=False
-    ).stdout.split()
+    # The packaged executable and SITL pair share the process group/session created by Popen.
     found = {}
-    for pid in pids:
-        try:
-            name = Path(os.readlink(f"/proc/{pid}/exe")).name
-        except OSError:
-            continue  # Already exited.
-        if name in CHILDREN:
-            found[name] = int(pid)
+    if sys.platform == "linux":
+        pids = subprocess.run(
+            ["ps", "--sid", str(session), "-o", "pid="], capture_output=True, text=True, check=False
+        ).stdout.split()
+        for pid in pids:
+            try:
+                name = Path(os.readlink(f"/proc/{pid}/exe")).name
+            except OSError:
+                continue  # Already exited.
+            if name in CHILDREN:
+                found[name] = int(pid)
+    else:
+        out = subprocess.run(
+            ["ps", "-axo", "pid=,pgid=,comm="], capture_output=True, text=True, check=False
+        ).stdout
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) == 3 and int(parts[1]) == session:
+                name = Path(parts[2].strip()).name
+                if name in CHILDREN:
+                    found[name] = int(parts[0])
     return found
 
 
@@ -340,7 +352,10 @@ def main():
     if not re.fullmatch(r"[1-9]\d*x[1-9]\d*", args.size) or args.timeout <= 0:
         parser.error("Expected --size WIDTHxHEIGHT and a positive --timeout")
     args.size = tuple(map(int, args.size.split("x")))
-    launch = args.package.resolve() / "Linux/RcJet.sh"
+    rel_launch = (
+        "Mac/RcJet.app/Contents/MacOS/RcJet" if sys.platform == "darwin" else "Linux/RcJet.sh"
+    )
+    launch = args.package.resolve() / rel_launch
     if not os.access(launch, os.X_OK):
         parser.error(f"Build the packaged game first. Missing executable {launch}")
     if not 0 <= args.http_delay_ms <= 1000:

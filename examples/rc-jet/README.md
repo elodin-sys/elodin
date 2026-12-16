@@ -100,10 +100,11 @@ or the loader reports manifest hash mismatches.
 
 ## Quick start
 
-Use Linux x86-64 and a checkout with Git LFS assets. From the repository root,
-enter the development shell and install Elodin once. The SITL build fetches
-the pinned upstream firmware and submodules and creates an isolated Python
-environment for its build tools.
+Use Linux x86-64 or Apple silicon macOS and a checkout with Git LFS assets.
+From the repository root, enter the development shell and install Elodin once.
+The SITL build initializes the pinned `examples/rc-jet/sitl/ardupilot` git
+submodule (plus its SITL sub-submodules) and creates an isolated Python
+environment for `waf`.
 
 ```bash
 nix develop
@@ -113,7 +114,8 @@ elodin editor examples/rc-jet/main.py
 ```
 
 The build stages `bin/arduplane`, `bin/rc-jet-controller`,
-`lib/librc_jet_hook.so` and `bdx.parm` in `~/.cache/rc-jet-flight/sitl`.
+`lib/librc_jet_hook.so` (`.dylib` on macOS) and `bdx.parm` in
+`~/.cache/rc-jet-flight/sitl`.
 Set `RC_JET_RUNTIME` before both build and launch to use a different absolute
 path. Rerun the build after editing the pilot, hook or SITL profile.
 The gains in `sitl/bdx.parm` travel with the ArduPlane executable. The exported

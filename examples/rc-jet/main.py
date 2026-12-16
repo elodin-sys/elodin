@@ -19,6 +19,7 @@ Scenario selection: ELODIN_RC_JET_SCENARIO=demo|validation (default demo).
 
 import math
 import os
+import sys
 from dataclasses import field
 from pathlib import Path
 
@@ -165,7 +166,8 @@ print()
 cache = Path(os.environ.get("RC_JET_CACHE") or Path.home() / ".cache/rc-jet-flight")
 runtime = Path(os.environ.get("RC_JET_RUNTIME") or cache / "sitl").expanduser().resolve()
 os.environ["RC_JET_RUNTIME"] = str(runtime)
-library = runtime / "lib/librc_jet_hook.so"
+hook_ext = "dylib" if sys.platform == "darwin" else "so"
+library = runtime / f"lib/librc_jet_hook.{hook_ext}"
 if not library.is_file():
     raise RuntimeError(f"Missing {library}. Run bash examples/rc-jet/sitl/build.sh first.")
 flight = flight_batch(world, jet)

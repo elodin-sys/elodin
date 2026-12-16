@@ -115,9 +115,12 @@ struct Flight {
         checked(access(stick.c_str(), X_OK), "rc-jet-controller");
         checked(access(parm.c_str(), R_OK), "bdx.parm");
         int pair[2];
-        checked(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair), "controller socket");
+        checked(socketpair(AF_UNIX, SOCK_STREAM, 0, pair), "controller socket");
         controller.fd = pair[0];
         Fd peer(pair[1]);
+        set_cloexec(controller.fd);
+        set_cloexec(peer.fd);
+        disable_sigpipe(controller.fd);
         Fd log(
             checked(open((work.dir / "sitl.log").c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600), "log"));
         input.launch(work.dir, {stick.string()}, peer.fd, log.fd);
@@ -168,7 +171,7 @@ struct Flight {
     }
 
     Controls sticks() {
-        if (send(controller.fd, &ticks_live, sizeof(ticks_live), MSG_NOSIGNAL) != sizeof(ticks_live))
+        if (send(controller.fd, &ticks_live, sizeof(ticks_live), send_flags) != sizeof(ticks_live))
             throw std::runtime_error("controller disconnected");
         // Four little-endian f64 sticks followed by one discrete mode byte.
         // Do not receive into a padded C++ struct.
@@ -263,7 +266,7 @@ struct Flight {
         bool retried = false;
         while (Clock::now() < deadline) {
             if (!readable(physics.socket.fd, 100)) {
-                if (readable(plane.handle.fd, 0))
+                if (plane.exited())
                     throw std::runtime_error("ArduPlane process exited");
                 continue;
             }
@@ -287,7 +290,7 @@ struct Flight {
     }
 
     void step(const Columns& c) {
-        if (readable(input.handle.fd, 0))
+        if (input.exited())
             throw std::runtime_error("controller process exited");
         if (!got_frame)
             receive_servos();

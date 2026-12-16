@@ -1,4 +1,4 @@
-"""Exercise the installed Linux runtime through the exported host, without the editor."""
+"""Exercise the installed SITL runtime through the exported host, without the editor."""
 
 import argparse
 import csv
@@ -8,6 +8,7 @@ import os
 import select
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -16,6 +17,7 @@ CACHE = Path(os.environ.get("RC_JET_CACHE", Path.home() / ".cache/rc-jet-flight"
 RUNTIME = Path(os.environ.get("RC_JET_RUNTIME", CACHE / "sitl")).resolve()
 HOST = CACHE / "host/bin/rc-jet"
 CHILDREN = {"arduplane", "rc-jet-controller"}
+IS_LINUX = sys.platform == "linux"
 
 
 def pid_handle(pid: int) -> int:
@@ -29,27 +31,61 @@ def pid_handle(pid: int) -> int:
 
 
 def interrupt(handle: int):
+    if not IS_LINUX:
+        os.kill(handle, signal.SIGKILL)
+        return
     if hasattr(signal, "pidfd_send_signal"):
         signal.pidfd_send_signal(handle, signal.SIGKILL)
     elif ctypes.CDLL(None, use_errno=True).pidfd_send_signal(handle, signal.SIGKILL, None, 0):
         raise OSError(ctypes.get_errno(), "pidfd_send_signal")
 
 
+def child_exited(name: str, handle: int) -> bool:
+    if IS_LINUX:
+        return bool(select.select([handle], [], [], 0)[0])
+    out = subprocess.run(
+        ["ps", "-p", str(handle), "-o", "comm="],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    return not out or Path(out).name != name
+
+
 def children(process: subprocess.Popen) -> dict[str, int]:
     """Get handles to exactly this host's children before injecting a failure."""
-    path = Path(f"/proc/{process.pid}/task/{process.pid}/children")
     until = time.monotonic() + 10
-    while time.monotonic() < until and process.poll() is None:
-        try:
-            pids = {
-                Path(f"/proc/{pid}/exe").resolve(strict=True).name: int(pid)
-                for pid in path.read_text().split()
-            }
-        except FileNotFoundError:
-            continue  # Between fork and exec.
-        if pids.keys() == CHILDREN:
-            return {name: pid_handle(pid) for name, pid in pids.items()}
-        time.sleep(0.005)
+    if IS_LINUX:
+        path = Path(f"/proc/{process.pid}/task/{process.pid}/children")
+        while time.monotonic() < until and process.poll() is None:
+            try:
+                pids = {
+                    Path(f"/proc/{pid}/exe").resolve(strict=True).name: int(pid)
+                    for pid in path.read_text().split()
+                }
+            except FileNotFoundError:
+                continue  # Between fork and exec.
+            if pids.keys() == CHILDREN:
+                return {name: pid_handle(pid) for name, pid in pids.items()}
+            time.sleep(0.005)
+    else:
+        while time.monotonic() < until and process.poll() is None:
+            out = subprocess.run(
+                ["ps", "-axo", "pid=,ppid=,comm="],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout
+            pids = {}
+            for line in out.splitlines():
+                parts = line.split(None, 2)
+                if len(parts) == 3 and int(parts[1]) == process.pid:
+                    name = Path(parts[2].strip()).name
+                    if name in CHILDREN:
+                        pids[name] = int(parts[0])
+            if pids.keys() == CHILDREN:
+                return pids
+            time.sleep(0.01)
     raise RuntimeError("The native host did not start both SITL children")
 
 
@@ -134,14 +170,15 @@ def run(root: Path, kill: str | None = None, dataflash=False):
             interrupt(handles[kill])
         log, _ = process.communicate(timeout=30)
         for name, handle in handles.items():
-            if not select.select([handle], [], [], 0)[0]:
+            if not child_exited(name, handle):
                 raise RuntimeError(f"{name} survived its host")
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
-        for handle in handles.values():
-            os.close(handle)
+        if IS_LINUX:
+            for handle in handles.values():
+                os.close(handle)
 
     if kill:
         expected = "ArduPlane" if kill == "arduplane" else "controller"

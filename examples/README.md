@@ -14,7 +14,7 @@ Some folders have their own `README.md` with extra setup (SITL binaries, terrain
 atlases, Monte Carlo campaigns). A few are headless checks, not editor scenes:
 `frames`, `linalg`, `stablehlo`, `cube-sat-pysim`. `ball-cpp` and `many-agents-cpp` also build
 C++ programs. [rc-jet-unreal](./rc-jet-unreal) adds a standalone native flight
-host and a Linux Unreal project. See its README for build commands.
+host and an Unreal Engine project for Linux and macOS. See its README for build commands.
 
 ---
 

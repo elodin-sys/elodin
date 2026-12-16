@@ -14,13 +14,11 @@ The default game streams Cesium World Terrain and Bing Maps Aerial.*
 
 ## Build the simulation
 
-For the playable game use Linux x86-64 with a recent kernel, Git LFS, the
-Elodin development shell, CMake, a native C++ compiler and the system X11
-and udev development libraries.
-On an [Apple silicon Mac](#testing-from-an-apple-silicon-mac) you can test
-the aircraft model and export separately.
-Run these commands from the repository root. The first build fetches the pinned
-[ArduPlane source and submodules](../rc-jet/sitl/build.sh).
+Supported hosts are Linux x86-64 (recent kernel, CMake, native C++ compiler,
+system X11 and udev development libraries) and Apple silicon macOS (Xcode,
+CMake), with Git LFS and the Elodin development shell.
+Run these commands from the repository root. The first build initializes the
+pinned [ArduPilot git submodule](../rc-jet/sitl/build.sh).
 
 ```bash
 git lfs pull --include="examples/rc-jet/model/**,assets/mojave_rc_field.glb"
@@ -46,20 +44,20 @@ RC_JET_RUNTIME="$cache/sitl" ELODIN_RC_JET_SCRIPT=roll \
     "$cache/host/bin/rc-jet" 12000 "$cache/roll.csv"
 ```
 
-## Package on Linux x86-64
+## Package (Linux x86-64 and Apple silicon macOS)
 
-Extract Epic's Linux Unreal Engine 5.9.0 distribution outside the checkout.
-Set `UE` to the directory that contains `Engine/`. Run the packaging step
-in a regular terminal outside Nix, with the same `RC_JET_CACHE` and
-`RC_JET_RUNTIME` if you set them. It needs rsync, unzip, curl and network access. The
-[plugin bootstrap](build-cesium.sh) checks out Cesium for Unreal at
+Install Unreal Engine 5.9 outside the checkout. `build.sh` defaults `UE` to
+`$HOME/.local/share/UnrealEngine-5.9.0` on Linux and
+`/Users/Shared/Epic Games/UE_5.9` on macOS (set `UE` to override). Run the
+packaging step in a regular terminal outside Nix, with the same `RC_JET_CACHE`
+and `RC_JET_RUNTIME` if you set them. It needs rsync, unzip, curl and network
+access. The [plugin bootstrap](build-cesium.sh) checks out Cesium for Unreal at
 [`b91a4b1`](https://github.com/CesiumGS/cesium-unreal/commit/b91a4b1bd56ccad86a610043736c72f52f79b9ea)
-and builds the editor and game modules with 5.9's bundled Clang. It checks
-the cesium-native revision and SDK, then uses the matching native headers and
-Linux libraries from the checksum-pinned 2.32.0 source distribution.
+and extracts the matching prebuilt native headers and static libraries
+(`Linux-x86_64-Release` or `Darwin-universal-Release`) from the checksum-pinned
+2.32.0 archive, then Unreal compiles both plugin modules from source.
 
 ```bash
-export UE="$HOME/.local/share/UnrealEngine-5.9.0"
 bash examples/rc-jet-unreal/build.sh game
 ```
 
@@ -111,27 +109,21 @@ system libraries. This is a local Development package. Before redistributing,
 review the engine, aircraft, imagery and third-party terms, including the
 source and notice obligations for the separately launched GPL firmware.
 
-### Testing from an Apple silicon Mac
+### Launch on Apple silicon macOS
 
-There is no native macOS package yet. The [SITL process code](../rc-jet/sitl/process.hpp)
-uses Linux process descriptors and the [Unreal module](Unreal/Source/RcJet/RcJet.Build.cs)
-links Linux shared libraries. A native Mac build also needs an arm64 model
-export, Mac Cesium libraries and a Metal cook.
-
-To check the shared aircraft locally on an M2, start from the repository
-root with Git LFS assets and a working Elodin development shell. These
-commands exercise the physics and export without launching SITL or Unreal.
+Packaging produces `$cache/package/Mac/RcJet.app` (Metal, arm64). Launch it with
+either streamed Cesium terrain (`~/.config/rc-jet/cesium-ion-token`) or the
+offline/USGS local survey fixture:
 
 ```bash
-uv run python -m pytest examples/rc-jet/tests -o 'pythonpath='
-uv run python examples/rc-jet-unreal/export.py "$(mktemp -d)/model"
+cache=${RC_JET_CACHE:-$HOME/.cache/rc-jet-flight}
+"$cache/package/Mac/RcJet.app/Contents/MacOS/RcJet" -windowed -ResX=1920 -ResY=1080 \
+    -NoDefaultLog "-UserDir=$cache/unreal-user"
 ```
 
-Build the game with a fresh export on Linux. To fly from the Mac, use a
-GPU-accelerated remote desktop with input forwarding and run the Linux
-launch commands there. You can also run the [packaged review](#reproduce-the-checks)
-on the host and inspect its PNGs and JSON on the Mac. Both paths measure
-the Linux renderer.
+Pass `"-JetFixture=$cache/fixture/tileset.json" -JetUSGS` to fly over the
+local Mojave survey with streamed USGS imagery without an ion token.
+On macOS, `review.py` automatically launches `Mac/RcJet.app/Contents/MacOS/RcJet`.
 
 ## Flying the jet
 

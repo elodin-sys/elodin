@@ -12,12 +12,14 @@ public class RcJet : ModuleRules
             "Core", "CoreUObject", "Engine", "InputCore", "ProceduralMeshComponent", "CesiumRuntime"
         });
         string runtime = Path.GetFullPath(Path.Combine(ModuleDirectory, "../../Flight"));
+        string libExt = Target.Platform == UnrealTargetPlatform.Mac ? "dylib" : "so";
+        string flightLib = "librc_jet_flight." + libExt;
+        string hookLib = "lib/librc_jet_hook." + libExt;
         PublicIncludePaths.Add(Path.Combine(runtime, "include"));
-        PublicAdditionalLibraries.Add(Path.Combine(runtime, "lib/librc_jet_flight.so"));
+        PublicAdditionalLibraries.Add(Path.Combine(runtime, "lib/" + flightLib));
         // Keep binaries and the editable SITL profile outside the pak, beside the game.
-        foreach (string path in new[] {"lib/librc_jet_hook.so",
-                                        "bin/arduplane", "bin/rc-jet-controller", "bdx.parm", "bdx.mesh"})
+        foreach (string path in new[] { hookLib, "bin/arduplane", "bin/rc-jet-controller", "bdx.parm", "bdx.mesh" })
             RuntimeDependencies.Add("$(BinaryOutputDir)/Flight/" + path, Path.Combine(runtime, path));
-        RuntimeDependencies.Add("$(BinaryOutputDir)/librc_jet_flight.so", Path.Combine(runtime, "lib/librc_jet_flight.so"));
+        RuntimeDependencies.Add("$(BinaryOutputDir)/" + flightLib, Path.Combine(runtime, "lib/" + flightLib));
     }
 }

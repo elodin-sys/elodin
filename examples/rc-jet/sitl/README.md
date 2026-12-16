@@ -1,17 +1,20 @@
 # BDX and stock ArduPlane SITL
 
 Both the [editor example](../main.py) and the [exported host](../../rc-jet-unreal/cpp/flight.cpp)
-load the same Linux x86-64 C++ step hook. ArduPlane is a separate autopilot
-process. The Rust controller is a separate source of pilot requests. The hook
-starts both, exchanges samples, and terminates them when the world closes.
+load the same C++ step hook (`librc_jet_hook.so` on Linux x86-64, `librc_jet_hook.dylib` on
+macOS arm64). ArduPlane is a separate autopilot process. The Rust controller is a separate
+source of pilot requests. The hook starts both, exchanges samples, and terminates them when
+the world closes.
 
 ## Build and check
 
 Run from the Elodin repository root in the default development shell. The first
-build requires GitHub, Python package index access and a Rust toolchain. For a
-redistributable Linux game use a Linux host with a native GCC toolchain and the
-system X11 and udev libraries. The hook uses Linux process descriptors and
-`close_range` (kernel 5.9 or later).
+build initializes the `examples/rc-jet/sitl/ardupilot` git submodule (pinned to
+[Plane-4.7.1](https://github.com/ArduPilot/ardupilot/tree/dbe792162d06cab66c3475fd5556bf7a120f119e)),
+requiring GitHub, Python package index access and a Rust toolchain. On Linux a
+native GCC toolchain and the system X11 and udev libraries produce redistributable
+binaries; the hook uses process descriptors and `close_range` (kernel 5.9+). On
+macOS it uses Xcode's Clang toolchain, `posix_spawn` and `kqueue`.
 
 ```sh
 nix develop
@@ -19,15 +22,14 @@ bash examples/rc-jet/sitl/build.sh
 elodin editor examples/rc-jet/main.py
 ```
 
-The build fetches [Plane-4.7.1](https://github.com/ArduPilot/ardupilot/tree/dbe792162d06cab66c3475fd5556bf7a120f119e)
-and checks the exact revision before compiling the unmodified SITL target with
-scripting disabled. The hook includes the matching generated MAVLink headers.
-The upstream `--consistent-builds` flag uses a placeholder hash in the firmware
-banner. Use the pinned source revision in [build.sh](build.sh) to identify it.
-The output directory defaults to `~/.cache/rc-jet-flight/sitl`. Set
-`RC_JET_RUNTIME` at build and run time to select another directory. Only
-`bin/arduplane`, `bin/rc-jet-controller`, `lib/librc_jet_hook.so` and
-`bdx.parm` are needed at run time. The source checkout and tool environments
+The submodule is configured with `update = none` in `.gitmodules` so unrelated
+checkouts skip ArduPilot and its MCU sub-submodules; [build.sh](build.sh) checks
+out the exact pinned commit and its 7 SITL sub-submodules on demand and compiles
+out-of-tree with scripting disabled. The hook includes the matching generated
+MAVLink headers. The output directory defaults to `~/.cache/rc-jet-flight/sitl`.
+Set `RC_JET_RUNTIME` at build and run time to select another directory. Only
+`bin/arduplane`, `bin/rc-jet-controller`, `lib/librc_jet_hook.{so,dylib}` and
+`bdx.parm` are needed at run time. The `waf` build directory and tool environments
 under `build/` stay on the build machine.
 
 The lifecycle check runs the exported host to a normal FBWA handover, then

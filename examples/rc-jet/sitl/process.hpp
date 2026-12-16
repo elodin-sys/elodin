@@ -1,16 +1,25 @@
-// Linux session resources. The game, editor and tests close only their own children.
+// Portable POSIX session resources (Linux + macOS). Close only this session's children.
 #pragma once
 
 #include <arpa/inet.h>
-#include <elf.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifdef __linux__
+#include <elf.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <crt_externs.h>
+#include <spawn.h>
+#include <sys/event.h>
+#else
+#error "Unsupported platform for RC Jet SITL process management"
+#endif
 
 #include <cerrno>
 #include <filesystem>
@@ -24,10 +33,30 @@ namespace jet {
 
 namespace fs = std::filesystem;
 
+#ifdef MSG_NOSIGNAL
+constexpr int send_flags = MSG_NOSIGNAL;
+#else
+constexpr int send_flags = 0;
+#endif
+
 inline int checked(int value, const char* operation) {
     if (value < 0)
         throw std::system_error(errno, std::generic_category(), operation);
     return value;
+}
+
+inline void set_cloexec(int fd) {
+    const int flags = checked(fcntl(fd, F_GETFD), "F_GETFD");
+    checked(fcntl(fd, F_SETFD, flags | FD_CLOEXEC), "F_SETFD");
+}
+
+inline void disable_sigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    checked(setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)), "SO_NOSIGPIPE");
+#else
+    (void)fd;
+#endif
 }
 
 struct Fd {
@@ -50,6 +79,7 @@ inline bool readable(int fd, int timeout_ms) {
     return checked(n, "poll") > 0;
 }
 
+#ifdef __linux__
 // The editor can supply its Nix glibc in LD_LIBRARY_PATH. Mixing it with the
 // system loader used by packaged Linux binaries breaks both children. Retain
 // the shell path for Nix-built children, identified by their ELF interpreter.
@@ -122,6 +152,8 @@ struct Child {
         }
     }
 
+    bool exited() const { return handle.fd >= 0 && readable(handle.fd, 0); }
+
     ~Child() {
         if (handle.fd < 0)
             return;
@@ -135,13 +167,149 @@ struct Child {
         }
     }
 };
+#elif defined(__APPLE__)
+struct SpawnActions {
+    posix_spawn_file_actions_t raw{};
+    SpawnActions() {
+        if (int rc = posix_spawn_file_actions_init(&raw))
+            throw std::system_error(rc, std::generic_category(), "posix_spawn_file_actions_init");
+    }
+    ~SpawnActions() { posix_spawn_file_actions_destroy(&raw); }
+    SpawnActions(const SpawnActions&) = delete;
+    SpawnActions& operator=(const SpawnActions&) = delete;
+};
+
+struct SpawnAttr {
+    posix_spawnattr_t raw{};
+    SpawnAttr() {
+        if (int rc = posix_spawnattr_init(&raw))
+            throw std::system_error(rc, std::generic_category(), "posix_spawnattr_init");
+    }
+    ~SpawnAttr() { posix_spawnattr_destroy(&raw); }
+    SpawnAttr(const SpawnAttr&) = delete;
+    SpawnAttr& operator=(const SpawnAttr&) = delete;
+};
+
+struct Child {
+    Fd kq;
+    pid_t pid = -1;
+    mutable bool done = false;
+
+    void launch(const fs::path& cwd, const std::vector<std::string>& args, int io, int log) {
+        std::vector<char*> argv;
+        for (const auto& a : args)
+            argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        std::vector<char*> env;
+        for (char** var = *_NSGetEnviron(); var && *var; ++var) {
+            std::string_view entry(*var);
+            if (entry.rfind("DYLD_LIBRARY_PATH=", 0) != 0 &&
+                entry.rfind("DYLD_FALLBACK_LIBRARY_PATH=", 0) != 0)
+                env.push_back(*var);
+        }
+        env.push_back(nullptr);
+
+        SpawnActions actions;
+        auto check_spawn = [](int rc, const char* op) {
+            if (rc)
+                throw std::system_error(rc, std::generic_category(), op);
+        };
+        check_spawn(posix_spawn_file_actions_addchdir_np(&actions.raw, cwd.c_str()), "spawn chdir");
+        check_spawn(posix_spawn_file_actions_adddup2(&actions.raw, io, STDIN_FILENO), "spawn stdin");
+        check_spawn(posix_spawn_file_actions_adddup2(&actions.raw, io, STDOUT_FILENO),
+                    "spawn stdout");
+        check_spawn(posix_spawn_file_actions_adddup2(&actions.raw, log, STDERR_FILENO),
+                    "spawn stderr");
+
+        SpawnAttr attr;
+        sigset_t empty, defaults;
+        sigemptyset(&empty);
+        sigemptyset(&defaults);
+        sigaddset(&defaults, SIGCHLD);
+        check_spawn(posix_spawnattr_setsigmask(&attr.raw, &empty), "spawn sigmask");
+        check_spawn(posix_spawnattr_setsigdefault(&attr.raw, &defaults), "spawn sigdefault");
+        check_spawn(
+            posix_spawnattr_setflags(&attr.raw, POSIX_SPAWN_CLOEXEC_DEFAULT |
+                                                    POSIX_SPAWN_SETSIGMASK |
+                                                    POSIX_SPAWN_SETSIGDEF),
+            "spawn flags");
+
+        kq.fd = checked(kqueue(), "kqueue");
+        set_cloexec(kq.fd);
+
+        check_spawn(posix_spawn(&pid, argv[0], &actions.raw, &attr.raw, argv.data(), env.data()),
+                    "posix_spawn");
+
+        struct kevent ev{};
+        EV_SET(&ev, static_cast<uintptr_t>(pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0,
+               nullptr);
+        if (kevent(kq.fd, &ev, 1, nullptr, 0, nullptr) < 0) {
+            if (errno == ESRCH) {
+                done = true;
+            } else {
+                const int error = errno;
+                kill(pid, SIGKILL);
+                while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+                }
+                pid = -1;
+                throw std::system_error(error, std::generic_category(), "kevent EVFILT_PROC");
+            }
+        }
+    }
+
+    bool exited() const noexcept {
+        if (done)
+            return true;
+        if (kq.fd < 0)
+            return false;
+        struct kevent ev{};
+        timespec zero{0, 0};
+        int n;
+        do {
+            n = kevent(kq.fd, nullptr, 0, &ev, 1, &zero);
+        } while (n < 0 && errno == EINTR);
+        if (n > 0)
+            done = true;
+        return done;
+    }
+
+    ~Child() noexcept {
+        if (pid <= 0)
+            return;
+        if (!exited()) {
+            kill(pid, SIGTERM);
+            struct kevent ev{};
+            timespec wait_term{0, 250 * 1000 * 1000};
+            int n = 0;
+            if (kq.fd >= 0) {
+                do {
+                    n = kevent(kq.fd, nullptr, 0, &ev, 1, &wait_term);
+                } while (n < 0 && errno == EINTR);
+            }
+            if (n <= 0) {
+                kill(pid, SIGKILL);
+                if (kq.fd >= 0) {
+                    timespec wait_kill{2, 0};
+                    do {
+                        n = kevent(kq.fd, nullptr, 0, &ev, 1, &wait_kill);
+                    } while (n < 0 && errno == EINTR);
+                }
+            }
+        }
+        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+        }
+    }
+};
+#endif
 
 struct Udp {
-    Fd socket{checked(::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), "UDP socket")};
+    Fd socket{checked(::socket(AF_INET, SOCK_DGRAM, 0), "UDP socket")};
     sockaddr_in remote{};
     std::string port;
 
     Udp() {
+        set_cloexec(socket.fd);
+        disable_sigpipe(socket.fd);
         sockaddr_in local{};
         local.sin_family = AF_INET;
         local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -153,15 +321,24 @@ struct Udp {
 
     ssize_t receive(void* data, size_t len) {
         sockaddr_in sender{};
-        socklen_t n = sizeof(sender);
+        iovec iov{data, len};
+        msghdr msg{};
+        msg.msg_name = &sender;
+        msg.msg_namelen = sizeof(sender);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
         ssize_t count;
         do {
-            count = recvfrom(socket.fd, data, len, MSG_TRUNC | MSG_DONTWAIT,
-                             reinterpret_cast<sockaddr*>(&sender), &n);
+            msg.msg_namelen = sizeof(sender);
+            msg.msg_flags = 0;
+            count = recvmsg(socket.fd, &msg, MSG_DONTWAIT);
         } while (count < 0 && errno == EINTR);
         if (count < 0 && (errno == EWOULDBLOCK || errno == EAGAIN))
             return -1;
-        checked(count, "receive UDP");
+        if (count < 0)
+            throw std::system_error(errno, std::generic_category(), "receive UDP");
+        if (msg.msg_flags & MSG_TRUNC)
+            throw std::runtime_error("oversized SITL datagram");
         if (sender.sin_addr.s_addr != htonl(INADDR_LOOPBACK) ||
             (remote.sin_port && remote.sin_port != sender.sin_port))
             throw std::runtime_error("unexpected SITL peer");
@@ -170,9 +347,11 @@ struct Udp {
     }
 
     void send(const void* data, size_t len) const {
-        auto n = sendto(socket.fd, data, len, MSG_NOSIGNAL, reinterpret_cast<const sockaddr*>(&remote),
-                        sizeof(remote));
-        if (checked(n, "send UDP") != static_cast<int>(len))
+        const auto n = sendto(socket.fd, data, len, send_flags,
+                              reinterpret_cast<const sockaddr*>(&remote), sizeof(remote));
+        if (n < 0)
+            throw std::system_error(errno, std::generic_category(), "send UDP");
+        if (static_cast<size_t>(n) != len)
             throw std::runtime_error("short SITL datagram");
     }
 };
