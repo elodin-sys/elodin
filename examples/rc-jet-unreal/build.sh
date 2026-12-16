@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # From the repo root. Unreal and its intermediates live in a per-user build tree.
 set -euo pipefail
+if [[ $(uname -s) != Linux ]]; then
+    echo "The flight session requires Linux. For model-only checks see examples/rc-jet-unreal/README.md." >&2
+    exit 1
+fi
 cd "$(dirname "$0")/../.."
 src="$PWD/examples/rc-jet-unreal"
 export RC_JET_CACHE=${RC_JET_CACHE:-$HOME/.cache/rc-jet-flight}
@@ -78,8 +82,7 @@ case "${1:-native}" in
         cp "$cache/ElodinModel/"{runtime-sbom,model-manifest}.json "$local_licenses/"
         cp "$cache/CesiumForUnreal/LICENSE" "$local_licenses/CesiumForUnreal.txt"
         cp "$RC_JET_RUNTIME/build/Plane-4.7.1/COPYING.txt" "$local_licenses/ArduPlane.txt"
-        install -m755 "$src/Unreal/Fly-Mojave.sh" "$cache/package/Linux/Fly-Mojave.sh"
-        echo "Launch $cache/package/Linux/Fly-Mojave.sh"
+        echo "Packaged $cache/package/Linux/RcJet.sh. See examples/rc-jet-unreal/README.md for launch options."
         ;;
     *) echo "Usage: $0 {native|verify|stage|game}" >&2; exit 2 ;;
 esac

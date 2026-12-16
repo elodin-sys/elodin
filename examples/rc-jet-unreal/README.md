@@ -14,8 +14,11 @@ The default game streams Cesium World Terrain and Bing Maps Aerial.*
 
 ## Build the simulation
 
-Use Linux x86-64 with a recent kernel, Git LFS, the Elodin development shell,
-CMake, a native C++ compiler and the system X11 and udev development libraries.
+For the playable game use Linux x86-64 with a recent kernel, Git LFS, the
+Elodin development shell, CMake, a native C++ compiler and the system X11
+and udev development libraries.
+On an [Apple silicon Mac](#testing-from-an-apple-silicon-mac) you can test
+the aircraft model and export separately.
 Run these commands from the repository root. The first build fetches the pinned
 [ArduPlane source and submodules](../rc-jet/sitl/build.sh).
 
@@ -43,11 +46,12 @@ RC_JET_RUNTIME="$cache/sitl" ELODIN_RC_JET_SCRIPT=roll \
     "$cache/host/bin/rc-jet" 12000 "$cache/roll.csv"
 ```
 
-## Package and fly
+## Package on Linux x86-64
 
 Extract Epic's Linux Unreal Engine 5.9.0 distribution outside the checkout.
-Set `UE` to the directory that contains `Engine/`. Use the native Linux toolchain
-for the Unreal build. It needs rsync, unzip, curl and network access. The
+Set `UE` to the directory that contains `Engine/`. Run the packaging step
+in a regular terminal outside Nix, with the same `RC_JET_CACHE` and
+`RC_JET_RUNTIME` if you set them. It needs rsync, unzip, curl and network access. The
 [plugin bootstrap](build-cesium.sh) checks out Cesium for Unreal at
 [`b91a4b1`](https://github.com/CesiumGS/cesium-unreal/commit/b91a4b1bd56ccad86a610043736c72f52f79b9ea)
 and builds the editor and game modules with 5.9's bundled Clang. It checks
@@ -65,6 +69,8 @@ The material commandlet [paint.py](paint.py) authors a two-sided paint and
 canopy material for the original four BDX mesh parts. The cooker packages
 that material, the sky and Cesium assets with the game.
 
+## Launch on Linux x86-64
+
 For real-world scenery, create a project-scoped, read-only
 [Cesium ion access token](https://ion.cesium.com/tokens) with access to
 Cesium World Terrain (asset 1) and Bing Maps Aerial imagery (asset 2).
@@ -74,16 +80,29 @@ The game reads it at launch. Never put credentials in the project, on the
 command line or in the packaged files. Streaming needs Internet access.
 Keep the Cesium credit display visible.
 
+Use Unreal's generated `RcJet.sh` on the machine that runs the game. The
+following Bash function keeps signed requests in a private directory, disables
+raw log files and clears any scripted pilot left over from testing. If you
+copied the package, set `game` to the directory containing `RcJet.sh`.
+
 ```bash
-~/.cache/rc-jet-flight/package/Linux/Fly-Mojave.sh
+cache=${RC_JET_CACHE:-$HOME/.cache/rc-jet-flight}
+game="$cache/package/Linux"
+fly_mojave() (
+    umask 077
+    unset ELODIN_RC_JET_SCRIPT
+    mkdir -p "$cache/unreal-user" || exit 1
+    "$game/RcJet.sh" -NoDefaultLog "-UserDir=$cache/unreal-user" "$@"
+)
+fly_mojave
 ```
 
-If you set `RC_JET_CACHE`, use `"$RC_JET_CACHE/package/Linux/Fly-Mojave.sh"`.
-The [Linux launcher](Unreal/Fly-Mojave.sh) opens a 1280 × 720 window using
-Vulkan SM5. It disables raw Unreal log files and keeps the Cesium request
-cache under `~/.cache/rc-jet-flight/unreal-user`. Treat this directory as
-private. Diagnostic URLs can contain credentials. The packaged review also
-disables file logging and retains only selected events and measurements.
+The default uses Unreal's display settings. The Linux package includes Vulkan
+SM5 shaders. On a modern NVIDIA card, use the same command with a working
+Vulkan driver. Choose a window size if you want to compare machines, for
+example `fly_mojave -windowed -ResX=1920 -ResY=1080` on a modern desktop or
+`fly_mojave -windowed -ResX=1280 -ResY=720` on a smaller GPU. Use an X11
+session for keyboard input. Keep `$cache/unreal-user` private.
 
 The game launches both child processes. Python, JAX, Nix, the editor and the
 database stay on the build machine. Keep the entire Linux directory together.
@@ -91,6 +110,28 @@ Use a machine compatible with the export CPU, Linux loader, GPU driver and
 system libraries. This is a local Development package. Before redistributing,
 review the engine, aircraft, imagery and third-party terms, including the
 source and notice obligations for the separately launched GPL firmware.
+
+### Testing from an Apple silicon Mac
+
+There is no native macOS package yet. The [SITL process code](../rc-jet/sitl/process.hpp)
+uses Linux process descriptors and the [Unreal module](Unreal/Source/RcJet/RcJet.Build.cs)
+links Linux shared libraries. A native Mac build also needs an arm64 model
+export, Mac Cesium libraries and a Metal cook.
+
+To check the shared aircraft locally on an M2, start from the repository
+root with Git LFS assets and a working Elodin development shell. These
+commands exercise the physics and export without launching SITL or Unreal.
+
+```bash
+uv run python -m pytest examples/rc-jet/tests -o 'pythonpath='
+uv run python examples/rc-jet-unreal/export.py "$(mktemp -d)/model"
+```
+
+Build the game with a fresh export on Linux. To fly from the Mac, use a
+GPU-accelerated remote desktop with input forwarding and run the Linux
+launch commands there. You can also run the [packaged review](#reproduce-the-checks)
+on the host and inspect its PNGs and JSON on the Mac. Both paths measure
+the Linux renderer.
 
 ## Flying the jet
 
@@ -137,15 +178,14 @@ The instruments and Cesium credits stay visible in all three views.
 On a TX16S use USB Joystick with CH1–CH4 mapped to aileron, elevator,
 throttle and rudder. CH5 must be an axis driven by a three-position switch.
 Follow the [EdgeTX setup and polarity checks](../rc-jet/#radiomaster-tx16s-and-edgetx-usb)
-before flying. For a packaged installation with the joystick on `js0`, run
+before flying. In the [launch shell](#launch-on-linux-x86-64) with the joystick on `js0`, run
 
 ```bash
 export ELODIN_RC_JET_RADIO=/dev/input/js0
 export ELODIN_RC_JET_AXES=1,2,3,4,5
-game="${RC_JET_CACHE:-$HOME/.cache/rc-jet-flight}/package/Linux"
 "$game/RcJet/Binaries/Linux/Flight/bin/rc-jet-controller" --monitor
 # After checking the five channels, exit the monitor with Ctrl+C.
-"$game/Fly-Mojave.sh"
+fly_mojave
 ```
 
 Reorder the one-based axes or use negative numbers for reversed directions.
@@ -209,11 +249,9 @@ With centered sticks in MANUAL, the jet stayed within 5° of inverted for
 0.8 s. FBWA recovered to 0.29° bank. See the
 [shared checks](../rc-jet/#tests) for travel and altitude measurements.
 
-The ordinary Buildkite pipeline checks the native path. Set
-`RC_JET_UNREAL_QUEUE` at pipeline generation to opt in a trusted Linux GPU
-runner with Unreal, a configured token and native build tools. For a manual
-review after packaging, run the following commands. Each invocation writes a
-new evidence directory under the cache.
+Run `bash examples/rc-jet-unreal/build.sh verify` locally for native parity.
+The packaged checks also run locally, on a Linux machine with a Vulkan GPU
+and the game package. Each invocation writes a new directory under the cache.
 
 ```bash
 uv run examples/rc-jet-unreal/review.py --fps 30 --restart
@@ -267,8 +305,7 @@ flight software are identical. The scene shows a USGS credit. This is also
 a way to fly interactively while provisioning the two ion assets.
 
 ```bash
-"$cache/package/Linux/RcJet.sh" -vulkan -sm5 -windowed -ResX=1280 -ResY=720 \
-    "-JetFixture=$cache/fixture/tileset.json" -JetUSGS
+fly_mojave "-JetFixture=$cache/fixture/tileset.json" -JetUSGS
 ```
 
 ## Workstation results
@@ -278,19 +315,19 @@ Quadro K2200. Both scenery configurations were tested at 1920 × 1080.
 
 ### Cesium World Terrain and Bing Maps Aerial
 
-The six-view aerobatics review restarted at −175.76° bank in MANUAL.
+The six-view aerobatics review restarted at −175.87° bank in MANUAL.
 The fresh session armed in FBWA, and all six 1080p captures had confirmed
-modes, visible attribution and 99–100% tile load. The horizon camera
+modes, visible attribution and 99.1–100% tile load. The horizon camera
 rolled 7.01° during a 70.81° bank. At −175.93° bank the aircraft-relative
 camera rolled −176.02°. FPV matched the body within 0.01° and used a 90°
 field of view. A separate two-revolution camera sweep around each body
 axis showed continuous orientation through vertical and inverted poses.
 
-With a 60 fps cap, this run measured **23.0 fps median** (19.1–25.1),
-2327 MiB peak device memory and 0.9993–1.0005× simulation speed.
-The worst reporting interval had 0.199% of steps more than one tick late.
+With a 60 fps cap, this run measured **20.5 fps median** (18.1–23.6),
+1766 MiB peak device memory and 0.9983–1.0003× simulation speed.
+The worst reporting interval had 0.066% of steps more than one tick late.
 The longest observed delay from changed input sample to game-thread read
-was 32.24 ms. These measurements include screenshot holds and streaming.
+was 33.11 ms. These measurements include screenshot holds and streaming.
 The Quadro did not meet the 60 fps target.
 
 The earlier five-view scenic review also passed with visible Cesium

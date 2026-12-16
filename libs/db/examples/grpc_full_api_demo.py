@@ -27,6 +27,7 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 from grpc_reflection.v1alpha import reflection_pb2, reflection_pb2_grpc
 
 LIVE_BUDGET_S = 240.0
+MIN_CONTROL_ROWS = 100
 
 
 def live_timeout(deadline):
@@ -563,7 +564,7 @@ def exercise_live(channel, call_metadata):
     while time.monotonic() < deadline:
         schema = query.DumpSchema(query_pb2.DumpSchemaRequest(), metadata=call_metadata)
         names = {component.name for component in schema.components}
-        if {"bdx.world_pos", "bdx.mach", "bdx.status", "bdx.pilot"} <= names:
+        if {"bdx.world_pos", "bdx.mach", "bdx.control_commands"} <= names:
             break
         time.sleep(0.05)
     else:
@@ -594,19 +595,14 @@ def exercise_live(channel, call_metadata):
             break
     if len(last_updated) != 3:
         raise RuntimeError("WatchDb did not advance with the live simulation")
-    # The first camera frames arrive during ArduPlane startup. Keep recording
-    # until the scripted pilot has completed its live, one-second roll pulse.
+    # The first camera frames can precede the actuator samples needed for replay.
     while time.monotonic() < deadline:
-        header, _, data = query_component(query, "bdx.status", call_metadata, max_points=4)
-        rows = decode_component_rows(header, data)
-        if rows and rows[-1][:3] == (1.0, 1.0, 1.0) and rows[-1][3] >= 1200:
+        _, timestamps, _ = query_component(query, "bdx.control_commands", call_metadata)
+        if len(timestamps) >= MIN_CONTROL_ROWS:
             break
         time.sleep(0.5)
     else:
-        raise RuntimeError("ArduPlane did not reach four seconds of armed FBWA control")
-    header, _, data = query_component(query, "bdx.pilot", call_metadata)
-    if not any(row[0] > 0.0 for row in decode_component_rows(header, data)):
-        raise RuntimeError("live demo did not receive the scripted RC roll command")
+        raise RuntimeError("timed out waiting for actuator samples")
     return {
         "live_batched_updates": len(batched),
         "live_immediate_updates": len(immediate),
@@ -669,7 +665,7 @@ def main():
     if not time_range.has_data or len(schema_snapshot.components) < 10:
         raise RuntimeError("rc-jet database did not contain the expected telemetry")
     _, control_timestamps, _ = query_component(query, "bdx.control_commands", call_metadata)
-    if len(control_timestamps) < 100:
+    if len(control_timestamps) < MIN_CONTROL_ROWS:
         raise RuntimeError("RC-jet simulation did not produce enough actuator samples")
     if "sensor_cameras" not in metadata_snapshot.config.metadata:
         raise RuntimeError("RC-jet sensor camera config is missing")

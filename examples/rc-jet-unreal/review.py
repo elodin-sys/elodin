@@ -83,7 +83,7 @@ def flight_processes(session):
     return found
 
 
-def run(cmd, timeout, out):
+def run(cmd, timeout, out, cache):
     started = time.monotonic()
     deadline = started + timeout
     seen = {name: set() for name in CHILDREN}
@@ -93,7 +93,7 @@ def run(cmd, timeout, out):
     # Keep signed requests out of the package and never persist raw Unreal logs.
     with tempfile.TemporaryDirectory() as tmp:
         cold = any("HttpDelayTime=" in value for value in cmd)
-        user_dir = Path(tmp) / "cold" if cold else Path.home() / ".cache/rc-jet-flight/unreal-user"
+        user_dir = Path(tmp) / "cold" if cold else cache / "unreal-user"
         user_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         proc = subprocess.Popen(
             [*cmd, "-NoDefaultLog", f"-UserDir={user_dir}"],
@@ -365,8 +365,6 @@ def main():
     cmd = [
         str(launch),
         "-RenderOffscreen",
-        "-vulkan",
-        "-sm5",
         "-windowed",
         f"-ResX={args.size[0]}",
         f"-ResY={args.size[1]}",
@@ -393,7 +391,7 @@ def main():
     if args.usgs:
         mode = "local survey with USGS aerial imagery"
     print(f"Reviewing {mode} in {out}", flush=True)
-    report, events = run(cmd, args.timeout, out)
+    report, events = run(cmd, args.timeout, out, cache)
     report.update(
         mode=mode,
         resolution=args.size,

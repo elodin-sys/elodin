@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Linux x86-64. Build the firmware and hook against the same MAVLink dialect.
 set -euo pipefail
+if [[ $(uname -s) != Linux ]]; then
+    echo "The RC Jet SITL bridge requires Linux." >&2
+    exit 1
+fi
 cd "$(dirname "$0")/../../.."
 if [[ $# -gt 1 || ( $# -eq 1 && $1 != --if-missing ) ]]; then
     echo "Usage: $0 [--if-missing]" >&2

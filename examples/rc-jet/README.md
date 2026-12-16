@@ -403,6 +403,14 @@ bash examples/rc-jet-unreal/build.sh verify
 The first two commands exercise the plant and pilot without SITL. The last
 builds the native host and runs the flight-software comparison without Unreal.
 
+For an editor screenshot of the scripted right bank, build SITL first and
+pass the pilot and capture time to the gallery command for this example only.
+
+```bash
+ELODIN_RC_JET_SCRIPT=flyby ELODIN_SCREENSHOT_TIME=34 ELODIN_SCREENSHOT_DELAY=35 \
+    bash scripts/ci/screenshot_examples.sh /tmp/rc-jet-shots rc-jet
+```
+
 Both 15,000-tick scripts matched exactly between Elodin and the native
 host, including repeated native runs. ArduPlane confirmed all six directed
 mode transitions and the repeated selections in 0.29–0.41 s. Two 100 ms

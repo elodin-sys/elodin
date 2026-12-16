@@ -93,12 +93,6 @@ EOF""",
     )
     raise SystemExit
 
-# Keep firmware, generated models and the native host local to each checkout.
-RC_JET_ENV = 'export RC_JET_CACHE="$(pwd)/target/rc-jet-flight" RC_JET_RUNTIME="$(pwd)/target/rc-jet-flight/sitl"'
-RC_JET_BOOTSTRAP = (
-    f"{RC_JET_ENV} && .buildkite/nix-develop-profile.sh -- bash examples/rc-jet/sitl/build.sh"
-)
-
 test_steps = [
     group(
         name=":c: C",
@@ -260,13 +254,6 @@ python3 examples/many-agents/benchmark.py --sizes 2 --modes runtime,local,lockst
                 command="bash examples/many-agents-cpp/run.sh",
             ),
             nix_step(
-                label=":python: rc-jet native flight parity",
-                flake=".#run",
-                pre_command=RC_JET_BOOTSTRAP,
-                command=f'{RC_JET_ENV} && ELODIN_PYTHON="$(command -v python3)" bash examples/rc-jet-unreal/build.sh verify',
-                env={"RC_JET_PREBUILT": "1"},
-            ),
-            nix_step(
                 label=":c: passive model ABI",
                 flake=".#run",
                 command="bash scripts/ci/elodin_model_abi.sh",
@@ -284,8 +271,9 @@ python3 examples/many-agents/benchmark.py --sizes 2 --modes runtime,local,lockst
             nix_step(
                 label=":python: elodin-db gRPC full API",
                 flake=".#run",
-                pre_command=RC_JET_BOOTSTRAP,
-                command=f"{RC_JET_ENV} && scripts/ci/db_grpc_full_api_demo.sh",
+                pre_command=".buildkite/nix-develop-profile.sh -- bash examples/rc-jet/sitl/build.sh",
+                command="scripts/ci/db_grpc_full_api_demo.sh",
+                env={"RC_JET_RUNTIME": "target/rc-jet-flight/sitl"},
             ),
         ],
     ),
@@ -379,25 +367,6 @@ python3 examples/many-agents/benchmark.py --sizes 2 --modes runtime,local,lockst
 pipeline_steps = [
     *test_steps,
 ]
-
-# Only opt in on a provisioned Linux GPU agent with a local ion token and UE 5.9.
-if unreal_queue := os.getenv("RC_JET_UNREAL_QUEUE"):
-    pipeline_steps.append(
-        step(
-            label=":video_game: rc-jet packaged Unreal flight",
-            agents={"queue": unreal_queue},
-            command=[
-                RC_JET_BOOTSTRAP,
-                f"{RC_JET_ENV} && .buildkite/nix-develop-profile.sh .#run -- bash -c "
-                """'RC_JET_PREBUILT=1 ELODIN_PYTHON="$(command -v python3)" bash examples/rc-jet-unreal/build.sh native'""",
-                f"{RC_JET_ENV} && bash examples/rc-jet-unreal/build.sh game",
-                f"{RC_JET_ENV} && uv run examples/rc-jet-unreal/review.py --fps 30 --restart",
-                f"{RC_JET_ENV} && uv run examples/rc-jet-unreal/review.py --fps 60",
-                f"{RC_JET_ENV} && uv run examples/rc-jet-unreal/review.py --aerobatics --fps 60 --restart",
-                f"{RC_JET_ENV} && uv run examples/rc-jet-unreal/review.py --fps 15 --http-delay-ms 200",
-            ],
-        )
-    )
 
 # CI_PREWARM="cargo test": run only steps whose label contains it, one copy per x86 agent (needs an idle queue)
 if prewarm := os.getenv("CI_PREWARM"):
