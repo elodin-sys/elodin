@@ -34,8 +34,9 @@ dedicated build directory to relocate the generated files. Use the same value
 throughout. `RC_JET_RUNTIME` can select an existing SITL directory, and
 `RC_JET_PREBUILT=1` skips the firmware, controller and hook build.
 
-To try the two hosts separately, run the editor and then the headless game
-session. This trace records 40 simulated seconds including alignment.
+Run the editor and headless demo in the same `nix develop` shell as
+`just install`. In a new terminal, repeat those two steps from the repository
+root. The headless trace records 40 simulated seconds including alignment.
 
 ```bash
 elodin editor examples/rc-jet/main.py
@@ -102,7 +103,14 @@ example `fly_mojave -windowed -ResX=1920 -ResY=1080` on a modern desktop or
 `fly_mojave -windowed -ResX=1280 -ResY=720` on a smaller GPU. Use an X11
 session for keyboard input. Keep `$cache/unreal-user` private.
 
-The game launches both child processes. Python, JAX, Nix, the editor and the
+**Copying the package to another Linux machine?** The default development
+shell can link `rc-jet-controller` to a loader in `/nix/store`. If the target
+lacks that exact path, the controller can fail to start even when the binary
+is present. To use the system loader, run
+`export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=/usr/bin/cc` inside
+`nix develop` before `build.sh verify`, then package outside the shell as usual.
+
+The game launches both child processes. Python, JAX, the editor and the
 database stay on the build machine. Keep the entire Linux directory together.
 Use a machine compatible with the export CPU, Linux loader, GPU driver and
 system libraries. This is a local Development package. Before redistributing,

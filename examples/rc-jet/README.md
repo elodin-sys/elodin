@@ -101,7 +101,8 @@ or the loader reports manifest hash mismatches.
 ## Quick start
 
 Use Linux x86-64 or Apple silicon macOS and a checkout with Git LFS assets.
-From the repository root, enter the development shell and install Elodin once.
+Build and fly in the same `nix develop` shell. In a new terminal, run
+`nix develop` and `just install` again from the repository root.
 The SITL build initializes the pinned `examples/rc-jet/sitl/ardupilot` git
 submodule (plus its SITL sub-submodules) and creates an isolated Python
 environment for `waf`.

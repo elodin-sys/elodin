@@ -11,10 +11,11 @@ the world closes.
 Run from the Elodin repository root in the default development shell. The first
 build initializes the `examples/rc-jet/sitl/ardupilot` git submodule (pinned to
 [Plane-4.7.1](https://github.com/ArduPilot/ardupilot/tree/dbe792162d06cab66c3475fd5556bf7a120f119e)),
-requiring GitHub, Python package index access and a Rust toolchain. On Linux a
-native GCC toolchain and the system X11 and udev libraries produce redistributable
-binaries; the hook uses process descriptors and `close_range` (kernel 5.9+). On
-macOS it uses Xcode's Clang toolchain, `posix_spawn` and `kqueue`.
+requiring GitHub, Python package index access and a Rust toolchain. Linux needs
+a native GCC toolchain, X11, udev and kernel 5.9+ for process descriptors and
+`close_range`. Before copying the controller to another machine, see the
+[Linux linker note](../../rc-jet-unreal/README.md#launch-on-linux-x86-64).
+On macOS the hook uses Xcode's Clang toolchain, `posix_spawn` and `kqueue`.
 
 ```sh
 nix develop
