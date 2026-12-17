@@ -266,7 +266,11 @@ runtime_packages = sorted(
 )
 licenses = args.package / "licenses"
 licenses.mkdir()
-shutil.copy2(CRATE.parents[1] / "LICENSE", licenses / "Elodin-Apache-2.0.txt")
+for source_name, package_name in (
+    ("LICENSE-APACHE2", "Elodin-Apache-2.0.txt"),
+    ("LICENSE-MIT", "Elodin-MIT.txt"),
+):
+    shutil.copy2(CRATE.parents[1] / source_name, licenses / package_name)
 sbom_packages = []
 for package in runtime_packages:
     copied = []
