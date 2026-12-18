@@ -101,7 +101,6 @@ impl WidgetSystem for TreeWidget<'_, '_> {
                     impeller_wkt::SchematicElem::Line3d(_line_3d) => {}
                     impeller_wkt::SchematicElem::PointTrails(_trails) => {}
                     impeller_wkt::SchematicElem::VectorArrow(_arrow) => {}
-                    impeller_wkt::SchematicElem::WorldMesh(_world_mesh) => {}
                     impeller_wkt::SchematicElem::Window(_window) => {}
                     impeller_wkt::SchematicElem::Theme(_) => {}
                     impeller_wkt::SchematicElem::Timeline(_) => {}

@@ -59,7 +59,7 @@ The simulation runs in a **rotating ECEF frame** (WGS84): gravity is
 point-mass gravitation plus centrifugal and Coriolis terms, the atmosphere
 and ground contact key off geodetic altitude, and the aircraft spawns at a
 real location — the Mojave RC field (35.350664 N, 117.809027 W, field
-elevation 589.274 m), the center of the `mojave_rc_field` terrain region.
+elevation 589.274 m).
 
 The Python schematic (`bdx_schematic.py`) keeps editor 3D panes as normal viewports
 (aircraft + static Mojave terrain, drone-like lighting). Cinematic Earth — globe,
@@ -89,18 +89,7 @@ The package GLB is already Elodin body (X forward, Y left, Z up), so
 identity maps those axes straight onto ECEF. The Y-up drone GLB next to it
 does carry `rotate="(90, 0, 0)"`. The hashed package GLB is not rewritten.
 
-For the higher-detail planar `world_mesh`, generate the terrain atlas and opt
-in with `ELODIN_RC_JET_TERRAIN=atlas`:
-
-```bash
-./scripts/prepare_editor_terrain_region.sh mojave_rc_field
-ELODIN_RC_JET_TERRAIN=atlas elodin editor examples/rc-jet/main.py
-```
-
-The same variable selects the atlas for `run_visual_check.sh`. The generated
-mesh is shifted by 528 m in local ENU so its 621.5 m orthometric surface meets
-the 589.274 m ellipsoid pad. Cinematic Earth for FPV remains embedded in the
-render-server.
+Cinematic Earth for FPV remains embedded in the render-server.
 
 This example ships binary geometry under `assets/` and
 `model/elodin_package/` via Git LFS — run `git lfs pull` if geometry is missing
@@ -190,7 +179,7 @@ Selected via `ELODIN_RC_JET_SCENARIO` (default `demo`):
 | | `validation` | `demo` |
 |---|---|---|
 | Purpose | Regression anchors; CI | Interactive flying |
-| Site | Death Valley floor (−60 m) so the package cruise row stays above ground | Mojave RC field (589.274 m), the `mojave_rc_field` mesh center |
+| Site | Death Valley floor (−60 m) so the package cruise row stays above ground | Mojave RC field (589.274 m), the static terrain mesh center |
 | Condition | Package cruise trim row verbatim: 300 m MSL, 37.83 m/s, α 2.67°, throttle 0.2125 | ~300 m AGL over the pad (889 m MSL) at the same TAS; `ELODIN_RC_JET_ALTITUDE_M` / `ELODIN_RC_JET_SPEED_MPS` re-solve the equilibrium |
 
 Both scenarios start from a **solved trim** — there is no hand-tuned
@@ -228,7 +217,7 @@ examples/rc-jet/
 ├── main.py              # scenario select, ECEF world, builds the Python schematic
 ├── boson640p.py         # Boson+ 640 LWIR sensor-camera profile
 ├── bdx_schematic.py     # editor layout (terrain + GLB + sensor views)
-├── terrain_schematic.py # static default / generated-atlas terrain selector
+├── terrain_schematic.py # static Mojave terrain mesh
 ├── visual_check_schematic.py # layout for the RGBA/gray8 LWIR parity check
 ├── bdx.kdl              # retained migration reference and Rust parser fixture
 ├── visual_check.kdl     # retained migration reference for the LWIR check

@@ -128,7 +128,7 @@ fn tabs_parent_for_panels(tile_state: &TileState, panel_count: usize) -> Option<
 /// default when absent so reloads are deterministic.
 ///
 /// Shared with the headless loader ([`crate::headless`]), which spawns the
-/// same `object_3d`/`world_mesh` entities and so needs the same ellipsoid for
+/// same `object_3d` entities and so needs the same ellipsoid for
 /// its ECEF/LLA conversions.
 pub(crate) fn schematic_geo_origin(schematic: &Schematic) -> bevy_geo_frames::GeoOrigin {
     schematic
@@ -275,9 +275,6 @@ pub struct LoadSchematicParams<'w, 's> {
     pub document_assets: Res<'w, Assets<SchematicDocumentAsset>>,
     pub meshes: ResMut<'w, Assets<Mesh>>,
     pub materials: ResMut<'w, Assets<StandardMaterial>>,
-    /// Optional: absent on wasm (world-mesh plugin is native-only).
-    pub world_mesh_materials:
-        Option<ResMut<'w, Assets<bevy_world_mesh::prelude::WorldMeshMaterial>>>,
     pub mat3_materials: ResMut<'w, Assets<Mat3Material>>,
     pub images: ResMut<'w, Assets<Image>>,
     pub icon_cache: ResMut<'w, IconTextureCache>,
@@ -578,13 +575,6 @@ impl LoadSchematicParams<'_, '_> {
                         arrow.frame = fallback_frame;
                     }
                     self.spawn_vector_arrow(arrow, None);
-                }
-                impeller_wkt::SchematicElem::WorldMesh(world_mesh) => {
-                    let mut wm = world_mesh.clone();
-                    if wm.frame.is_none() {
-                        wm.frame = fallback_frame;
-                    }
-                    self.spawn_world_mesh(wm);
                 }
                 impeller_wkt::SchematicElem::Window(_) => {}
                 impeller_wkt::SchematicElem::Theme(_) => {}
@@ -1170,23 +1160,6 @@ impl LoadSchematicParams<'_, '_> {
         if let Some(camera) = viewport_camera {
             spawn.insert(ViewportArrow { camera });
         }
-    }
-
-    pub fn spawn_world_mesh(&mut self, world_mesh: impeller_wkt::WorldMesh) {
-        let Some(world_mesh_materials) = self.world_mesh_materials.as_mut() else {
-            warn!("skipping world_mesh: WorldMeshMaterial assets are unavailable");
-            return;
-        };
-        let entity = crate::plugins::world_mesh::spawn_world_mesh_terrain(
-            &mut self.commands,
-            &mut self.meshes,
-            &mut self.materials,
-            world_mesh_materials,
-            &world_mesh,
-        );
-        let mut e = self.commands.entity(entity);
-        e.insert((SchematicSpawned, world_mesh));
-        crate::spatial::parent_under_big_space(&mut e, self.big_space_root.as_deref());
     }
 
     fn spawn_panel(
@@ -2064,7 +2037,6 @@ mod tests {
             .init_asset::<StandardMaterial>()
             .init_asset::<Image>()
             .init_asset::<Mat3Material>()
-            .init_asset::<bevy_world_mesh::prelude::WorldMeshMaterial>()
             .init_asset::<SchematicDocumentAsset>();
         app.add_plugins(GeoFramePlugin {
             apply_transforms: false,
@@ -2162,9 +2134,6 @@ mod tests {
     #[test_case("line_3d \"(0,0,0)\""; "line_3d")]
     #[test_case("vector_arrow \"(0,0,1)\"" ; "vector_arrow")]
     #[test_case("object_3d \"(0,0,0,1, 0,0,0)\" { sphere radius=1.0 { color 0 0 0 } }" ; "object_3d")]
-    #[test_case("world_mesh \"death_valley\"" ; "world_mesh")]
-    #[test_case("world_mesh \"globe\"" ; "world_mesh_globe")]
-    #[test_case("world_mesh \"no_such_region\"" ; "world_mesh_unknown_region")]
     fn scene_roots_clear_cleanly(content: &str) {
         let mut app = test_app();
         let baseline = entity_count(&mut app);
@@ -2818,30 +2787,6 @@ mod tests {
         assert_eq!(data.source, None);
         assert_eq!(data.effective_source(Some(GeoFrame::NED)), GeoFrame::NED);
         assert_eq!(data.reference_kdl(), None);
-    }
-
-    #[test]
-    fn world_mesh_inherits_coordinate_frame_and_translate() {
-        let mut app = test_app();
-        let schematic = Schematic::from_kdl(
-            r#"
-            coordinate frame="NED"
-            world_mesh "no_such_region" translate="(1, 2, 3)"
-            "#,
-        )
-        .expect("parse test schematic");
-
-        load_schematic(&mut app, &schematic);
-
-        let mut query = app.world_mut().query_filtered::<
-            (&GeoPosition, &GeoRotation),
-            With<crate::plugins::world_mesh::WorldMeshTerrain>,
-        >();
-        let (geo_pos, geo_rot) = query.iter(app.world()).next().expect("world_mesh terrain");
-
-        assert_eq!(geo_pos.0, GeoFrame::NED);
-        assert_eq!(geo_pos.1, DVec3::new(1.0, 2.0, 3.0));
-        assert_eq!(geo_rot.0, GeoFrame::NED);
     }
 
     #[test]

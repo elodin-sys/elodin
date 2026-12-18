@@ -26,7 +26,6 @@ Object3D = _native.Object3D
 Line3d = _native.Line3d
 PointTrails = _native.PointTrails
 VectorArrow = _native.VectorArrow
-WorldMesh = _native.WorldMesh
 Window = _native.Window
 Mesh = _native.Mesh
 Joint = _native.Joint
@@ -103,7 +102,6 @@ object_3d = _native.object_3d
 line_3d = _native.line_3d
 point_trails = _native.point_trails
 vector_arrow = _native.vector_arrow
-world_mesh = _native.world_mesh
 window = _native.window
 
 __all__ = [
@@ -117,7 +115,6 @@ __all__ = [
     "Line3d",
     "PointTrails",
     "VectorArrow",
-    "WorldMesh",
     "Window",
     "Mesh",
     "Joint",
@@ -200,6 +197,5 @@ __all__ = [
     "line_3d",
     "point_trails",
     "vector_arrow",
-    "world_mesh",
     "window",
 ]

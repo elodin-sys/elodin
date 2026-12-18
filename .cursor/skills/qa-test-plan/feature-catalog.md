@@ -166,7 +166,6 @@
 - **Gizmos & annotations** — `vector_arrow` (EQL vectors; `scale`, `normalize`, `body_frame`, `arrow_thickness`, `label_position`, emissivity, text labels), body axes, `line_3d` trails (played/future color split, `perspective`, `line_width`).
 - **3D objects** — `object_3d` bound to EQL pose expressions with `frame`/`frame_orientation`/`orientation=relative|absolute`; meshes: `glb`, `sphere`, `box`, `cylinder`, `plane`, `ellipsoid` with `emissivity`, `glow`, `visibility_range`; `animate joint` drives GLB joints from telemetry (e.g. spinning rotors).
 - **Icons & effects** — `icon` (built-in Material Icons or custom PNG, distance-fade); `thruster` GPU exhaust particles (scalar/vector intensity, `plume`/`cold_gas`) — experimental, native-only.
-- **Terrain & globes** — `world_mesh` regions (`death_valley`, `globe`) with `lod_count`, `translate`, `visible`; backed by bevy_world_mesh UDLOD/clipmap engine streaming AWS Terrain Tiles + EOX Sentinel-2 imagery with on-disk tile cache.
 - **Cesium terrain** — Schematic `terrain` streams Cesium ion aerial/Photo 3D data; interactive loading has no deadline, explicit failure restores fallback scenery, and fixed captures remain bounded/fail-closed.
 - **Frustum overlays** — Per-viewport `create_frustum` publishing camera frusta rendered in other viewports (`show_frustums`), with per-source color/thickness, persistence across hidden tabs; frustum∩ellipsoid volume coverage (writes `{ellipsoid}.frustum_coverage` F32 component queryable via EQL) and 2D far-plane projection meshes, gated by inspector toggles.
 - **Skybox** — Blockade Labs AI skybox generation (needs `BLOCKADE_API_KEY`), cached presets in manifest, clear/revert; skybox copied into DB on record.
@@ -264,7 +263,6 @@
 - **wmm** — NOAA WMM 2020 wrapper: B-field at geodetic coordinates with secular variation, declination/inclination/intensity, error bars, hifitime epochs; magnetometer-calibration workflow; used by mekf via Lua `wmm()`; coefficient-update procedure documented.
 - **hamann-chen-line** — Curvature-based polyline simplification (2D, time-series, 3D, trajectory-time-norm shared indices); deterministic sorted-index output; archive-vs-view integration pattern; optional CSV CLI.
 - **video-toolbox** — Apple VideoToolbox H.264 decode wrapper (SPS/PPS management, hardware decode, adaptive scaling, RGBA output).
-- **bevy_world_mesh** — Terrain/globe engine (see 16.2) plus developer harnesses: region/globe render scripts, interactive fly camera (WASD/QE/mouse, speed-by-proximity on globe), 20+ keyboard debug overlays (wireframe, LOD coloring, morph/blend, frustum freeze, precision path), headless screenshot env vars, synthetic offline terrain generators.
 - **bevy_geo_frames / bevy_mat3_material** — Geographic coordinate frames for Bevy; 3×3 shear/scale vertex-shader material with inverse-transpose normals (`sphere-mat3` example).
 - **s10** — (section 9). **impeller** — (section 11).
 

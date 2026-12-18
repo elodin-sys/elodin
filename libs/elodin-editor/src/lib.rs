@@ -1048,8 +1048,6 @@ impl Plugin for EditorPlugin {
             .add_plugins(bevy_mat3_material::Mat3MaterialPlugin)
             .add_plugins(rim_glow_material::RimGlowMaterialPlugin)
             .add_plugins(object_3d::Object3DPlugin);
-        #[cfg(not(target_family = "wasm"))]
-        app.add_plugins(plugins::world_mesh::EditorWorldMeshPlugin);
         app.add_plugins(GeoFramePlugin {
             apply_transforms: false,
             ..default()

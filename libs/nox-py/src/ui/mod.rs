@@ -355,12 +355,6 @@ pub(crate) fn push_elem(schematic: &mut Schematic, obj: &Bound<'_, PyAny>) -> Py
             ));
         return Ok(());
     }
-    if let Ok(mesh) = obj.extract::<PyRef<'_, PyWorldMesh>>() {
-        schematic
-            .elems
-            .push(impeller_wkt::SchematicElem::WorldMesh(mesh.inner.clone()));
-        return Ok(());
-    }
     if let Ok(window) = obj.extract::<PyRef<'_, PyWindow>>() {
         schematic
             .elems
@@ -368,7 +362,7 @@ pub(crate) fn push_elem(schematic: &mut Schematic, obj: &Bound<'_, PyAny>) -> Py
         return Ok(());
     }
     Err(PyTypeError::new_err(
-        "schematic elements must be Panel, Object3D, Line3d, PointTrails, VectorArrow, WorldMesh, or Window",
+        "schematic elements must be Panel, Object3D, Line3d, PointTrails, VectorArrow, or Window",
     ))
 }
 
@@ -539,7 +533,6 @@ pub fn register(parent_module: &Bound<'_, PyModule>) -> PyResult<()> {
     child.add_class::<PyLine3d>()?;
     child.add_class::<PyPointTrails>()?;
     child.add_class::<PyVectorArrow>()?;
-    child.add_class::<PyWorldMesh>()?;
     child.add_class::<PyWindow>()?;
     child.add_class::<PyMesh>()?;
     child.add_class::<PyJoint>()?;

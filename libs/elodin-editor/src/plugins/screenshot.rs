@@ -1,5 +1,4 @@
-//! Env-var-gated screenshot harness for the editor, mirroring
-//! `bevy_world_mesh`'s `EnvScreenshotPlugin`. Lets scripts capture the full
+//! Env-var-gated screenshot harness for the editor. Lets scripts capture the full
 //! editor window (3D viewports + egui UI) using Bevy's native `Screenshot`
 //! API, without macOS Screen Recording permissions.
 //!

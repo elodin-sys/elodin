@@ -481,7 +481,6 @@ fn parse_schematic_elem(node: &KdlNode, src: &str) -> Result<SchematicElem, KdlS
         "line_3d" => Ok(SchematicElem::Line3d(parse_line_3d(node, src)?)),
         "point_trails" => Ok(SchematicElem::PointTrails(parse_point_trails(node, src)?)),
         "vector_arrow" => Ok(SchematicElem::VectorArrow(parse_vector_arrow(node, src)?)),
-        "world_mesh" => Ok(SchematicElem::WorldMesh(parse_world_mesh(node, src)?)),
         "coordinate" => Ok(SchematicElem::Coordinate(parse_coordinate(node, src)?)),
         _ => Err(KdlSchematicError::UnknownNode {
             node_type: node.name().to_string(),
@@ -869,57 +868,6 @@ fn parse_coordinate(node: &KdlNode, src: &str) -> Result<CoordinateConfig, KdlSc
         frame,
         origin,
         body,
-    })
-}
-
-fn parse_world_mesh(node: &KdlNode, src: &str) -> Result<WorldMesh, KdlSchematicError> {
-    let region = node
-        .entries()
-        .iter()
-        .find(|e| e.name().is_none())
-        .and_then(|e| e.value().as_string())
-        .or_else(|| node.get("region").and_then(|v| v.as_string()))
-        .ok_or_else(|| KdlSchematicError::MissingProperty {
-            property: "region".to_string(),
-            node: "world_mesh".to_string(),
-            src: src.to_string(),
-            span: node.span(),
-        })?
-        .to_string();
-
-    let lod_count = node
-        .get("lod_count")
-        .and_then(|v| v.as_integer())
-        .map(|v| {
-            u32::try_from(v).map_err(|_| KdlSchematicError::InvalidValue {
-                property: "lod_count".to_string(),
-                node: "world_mesh".to_string(),
-                expected: format!("an integer between 0 and {}", u32::MAX),
-                src: src.to_string(),
-                span: node.span(),
-            })
-        })
-        .transpose()?;
-
-    let translate = parse_tuple3::<f64>(node, "translate");
-
-    let frame = node
-        .get("frame")
-        .and_then(|v| v.as_string())
-        .and_then(|s| GeoFrame::from_str(s).ok());
-
-    let visible = node
-        .get("visible")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-
-    Ok(WorldMesh {
-        region,
-        lod_count,
-        translate,
-        frame,
-        visible,
-        node_id: NodeId::default(),
     })
 }
 
@@ -5309,38 +5257,6 @@ graph "value" {
         assert_eq!(color.g, Color::YALK.g);
         assert_eq!(color.b, Color::YALK.b);
         assert!((color.a - (120.0 / 255.0)).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn test_parse_world_mesh_lod_count() {
-        let kdl = r#"world_mesh "death_valley" lod_count=7"#;
-        let schematic = parse_schematic(kdl).unwrap();
-
-        let SchematicElem::WorldMesh(world_mesh) = &schematic.elems[0] else {
-            panic!("Expected world_mesh elem");
-        };
-        assert_eq!(world_mesh.region, "death_valley");
-        assert_eq!(world_mesh.lod_count, Some(7));
-    }
-
-    #[test]
-    fn test_parse_world_mesh_rejects_negative_lod_count() {
-        let kdl = r#"world_mesh "globe" lod_count=-1"#;
-        let err = parse_schematic(kdl).unwrap_err();
-        assert!(matches!(
-            err,
-            KdlSchematicError::InvalidValue { ref property, .. } if property == "lod_count"
-        ));
-    }
-
-    #[test]
-    fn test_parse_world_mesh_rejects_overflowing_lod_count() {
-        let kdl = r#"world_mesh "globe" lod_count=4294967296"#;
-        let err = parse_schematic(kdl).unwrap_err();
-        assert!(matches!(
-            err,
-            KdlSchematicError::InvalidValue { ref property, .. } if property == "lod_count"
-        ));
     }
 
     #[test]

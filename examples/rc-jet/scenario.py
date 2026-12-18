@@ -13,7 +13,7 @@ Scenario selection (env, keeping the CI invocation contract stable):
     ELODIN_RC_JET_HEADING_DEG   initial heading (default 350)
 
 `demo` flies from the Mojave RC field (35.350664 N, 117.809027 W, field
-elevation 589.274 m) inside the `mojave_rc_field` terrain region, defaulting
+elevation 589.274 m), defaulting
 to 300 m AGL. `validation` stays on the Death Valley floor at the package
 cruise row (300 m MSL) so the CI trim-hold does not spawn underground at
 the higher Mojave pad (guide §9.5). `demo` solves its own equilibrium and
@@ -55,7 +55,7 @@ DEATH_VALLEY_FLOOR = Site(
     field_elevation_m=-60.0,
 )
 
-# Pilot's ground position; region center of the mojave_rc_field world_mesh.
+# Pilot's ground position at the Mojave RC field.
 MOJAVE_RC_FIELD = Site(
     name="Mojave RC field (CA)",
     lat_deg=35.350664,

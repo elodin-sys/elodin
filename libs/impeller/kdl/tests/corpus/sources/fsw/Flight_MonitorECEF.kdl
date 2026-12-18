@@ -244,9 +244,6 @@ line_3d frame=ECEF "(NAVEKFSTATE.QUAT_ECEF2BODY.X, NAVEKFSTATE.QUAT_ECEF2BODY.Y,
     color 0 255 0
 }
 
-// Requires running some scripts. Will avoid for now.
-//world_mesh "globe" frame=ECEF
-
 object_3d frame=ECEF "(0,0,0,1,0,0,0)" {
     glb path="earth.glb" emissivity=0.4 glow=0.5
 }
