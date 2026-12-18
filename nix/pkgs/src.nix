@@ -10,7 +10,7 @@
   workspaceDirs = ["/apps" "/libs" "/fsw" "/examples"];
   rootFiles =
     ["/Cargo.toml" "/Cargo.lock" "/rust-toolchain.toml" "/rustfmt.toml"]
-    ++ lib.optionals modelPackager ["/LICENSE"];
+    ++ lib.optionals modelPackager ["/LICENSE-APACHE2" "/LICENSE-MIT"];
   # Non-Rust entries are read at compile time: tonic protos, include_str!/embedded_asset!
   # files, and the Python sources and readme packed into the maturin wheel.
   suffixes =

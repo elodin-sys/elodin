@@ -1,8 +1,8 @@
+use crate::CancellationToken;
 use async_watcher::{AsyncDebouncer, notify::RecursiveMode};
 use core::time::Duration;
 use futures::Future;
 use std::{io, path::PathBuf};
-use stellarator::util::CancelToken;
 use tokio::task::JoinSet;
 use tracing::error;
 
@@ -30,8 +30,8 @@ pub enum WatchExitPolicy {
 
 pub async fn watch<F>(
     timeout: Duration,
-    builder: impl Fn(CancelToken) -> F,
-    cancel_token: CancelToken,
+    builder: impl Fn(CancellationToken) -> F,
+    cancel_token: CancellationToken,
     dirs: impl Iterator<Item = PathBuf>,
     exit_policy: WatchExitPolicy,
 ) -> Result<(), Error>
@@ -43,8 +43,8 @@ where
 
 pub async fn watch_filtered<F>(
     timeout: Duration,
-    builder: impl Fn(CancelToken) -> F,
-    cancel_token: CancelToken,
+    builder: impl Fn(CancellationToken) -> F,
+    cancel_token: CancellationToken,
     dirs: impl Iterator<Item = PathBuf>,
     exit_policy: WatchExitPolicy,
     accepts: impl Fn(&async_watcher::notify::Event) -> bool,
@@ -68,11 +68,11 @@ where
     }
     let mut proc_cancel_token;
     while !cancel_token.is_cancelled() {
-        proc_cancel_token = cancel_token.child();
+        proc_cancel_token = cancel_token.child_token();
         let mut set = JoinSet::new();
         set.spawn(builder(proc_cancel_token.clone()));
         tokio::select! {
-            _ = cancel_token.wait() => {
+            _ = cancel_token.cancelled() => {
                 set.join_next().await;
                 break;
             }
@@ -89,7 +89,7 @@ where
                             error!(?err, "error running watched process");
                         }
                         tokio::select! {
-                            _ = cancel_token.wait() => break,
+                            _ = cancel_token.cancelled() => break,
                             res = next_change(&mut file_events, &accepts) => {
                                 let Some(event) = res else {
                                     break;
@@ -138,8 +138,8 @@ async fn next_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CancellationToken;
     use std::time::Duration;
-    use stellarator::util::CancelToken;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn python_outputs_do_not_restart_but_source_edits_do() {
@@ -157,7 +157,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("sim.py"), "# initial\n").unwrap();
         let runs = Arc::new(AtomicUsize::new(0));
-        let cancel = CancelToken::new();
+        let cancel = CancellationToken::new();
         let task = tokio::spawn({
             let dir = dir.clone();
             let runs = runs.clone();
@@ -179,7 +179,7 @@ mod tests {
                             )
                             .unwrap();
                             runs.fetch_add(1, Ordering::SeqCst);
-                            token.wait().await;
+                            token.cancelled().await;
                             Ok(())
                         }
                     },
@@ -242,7 +242,7 @@ mod tests {
             watch(
                 Duration::from_millis(50),
                 |_| async { Ok(()) },
-                CancelToken::new(),
+                CancellationToken::new(),
                 std::iter::empty(),
                 WatchExitPolicy::ReturnOnSuccess,
             ),
@@ -257,7 +257,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn success_stays_in_watch_loop_when_waiting_for_change() {
-        let cancel = CancelToken::new();
+        let cancel = CancellationToken::new();
         let cancel_for_watch = cancel.clone();
         let handle = tokio::spawn(async move {
             watch(
@@ -284,7 +284,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn error_stays_in_watch_loop_until_cancel() {
-        let cancel = CancelToken::new();
+        let cancel = CancellationToken::new();
         let cancel_for_watch = cancel.clone();
         let handle = tokio::spawn(async move {
             watch(
@@ -316,7 +316,7 @@ mod tests {
             watch(
                 Duration::from_millis(50),
                 |_| async { Err(Error::Replan) },
-                CancelToken::new(),
+                CancellationToken::new(),
                 std::iter::empty(),
                 WatchExitPolicy::ReturnOnSuccess,
             ),

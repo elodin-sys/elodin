@@ -1,3 +1,4 @@
+use crate::CancellationToken;
 use std::iter;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -7,7 +8,6 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
 };
-use stellarator::util::CancelToken;
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
 use tracing::debug;
@@ -142,7 +142,7 @@ fn signal_process_group(root_pid: nix::unistd::Pid, signal: nix::sys::signal::Si
 impl SimRecipe {
     pub async fn run(
         self,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), Error> {
         debug!("running sim");
@@ -211,7 +211,7 @@ impl SimRecipe {
         }
 
         tokio::select! {
-            _ = cancel_token.wait() => {
+            _ = cancel_token.cancelled() => {
                 if let Some(pid) = child_pid {
                     signal_process_group(pid, nix::sys::signal::Signal::SIGTERM);
                     signal_process_tree(pid, nix::sys::signal::Signal::SIGTERM);
@@ -265,7 +265,7 @@ impl SimRecipe {
 
     pub async fn watch(
         self,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), Error> {
         let dir = if self.path.is_dir() {
