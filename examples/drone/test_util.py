@@ -10,6 +10,21 @@ def test_q_dist():
     assert jnp.isclose(dist, 1.0, atol=1e-6)
 
 
+def test_quat_dist_roundoff():
+    h = 2.0**-0.5
+    q = el.Quaternion(jnp.array([0.0, h, 0.0, h]))
+    for sign in (1.0, -1.0):
+        other = el.Quaternion(sign * q.vector())
+        assert jnp.isclose(util.quat_dist(q, other), 0.0, atol=1e-6)
+
+
+def test_vertical_pitch_roundoff():
+    h = 2.0**-0.5
+    for sign in (1.0, -1.0):
+        q = el.Quaternion(jnp.array([0.0, sign * h, 0.0, h]))
+        assert jnp.isclose(util.quat_to_euler(q)[1], sign * jnp.pi / 2, atol=1e-6)
+
+
 def test_quat_to_matrix():
     q1 = el.Quaternion.from_axis_angle(jnp.array([1.0, 0.0, 0.0]), jnp.pi)
     mat = util.quat_to_matrix(q1)
