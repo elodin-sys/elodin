@@ -1,31 +1,23 @@
 # BDX RC Jet
 
-The Elite Aerosports BDX is a real 2.65 m sport jet — same airframe people
-trailer to the desert, fuel, and fly. This example is a 6-DOF Elodin
-simulation of **that** airplane, sitting on **that** kind of field, so
-the next session can be a comparison instead of a cold start.
+Fly a 2.65 m Elite Aerosports BDX over the Mojave RC field with **stock
+ArduPlane 4.7.1 SITL**. Start in FBWA, then press **F6** or the **right
+shoulder** to cycle through ACRO, MANUAL and back to FBWA. The shared
+[controller](#control-mapping) also accepts an EdgeTX USB transmitter.
+ArduPlane commands the servos in all three modes. Elodin
+integrates the aircraft at 300 Hz, records the flight and supplies the editor's
+RGB and thermal camera views.
 
-The aero is not a hand-tuned coefficient card. It is a hashed package from
-the [open-air](https://github.com/elodin-sys/open-air) pipeline: a traced
-reconstruction of the BDX through OpenVSP, OpenAeroStruct (VLM + wingbox),
-and a VSPAERO cross-check. Reference geometry, mass and fuel, the
-longitudinal linearization and drag polar, the propulsion map, and the
-render mesh all come from that package. A few things the pipeline will not
-invent — inertia, lateral/directional derivatives, servo limits — are
-labeled class-D fallbacks, logged at startup, and meant to be replaced the
-first time we weigh, swing, and identify the real jet.
+The [Unreal example](../rc-jet-unreal/) exports this same aircraft and runs the
+same pilot, native step hook, ArduPlane executable and parameter file in a
+standalone C++ host or Unreal. Use this directory to inspect the physics and
+flight software before packaging the game.
 
-You fly it now, from a radio (or the keyboard), in a rotating WGS84 world
-anchored on the Mojave RC field (35.350664 N, 117.809027 W). Chase and the
-onboard views sit on the real DEM; the sibling render-server draws
-cinematic FPV (globe, atmosphere, daylight) and a Boson+ 640-style LWIR
-camera as `video_stream` frames. The physics pad and the mesh meet at the
-same dirt.
-
-Today the model is **analysis-correlated**, not flight-validated. That is
-the invitation: take the BDX out, log the same channels we already plot
-(attitude, airspeed, throttle, GPS / geodetic altitude), and hang truth
-data on this sim.
+The [open-air](https://github.com/elodin-sys/open-air) package supplies the
+geometry, longitudinal aerodynamics, propulsion map and render mesh. Its
+aerodynamic estimates come from OpenVSP, OpenAeroStruct and a VSPAERO
+cross-check. The model is **analysis-correlated**. Real flight validation,
+inertia measurements and identification of lateral derivatives remain open.
 
 ## Where the numbers come from
 
@@ -108,9 +100,31 @@ or the loader reports manifest hash mismatches.
 
 ## Quick start
 
+Use Linux x86-64 or Apple silicon macOS and a checkout with Git LFS assets.
+Build and fly in the same `nix develop` shell. In a new terminal, run
+`nix develop` and `just install` again from the repository root.
+The SITL build initializes the pinned `examples/rc-jet/sitl/ardupilot` git
+submodule (plus its SITL sub-submodules) and creates an isolated Python
+environment for `waf`.
+
 ```bash
+nix develop
+just install
+bash examples/rc-jet/sitl/build.sh
 elodin editor examples/rc-jet/main.py
 ```
+
+The build stages `bin/arduplane`, `bin/rc-jet-controller`,
+`lib/librc_jet_hook.so` (`.dylib` on macOS) and `bdx.parm` in
+`~/.cache/rc-jet-flight/sitl`.
+Set `RC_JET_RUNTIME` before both build and launch to use a different absolute
+path. Rerun the build after editing the pilot, hook or SITL profile.
+The gains in `sitl/bdx.parm` travel with the ArduPlane executable. The exported
+aircraft contains the physics. ArduPlane reads its profile at launch, so a
+change to a gain alone only requires updating the staged profile in each host.
+
+Each flight starts in a fresh temporary directory. Set `ELODIN_RC_JET_LOG_DIR`
+to retain the child-process logs and SITL files under a directory of your choice.
 
 Run from the repository root. The simulation builds its default layout from
 `bdx_schematic.py`; `visual_check.py` uses `visual_check_schematic.py`.
@@ -127,10 +141,60 @@ remain `bdx.kdl` and `visual_check.kdl`. The original KDL files beside the Pytho
 modules are retained as migration references (and, for `bdx.kdl`, a Rust parser
 fixture); tests compare their parsed models with the Python-generated layouts.
 
-The RC controller starts automatically (FrSky-style gamepad or keyboard) and
-sends `bdx.control_commands` at 60 Hz. The flight keeps going until you stop
-it. Headless runs (`ELODIN_NON_INTERACTIVE=1`) stop after 180 s unless
-`ELODIN_MAX_TICKS` is set.
+### Handover and telemetry
+
+The jet starts **in the air and moving** on the scenario's trim commands.
+While disarmed, ArduPlane receives a new sensor sample every physics tick
+and aligns its estimator. The hook moves the mode switch from MANUAL to
+FBWA after 23 simulated seconds and starts normal arm requests at 25 s.
+Wait for `ArduPlane armed in FBWA, controller ready`. Only an accepted arm
+request and an armed FBWA heartbeat release the sticks. Failure to arm by
+45 s, disarming in flight, an unexpected mode or loss of communication stops
+the simulation. After handover the pilot can change modes without restarting.
+ArduPlane debounces RC8, so wait for the confirmed mode before maneuvering.
+A stable request that goes unconfirmed for three simulated seconds stops the flight.
+
+The native `pre_commit` hook starts and owns both child processes. For each
+completed physics step it sends updated motion and RC inputs to ArduPlane's
+stock JSON interface over loopback. The returned PWM values become the next
+step's actuator commands. The simulation runs at 300 Hz and the ArduPlane
+scheduler at 100 Hz. The DB records the exchange. Neither the pilot nor
+ArduPlane needs a DB connection.
+
+- `bdx.pilot` holds normalized roll, pitch, throttle and yaw. The positive
+  directions are right bank, nose up, more throttle and yaw right.
+- `bdx.status` reports armed, FBWA, controls live and the zero-based live tick.
+- `bdx.flight_mode` reports the requested mode, the last mode confirmed by
+  ArduPlane and a pending flag. In the main view the mode monitor uses
+  **5 FBWA**, **4 ACRO** and **0 MANUAL**. Before the first heartbeat the
+  confirmed value is −1. The mode history shows requests and acknowledgements.
+- `bdx.control_commands` contains elevator, aileron and rudder in radians,
+  then throttle. `bdx.control_surfaces` shows the rate-limited servo response.
+- `bdx.specific_force` and `bdx.gyro` are ideal body-forward/left/up samples
+  in m/s² and rad/s. Rates are relative to rotating ECEF. `bdx.airspeed` is
+  the wind-relative speed in m/s. `bdx.instruments` records height above
+  the flat field, the live tick index, sticks and mode fields from the preceding hook.
+
+Interactive flights continue until stopped. A headless run defaults to 180 s.
+For a repeatable 40 s session, including startup and a one-second right-bank
+request two seconds after handover, run the following command.
+
+```bash
+ELODIN_NON_INTERACTIVE=1 ELODIN_MAX_TICKS=12000 ELODIN_RC_JET_SCRIPT=roll \
+  elodin run examples/rc-jet/main.py
+```
+
+Scripts use live physics ticks and ignore input devices. Select `neutral`,
+`roll`, `pitch`, `throttle`, `yaw`, `flyby`, `modes` or `aerobatics`. Each single-axis script adds
+0.20 to its stick from 2 s up to 3 s after handover, then returns to the
+demo's cruise settings. The flyby turns right, levels out and
+descends gently. `modes` exercises all directed transitions, rapid cycling
+and both servo stops. `aerobatics` flies an ACRO roll, recovers, rolls
+inverted in MANUAL and selects FBWA again. Allow 15,000 ticks (50 simulated
+seconds) for each of these longer sequences.
+Set `ELODIN_RC_JET_WITNESS` to a fresh output path to record raw `flight`
+samples after integration and after the hook for comparison with the
+[exported model](../rc-jet-unreal/).
 
 ### LWIR reference validation
 
@@ -164,7 +228,7 @@ ELODIN_LWIR_MANEUVER_OUT=$D ELODIN_DB_PATH=$D/db \
 Judge the look by replaying either recording in the editor, holding the
 playhead for a screenshot. Delete the PNG first; the capture waits for it to
 appear. The maneuver layout has an `LWIR` tab; for `main.py` record with
-`ELODIN_NON_INTERACTIVE=1 ELODIN_MAX_TICKS=7500 ELODIN_DB_PATH=...` and use
+`ELODIN_NON_INTERACTIVE=1 ELODIN_MAX_TICKS=12000 ELODIN_RC_JET_SCRIPT=roll ELODIN_DB_PATH=...` and use
 the Main View's LWIR pane.
 
 ```bash
@@ -172,16 +236,83 @@ ELODIN_SCREENSHOT=$D/loop_down.png ELODIN_SCREENSHOT_TIME=16 \
 ELODIN_SCREENSHOT_DELAY=12 ELODIN_SCREENSHOT_EXIT=1 elodin editor $D/db
 ```
 
-### Control mapping (Mode 2)
+### Control mapping
 
-| Gamepad | Keyboard | Control |
-|---------|----------|---------|
-| Left Stick Y | W/S | Throttle (idles at the engine's 18% floor) |
-| Left Stick X | Q/E or A/D | Rudder (Q/A = yaw left, E/D = yaw right) |
-| Right Stick Y | Up/Down | Elevator (pull back / down-arrow = nose up) |
-| Right Stick X | Left/Right | Aileron (right = roll right) |
+Press **F6** or tap the gamepad's **right shoulder (RB/R1)** once per
+selection. Both hosts start with **FBWA → ACRO → MANUAL → FBWA**.
+The controller sends the selected mode with the four sticks. The shared
+[bridge](sitl/README.md) translates it to ArduPlane's RC8 selector.
 
-Mode 1: `cargo run -p rc-jet-controller -- --mode1`.
+- **[FBWA](https://ardupilot.org/plane/docs/fbwa-mode.html)** requests bank
+  and pitch angles. Centering the sticks brings the jet toward level. Bank
+  is limited to 45° and pitch to −20° through +25°. Stall prevention can
+  reduce available bank at low speed.
+- **[ACRO](https://ardupilot.org/plane/docs/acro-mode.html)** commands roll
+  and pitch rates up to 180°/s. Hold roll through a full revolution. With
+  attitude locking off, centered sticks damp rotation.
+- **[MANUAL](https://ardupilot.org/plane/docs/manual-mode.html)** passes
+  pilot commands through ArduPlane's servo mapping. Releasing the sticks
+  returns the surfaces toward trim. The pilot must recover the attitude.
+  The physical travel and rate limits, engine spool, gravity and ground
+  contact still apply. Throttle stays under pilot control in every mode.
+
+Use **Left/Right** to roll, **Down/Up** for nose up/down, **A/D** or
+**Q/E** for left/right rudder and **W/S** for more/less throttle. A tap
+gives a fine correction. Directional keys ramp to full input over about
+400 ms and smooth back to neutral on release. Throttle holds when released.
+The keyboard uses X11 on Linux.
+
+On a gamepad the right stick controls roll and pitch, the left throttle
+and yaw. Set `ELODIN_RC_JET_MODE=1` to swap vertical sticks. This only
+changes stick layout. To pick up throttle, move the stick within five
+percentage points of the current setting (about 21% at handover).
+The gamepad works without a display. In [Unreal](../rc-jet-unreal/) **C**
+cycles horizon chase, aircraft chase and FPV. **R** restarts the flight.
+
+**Watch the aero accuracy indicator.** When `bdx.aero_valid` is zero,
+the aircraft keeps flying outside the model's supported envelope.
+Unreal shows **OUTSIDE AERO MODEL**. Treat extreme and post-stall motion
+as illustrative. The flag is separate from numerical or SITL failure.
+
+### RadioMaster TX16S and EdgeTX USB
+
+1. Create a simulator model with RF modules off. Set up outputs CH1
+   aileron, CH2 elevator, CH3 throttle, CH4 rudder and CH5 a three-position
+   switch such as SA. Use the full −100%, 0%, +100% range for the switch.
+   Connect the USB data port and select
+   [USB Joystick](https://manual.edgetx.org/color-radios/model-settings/model-setup/usb-joystick).
+   Expose CH1–CH5 as **axes**, including the switch. In advanced joystick
+   mode use X, Y, Z, rotX and rotY respectively. A button-only switch
+   mapping will leave the controller waiting for axis five.
+2. Find the Linux joystick node. Prefer a stable `by-id` link ending in
+   `-joystick` that resolves to `jsN`, skipping `event-joystick` links.
+   From the same terminal you will use to start the simulation, run
+
+   ```bash
+   ls -l /dev/input/by-id/*joystick /dev/input/js*
+   export ELODIN_RC_JET_RADIO=/dev/input/js0
+   export ELODIN_RC_JET_AXES=1,2,3,4,5
+   "${RC_JET_RUNTIME:-${RC_JET_CACHE:-$HOME/.cache/rc-jet-flight}/sitl}/bin/rc-jet-controller" --monitor
+   ```
+
+3. Verify one control at a time. Roll right, pull back and yaw right must
+   each approach +1 on their own field and center near 0. Check both ends
+   of each axis. Throttle must run from 0 to 1. Switch low, middle and high
+   must read FBWA, ACRO and MANUAL. Axis numbers are **one-based Linux
+   joystick axes** in roll, pitch, throttle, yaw, switch order. Reorder
+   them to match the monitor and negate any reversed axis. For example
+   `export ELODIN_RC_JET_AXES=1,-2,3,4,-5` reverses pitch and the switch.
+   Restart the monitor after changing the mapping.
+4. Exit with **Ctrl+C** and start either host with the same environment.
+   The radio takes priority once all five initial positions arrive. After
+   FBWA arming its switch applies even if never moved. Match the current
+   throttle to pick it up. Unplugging centers the directions, holds
+   throttle, requests FBWA and restores keyboard/gamepad control.
+   Reconnecting reads the switch afresh. Unset `ELODIN_RC_JET_RADIO`
+   to disable this reader.
+
+The tests cover simulated Linux joystick initialization, signed remapping,
+priority, disconnection and reconnection. Physical TX16S validation is pending.
 
 ### Scenarios
 
@@ -193,9 +324,9 @@ Selected via `ELODIN_RC_JET_SCENARIO` (default `demo`):
 | Site | Death Valley floor (−60 m) so the package cruise row stays above ground | Mojave RC field (589.274 m), the `mojave_rc_field` mesh center |
 | Condition | Package cruise trim row verbatim: 300 m MSL, 37.83 m/s, α 2.67°, throttle 0.2125 | ~300 m AGL over the pad (889 m MSL) at the same TAS; `ELODIN_RC_JET_ALTITUDE_M` / `ELODIN_RC_JET_SPEED_MPS` re-solve the equilibrium |
 
-Both scenarios start from a **solved trim** — there is no hand-tuned
-"trimmed" coefficient anywhere, and a scenario refuses to spawn if no valid
-equilibrium exists at its condition. `ELODIN_RC_JET_HEADING_DEG` sets the
+The demo solves for equilibrium at the chosen speed and altitude. Validation
+retains the package cruise row and solves for the balancing elevator. Both
+require a valid equilibrium. `ELODIN_RC_JET_HEADING_DEG` sets the
 initial heading (default 350°). `validation` stays on the Death Valley pad
 because the package cruise altitude is 300 m MSL — underground at the
 Mojave field.
@@ -243,36 +374,66 @@ examples/rc-jet/
 ├── actuators.py         # rate-limited servo dynamics
 ├── ground.py            # geodetic ground contact
 ├── telemetry.py         # lat/lon/alt + local-ENU derived components
-├── sim.py               # archetype + system composition (SemiImplicit, 300 Hz)
+├── sim.py               # shared aircraft factory, sensors and flight batch
 ├── model/elodin_package/  # vendored open-air package (hash-verified unit)
 ├── tests/               # loader, sign-battery, trim, and closed-loop tests
-└── controller/          # Rust RC controller (gamepad/keyboard → control_commands)
+├── controller/          # Rust keyboard, gamepad, EdgeTX and scripted RC input
+└── sitl/                # stock ArduPlane build, simulation profile and native hook
 ```
 
 Integration uses the semi-implicit integrator at 300 Hz (documented as such;
 the earlier README claimed RK4 in error).
 
-### Frame conventions (the one adapter)
+### Frame conventions
 
 Coefficients are evaluated in the **standard aerospace frame** (X fwd,
 Y right, Z down; +δe TE-down, +δa roll-right, +δr TE-left) and converted to
 Elodin body axes (X fwd, Y left, Z up) in exactly one place
 (`aero.adapter_body_wrench`): β, q̂, r̂ negate on the way in; F_y, τ_y, τ_z
 negate on the way out. The sign battery in `tests/test_physics.py` pins
-every direction so the conversion can never silently rot.
+the force and moment directions. The separate SITL boundary converts the
+integrated ECEF pose and velocity to local north/east/down and body vectors
+to forward/right/down before encoding the JSON sample.
 
 ## Tests
 
 ```bash
-uv run python -m pytest examples/rc-jet/tests -o 'pythonpath='   # inside `nix develop`
+uv run python -m pytest examples/rc-jet/tests -o 'pythonpath='
+cargo test --locked --release -p rc-jet-controller
+bash examples/rc-jet-unreal/build.sh verify
 ```
 
-Covers: loader rejection rules (schema/identity/frames/hash/path/symlink),
+The first two commands exercise the plant and pilot without SITL. The last
+builds the native host and runs the flight-software comparison without Unreal.
+
+For an editor screenshot of the scripted right bank, build SITL first and
+pass the pilot and capture time to the gallery command for this example only.
+
+```bash
+ELODIN_RC_JET_SCRIPT=flyby ELODIN_SCREENSHOT_TIME=34 ELODIN_SCREENSHOT_DELAY=35 \
+    bash scripts/ci/screenshot_examples.sh /tmp/rc-jet-shots rc-jet
+```
+
+Both 15,000-tick scripts matched exactly between Elodin and the native
+host, including repeated native runs. ArduPlane confirmed all six directed
+mode transitions and the repeated selections in 0.29–0.41 s. Two 100 ms
+intermediate requests were debounced. The on-board RC log showed 1213 µs
+throttle through the switches. MANUAL reached both signed command limits
+on each axis (25° elevator and aileron, 30° rudder). Actual surfaces reached
+at least 97% of each stop during the short input pulses.
+
+The aerobatic flight rolled 459.2° in ACRO and stayed within 5° of
+inverted for 0.8 s with centered sticks in MANUAL. FBWA recovered to
+0.29° bank. The simulated aircraft dropped from about 302 m to 222 m
+above the field during the sequence. The check reports out-of-envelope
+samples separately and rejects any nonfinite dynamics.
+
+Python coverage includes loader rejection rules (schema/identity/frames/hash/path/symlink),
 GLB contract, the sign battery, no-clamp/no-floor guards, wind invariance,
 trim and dash reproduction against package anchors, propulsion monotonicity,
 fuel-flow integration, thrust-line moment sign, validity flagging, ECEF
-altitude hold, ground rest, and KDL/Python schematic parity (including the
-standalone Python entry points).
+altitude hold, ground rest, post-step FLU sensor timing and KDL/Python
+schematic parity (including the standalone Python entry points).
 
 ## Fidelity roadmap
 

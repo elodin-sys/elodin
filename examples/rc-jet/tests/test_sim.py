@@ -5,14 +5,15 @@ controller) and step it headless with the compiled backend.
 """
 
 import math
+from dataclasses import replace
 
 import elodin as el
-import jax.numpy as jnp
 import numpy as np
 import pytest
 
 import bdx_model
 from class_d_fallbacks import FALLBACKS
+from frames import ecef_to_geodetic, frame_accel, gravity_accel
 from scenario import (
     DEATH_VALLEY_FLOOR,
     MOJAVE_RC_FIELD,
@@ -22,7 +23,7 @@ from scenario import (
     _initial_state,
     load_scenario,
 )
-from sim import build_system, make_jet
+from sim import build
 from trim import elevator_for_pitch_balance
 
 MODEL = bdx_model.load()
@@ -30,32 +31,7 @@ NUMERICS = Numerics()
 
 
 def build_exec(scenario: Scenario) -> el.Exec:
-    world = el.World()
-    init = scenario.initial
-    world.spawn(
-        [
-            el.Body(
-                world_pos=el.SpatialTransform(
-                    angular=el.Quaternion(jnp.asarray(init.quat_xyzw)),
-                    linear=jnp.asarray(init.pos_ecef),
-                ),
-                world_vel=el.SpatialMotion(linear=jnp.asarray(init.vel_ecef), angular=jnp.zeros(3)),
-                inertia=el.SpatialInertia(
-                    mass=MODEL.mass.operating_empty_mass_kg + init.fuel_kg,
-                    inertia=np.array(
-                        [
-                            FALLBACKS.inertia.ixx_kg_m2,
-                            FALLBACKS.inertia.iyy_kg_m2,
-                            FALLBACKS.inertia.izz_kg_m2,
-                        ]
-                    ),
-                ),
-            ),
-            make_jet(scenario),
-        ],
-        name="bdx",
-    )
-    system = build_system(MODEL, FALLBACKS, scenario, NUMERICS)
+    world, system, _jet = build(MODEL, FALLBACKS, scenario, NUMERICS)
     return world.build(system, simulation_rate=1.0 / NUMERICS.dt)
 
 
@@ -212,3 +188,65 @@ def test_site_latlon_uses_signed_hemisphere():
     assert DEATH_VALLEY_FLOOR.format_latlon() == "36.2300 N, 116.9700 W"
     south_east = Site("test", lat_deg=-12.5, lon_deg=45.25, field_elevation_m=0.0)
     assert south_east.format_latlon() == "12.5000 S, 45.2500 E"
+
+
+def test_post_step_flight_sample(monkeypatch):
+    """Cross-check the hook's FLU sensors against motion, independent of the force graph."""
+    monkeypatch.setenv("ELODIN_RC_JET_HEADING_DEG", "121")
+    scenario = load_scenario(MODEL, FALLBACKS, name="demo", wind_enu=(4.5, -3.0, 0.8))
+    # A non-trim control makes pre/post-step gyro or airspeed mix-ups visible.
+    init = replace(scenario.initial, elevator_rad=-0.075)
+    sim = build_exec(replace(scenario, initial=init))
+    sim.run(25, show_progress=False)
+    df = sim.history(
+        [
+            "bdx.world_pos",
+            "bdx.world_vel",
+            "bdx.specific_force",
+            "bdx.gyro",
+            "bdx.airspeed",
+            "bdx.geodetic",
+            "bdx.instruments",
+            "bdx.flight_mode",
+            "bdx.control_commands",
+        ]
+    )
+    pose = column(df, "bdx.world_pos")
+    motion = column(df, "bdx.world_vel")
+    # With no hook attached, RC8 stays at its alignment position and there
+    # is no confirming heartbeat. Derived instruments start on the first tick.
+    mode = column(df, "bdx.flight_mode")
+    np.testing.assert_array_equal(mode[0], [0, -1, 1])
+    np.testing.assert_array_equal(column(df, "bdx.instruments")[1:, 6:], mode[1:])
+    np.testing.assert_allclose(
+        column(df, "bdx.control_commands")[0], [init.elevator_rad, 0, 0, init.throttle]
+    )
+    assert np.linalg.norm(motion[-1, :3]) > 0.01
+    for i in (1, 10, 25):
+        angular, velocity = motion[i, :3], motion[i, 3:]
+        q, w = -pose[i, :3], pose[i, 3]
+
+        def body(vector):
+            return vector + 2.0 * np.cross(q, np.cross(q, vector) + w * vector)
+
+        prev_pos = pose[i - 1, 4:]
+        prev_vel = motion[i - 1, 3:]
+        acceleration = (velocity - prev_vel) / NUMERICS.dt
+        free_fall = np.asarray(gravity_accel(prev_pos) + frame_accel(prev_pos, prev_vel))
+        np.testing.assert_allclose(column(df, "bdx.gyro")[i], body(angular), atol=1e-10)
+        np.testing.assert_allclose(
+            column(df, "bdx.specific_force")[i], body(acceleration - free_fall), atol=1e-9
+        )
+        assert scalar_column(df, "bdx.airspeed")[i] == pytest.approx(
+            np.linalg.norm(velocity - init.wind_ecef), abs=1e-10
+        )
+        lat, lon, alt = ecef_to_geodetic(pose[i, 4:])
+        np.testing.assert_allclose(
+            column(df, "bdx.geodetic")[i],
+            [np.degrees(lat), np.degrees(lon), alt],
+            rtol=0,
+            atol=1e-7,
+        )
+        assert column(df, "bdx.instruments")[i, 0] == pytest.approx(
+            float(alt) - scenario.site.field_elevation_m, abs=1e-7
+        )

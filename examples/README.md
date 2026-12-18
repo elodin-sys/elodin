@@ -13,7 +13,8 @@ elodin run examples/<name>/main.py      # headless
 Some folders have their own `README.md` with extra setup (SITL binaries, terrain
 atlases, Monte Carlo campaigns). A few are headless checks, not editor scenes:
 `frames`, `linalg`, `stablehlo`, `cube-sat-pysim`. `ball-cpp` and `many-agents-cpp` also build
-C++ programs.
+C++ programs. [rc-jet-unreal](./rc-jet-unreal) adds a standalone native flight
+host and an Unreal Engine project for Linux and macOS. See its README for build commands.
 
 ---
 
@@ -76,7 +77,8 @@ C++ programs.
 | --- | --- |
 | [drone](./drone) | Quadcopter / quadplane, motor mixing, cascaded PID, MEKF |
 | [drone-policy](./drone-policy) | PPO throw-recovery policy trained via `World.to_jax` and deployed in-graph on Cranelift |
-| [rc-jet](./rc-jet) | Turbine RC jet: polynomial aero, ADI gauge, FPV camera, Death Valley terrain |
+| [rc-jet](./rc-jet) | BDX turbine jet over Mojave with stock ArduPlane SITL, RGB and thermal cameras |
+| [rc-jet-unreal](./rc-jet-unreal) | Fly the exported BDX with the same ArduPlane and pilot in Unreal |
 | [betaflight-sitl](./betaflight-sitl) | Real Betaflight PID loop in lockstep over UDP |
 | [crazyflie-edu](./crazyflie-edu) | Crazyflie labs — same C controller in SITL and HITL |
 | [db-client](./db-client) | Synthetic Crazyflie written with the standalone `elodin.db` client |
@@ -133,7 +135,7 @@ An external flight-software process driven over UDP, alongside the sim.
 | [crazyflie-edu](./crazyflie-edu) | C control code in SITL, then the same code on hardware (HITL) |
 | [apollo-lander](./apollo-lander) | Rust LGC flying the descent, scored by a Monte Carlo campaign |
 | [falcon9](./falcon9) | Rust FSW flying the full RTLS mission |
-| [rc-jet](./rc-jet) | External RC / autopilot controller |
+| [rc-jet](./rc-jet) | Rust pilot and stock ArduPlane in a 300 Hz JSON loop |
 | [monte-carlo](./monte-carlo) | Minimal plant ↔ controller campaign with per-run scoring |
 | [many-agents](./many-agents) | 24 controller processes in lockstep at 1 kHz through `pre_commit` hooks |
 
@@ -233,6 +235,7 @@ Custom `el.Component` + `@el.dataclass` archetypes beyond `el.Body`.
 
 | Example | Description |
 | --- | --- |
+| [rc-jet](./rc-jet) | One native hook for ArduPlane and the Rust pilot in Elodin and the exported game |
 | [many-agents](./many-agents) | Native exchange hook, camera history reads, deferred writes, witness channels and replay |
 
 ### s10 recipes
@@ -243,7 +246,6 @@ Custom `el.Component` + `@el.dataclass` archetypes beyond `el.Body`.
 | --- | --- |
 | [apollo-lander](./apollo-lander) | Rust LGC controller (`process` / `cargo`) |
 | [falcon9](./falcon9) | Rust FSW controller |
-| [rc-jet](./rc-jet) | External RC / autopilot controller |
 | [betaflight-sitl](./betaflight-sitl) | Betaflight SITL binary |
 | [video-stream](./video-stream) | GStreamer + OBS / RTSP receivers |
 | [logstream](./logstream) | C++ `log-client` into the DB |
@@ -289,6 +291,7 @@ Alternatives to the default `World.run(...)` on the Cranelift backend.
 | --- | --- |
 | [cube-sat-pysim](./cube-sat-pysim) | `World.to_jax` — pure JAX step loop + Matplotlib (RL-friendly) |
 | [ball-cpp](./ball-cpp) | `JaxSim.export_model` — a native library with a C header and CMake package, stepped by a C++ host |
+| [rc-jet-unreal](./rc-jet-unreal) | Export the BDX, compare flight traces in C++ and run the shared simulation in Unreal |
 | [many-agents-cpp](./many-agents-cpp) | `World.to_jax(workers=)` and `export_model` — a multi-threaded step in a C++ SITL host that writes Elodin's witness format |
 | [db-client](./db-client) | Standalone `elodin.db`: embedded server, `table_writer`, no tick loop |
 | [n-body](./n-body) | `ELODIN_BACKEND` switch: `cranelift` / `jax-cpu` / `jax-gpu` |
@@ -358,7 +361,7 @@ Alternatives to the default `World.run(...)` on the Cranelift backend.
 | Example | Description |
 | --- | --- |
 | [terrain](./terrain) | Brienz planar atlas (`world_mesh "brienz"`) |
-| [rc-jet](./rc-jet) | Death Valley under the jet |
+| [rc-jet](./rc-jet) | Optional Mojave field terrain atlas |
 
 ### KDL: ellipsoid
 
@@ -386,7 +389,7 @@ Alternatives to the default `World.run(...)` on the Cranelift backend.
 | Example | Description |
 | --- | --- |
 | [rotating-cube](./rotating-cube) | `geo_position_gauge`, `orientation_gauge`, `component_monitor` |
-| [rc-jet](./rc-jet) | `horizon_gauge` ADI on `bdx.world_pos` (ENU body frame) |
+| [rc-jet](./rc-jet) | `horizon_gauge` ADI on `bdx.world_pos` (rotating ECEF world) |
 
 ### Video / logs
 

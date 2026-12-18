@@ -1,3 +1,7 @@
 [submodule "examples/betaflight-sitl/betaflight"]
 	path = examples/betaflight-sitl/betaflight
 	url = https://github.com/betaflight/betaflight
+[submodule "examples/rc-jet/sitl/ardupilot"]
+	path = examples/rc-jet/sitl/ardupilot
+	url = https://github.com/ArduPilot/ardupilot
+	update = none

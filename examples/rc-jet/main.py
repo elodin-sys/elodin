@@ -8,14 +8,18 @@ viewports are drone-like (aircraft + Mojave mesh) while cinematic RGB and
 Boson+ 640-style LWIR cameras are rendered by the sibling render-server.
 
 Usage:
+    bash examples/rc-jet/sitl/build.sh         # build stock ArduPlane and pilot
     elodin editor examples/rc-jet/main.py     # 3D visualization + RC control
 
-The RC controller starts automatically (gamepad or WASD/Q/E/arrow keys).
+The pilot gets control once ArduPlane is armed in FBWA (about 25 seconds).
+F6 or gamepad right shoulder cycles FBWA, ACRO and MANUAL. A connected
+transmitter's mode switch takes priority.
 Scenario selection: ELODIN_RC_JET_SCENARIO=demo|validation (default demo).
 """
 
 import math
 import os
+import sys
 from dataclasses import field
 from pathlib import Path
 
@@ -29,7 +33,7 @@ from boson640p import BOSON_640P
 from class_d_fallbacks import FALLBACKS
 from frames import enu_basis, level_attitude_ecef, quaternion_xyzw_from_matrix
 from scenario import Numerics, Scenario, load_scenario
-from sim import build_system, make_jet
+from sim import build, flight_batch
 
 
 @el.dataclass
@@ -39,10 +43,8 @@ class StaticMarker(el.Archetype):
     world_pos: el.WorldPos = field(default_factory=el.SpatialTransform)
 
 
-def setup_world(
-    scenario: Scenario, numerics: Numerics
-) -> tuple[el.World, el.EntityId, el.EntityId]:
-    world = el.World()
+def setup_world(scenario: Scenario, numerics: Numerics) -> tuple[el.World, el.System, el.EntityId]:
+    world, system, jet = build(MODEL, FALLBACKS, scenario, numerics)
     init = scenario.initial
 
     site = scenario.site
@@ -51,30 +53,6 @@ def setup_world(
     basis = np.asarray(enu_basis(lat, lon))
     heading = math.radians(scenario.heading_deg)
     forward = math.sin(heading) * basis[0] + math.cos(heading) * basis[1]
-
-    jet = world.spawn(
-        [
-            el.Body(
-                world_pos=el.SpatialTransform(
-                    angular=el.Quaternion(jnp.asarray(init.quat_xyzw)),
-                    linear=jnp.asarray(init.pos_ecef),
-                ),
-                world_vel=el.SpatialMotion(linear=jnp.asarray(init.vel_ecef), angular=jnp.zeros(3)),
-                inertia=el.SpatialInertia(
-                    mass=MODEL.mass.operating_empty_mass_kg + init.fuel_kg,
-                    inertia=np.array(
-                        [
-                            FALLBACKS.inertia.ixx_kg_m2,
-                            FALLBACKS.inertia.iyy_kg_m2,
-                            FALLBACKS.inertia.izz_kg_m2,
-                        ]
-                    ),
-                ),
-            ),
-            make_jet(scenario),
-        ],
-        name="bdx",
-    )
 
     # Target drone ~9 s ahead; local-level attitude so the mesh is not ECEF-tilted.
     target_pos = init.pos_ecef + 350.0 * forward + 5.0 * basis[2]
@@ -129,7 +107,7 @@ def setup_world(
     )
 
     world.schematic(build_schematic(), "bdx.kdl")
-    return world, jet, target
+    return world, system, jet
 
 
 def _run_max_ticks() -> int | None:
@@ -149,8 +127,7 @@ MODEL = bdx_model.load()
 NUMERICS = Numerics()
 SCENARIO = load_scenario(MODEL, FALLBACKS)
 
-world, jet, target = setup_world(SCENARIO, NUMERICS)
-sim_system = build_system(MODEL, FALLBACKS, SCENARIO, NUMERICS)
+world, sim_system, jet = setup_world(SCENARIO, NUMERICS)
 
 print("BDX RC Jet Simulation")
 print("=====================")
@@ -177,6 +154,8 @@ print(
     f"({SCENARIO.initial.fuel_kg:.2f} kg fuel)"
 )
 print(f"Time step: {NUMERICS.dt:.6f} s ({1 / NUMERICS.dt:.0f} Hz)")
+print("F6 or right shoulder cycles FBWA (5), ACRO (4), MANUAL (0).")
+print("Mode confirmation comes from ArduPlane. Aero accuracy 0 means outside the model envelope.")
 _max_ticks = _run_max_ticks()
 if _max_ticks is None:
     print("Duration: until stopped")
@@ -184,36 +163,28 @@ else:
     print(f"Duration: {_max_ticks * NUMERICS.dt:.0f} s ({_max_ticks} ticks)")
 print()
 
-# RC controller runs alongside the simulation (gamepad or keyboard).
-controller_path = Path(__file__).parent / "controller"
-controller_host = os.environ.get("ELODIN_RC_JET_CONTROLLER_HOST")
-controller_args = ["--host", controller_host] if controller_host else None
-controller_binary = os.environ.get("ELODIN_RC_JET_CONTROLLER_BIN")
-if controller_binary:
-    binary = Path(controller_binary).resolve()
-    if not binary.is_file():
-        raise RuntimeError(f"RC controller binary not found: {binary}")
-    controller = el.s10.PyRecipe.process(
-        name="controller",
-        cmd=str(binary),
-        args=controller_args,
-        ready=el.s10.Ready.delay(100),
-        ready_timeout="120s",
-    )
-else:
-    controller = el.s10.PyRecipe.cargo(
-        name="controller",
-        path=str(controller_path),
-        args=controller_args,
-        ready=el.s10.Ready.delay(100),
-        ready_timeout="120s",
-    )
-world.recipe(controller)
+cache = Path(os.environ.get("RC_JET_CACHE") or Path.home() / ".cache/rc-jet-flight")
+runtime = Path(os.environ.get("RC_JET_RUNTIME") or cache / "sitl").expanduser().resolve()
+os.environ["RC_JET_RUNTIME"] = str(runtime)
+hook_ext = "dylib" if sys.platform == "darwin" else "so"
+library = runtime / f"lib/librc_jet_hook.{hook_ext}"
+if not library.is_file():
+    raise RuntimeError(f"Missing {library}. Run bash examples/rc-jet/sitl/build.sh first.")
+flight = flight_batch(world, jet)
+hook = el.NativeStepHook.load(str(library), input=flight, symbol="rc_jet_step", workers=1)
+trace = None
+if path := os.environ.get("ELODIN_RC_JET_WITNESS"):
+    witness = world.prepare_witness({"flight": flight}, stages=["after_systems", "after_hook:0"])
+    trace = el.DeterminismTrace(path, witness, raw=True)
 
 world.run(
     sim_system,
     simulation_rate=1.0 / NUMERICS.dt,
     generate_real_time=True,
+    pre_commit=[hook],
+    workers=1,
+    start_timestamp=0,
+    determinism_trace=trace,
     max_ticks=_max_ticks,
     db_path=os.environ.get("ELODIN_DB_PATH"),
     interactive=os.environ.get("ELODIN_NON_INTERACTIVE") != "1",
