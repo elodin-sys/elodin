@@ -535,11 +535,6 @@
                             
                         </li>
                         
-                        <li>
-                            <a href="/reference/schematic/#world-mesh">world_mesh</a>
-                            
-                        </li>
-                        
                     </ul>
                     
                 </li>
@@ -590,7 +585,7 @@ typed Python builders, see <a href="/reference/migration/kdl-to-python/">Migrate
 Python</a>.</p>
 <h2 id="glossary">Glossary</h2>
 <ul>
-<li>Top-level nodes: <code>coordinate</code>, <code>terrain</code>, <code>theme</code>, <code>timeline</code>, <code>telemetry_mode</code>, <code>skybox</code>, <code>environment</code>, <code>panel</code> variants, <code>object_3d</code>, <code>line_3d</code>, <code>point_trails</code>, <code>vector_arrow</code>, <code>world_mesh</code>, <code>window</code>.</li>
+<li>Top-level nodes: <code>coordinate</code>, <code>terrain</code>, <code>theme</code>, <code>timeline</code>, <code>telemetry_mode</code>, <code>skybox</code>, <code>environment</code>, <code>panel</code> variants, <code>object_3d</code>, <code>line_3d</code>, <code>point_trails</code>, <code>vector_arrow</code>, <code>window</code>.</li>
 <li>EQL: expressions are evaluated in the runtime EQL context. Vector-like fields expect 3 components; <code>world_pos</code> is a 7-component array (quat + position).</li>
 <li>Colors: <code>color r g b [a]</code> or named (<code>black</code>, <code>white</code>, <code>blue</code>, <code>red</code>, <code>orange</code>, <code>yellow</code>, <code>yalk</code>, <code>pink</code>, <code>cyan</code>, <code>gray</code>, <code>green</code>, <code>mint</code>, <code>turquoise</code>, <code>slate</code>, <code>pumpkin</code>, <code>yolk</code>, <code>peach</code>, <code>reddish</code>, <code>hyperblue</code>); alpha optional. Colors can be inline or in <code>color</code>/<code>colour</code> child nodes. Defaults to white when omitted unless noted.</li>
 <li>Booleans: KDL booleans are <code>#true</code>/<code>#false</code>. A bare <code>True</code> is a <em>string</em>, not a boolean — most flags silently fall back to their default if given one. Viewport flags (<code>hdr</code>, <code>show_grid</code>, <code>active</code>, ...) leniently accept <code>True</code>/<code>"true"</code> (case-insensitive), but prefer the <code>#</code> forms everywhere.</li>
@@ -600,7 +595,7 @@ Python</a>.</p>
 <ul>
 <li>Optional top-level node that sets the global coordinate frame for the schematic.</li>
 <li><code>frame</code>: <code>"ENU"</code> (default), <code>"NED"</code>, or <code>"ECEF"</code>.</li>
-<li>Elements (<code>viewport</code>, <code>object_3d</code>, <code>line_3d</code>, <code>point_trails</code>, <code>vector_arrow</code>, <code>world_mesh</code>) that don't specify their own <code>frame</code> attribute inherit this global frame.</li>
+<li>Elements (<code>viewport</code>, <code>object_3d</code>, <code>line_3d</code>, <code>point_trails</code>, <code>vector_arrow</code>) that don't specify their own <code>frame</code> attribute inherit this global frame.</li>
 <li>Example: <code>coordinate frame="NED"</code> sets the entire schematic to use North-East-Down coordinates.</li>
 </ul>
 <h3 id="terrain">terrain</h3>
@@ -681,7 +676,7 @@ are relative to the asset root and must not contain <code>..</code>.</li>
 <li><code>night_map</code>: <code>brightness</code> (scale on the globe's emissive night texture, default <code>0.05</code>, clamped <code>0…4</code>). This is the continuous sheet under the city-light particles — <code>0</code> leaves only particles.</li>
 </ul>
 </li>
-<li>Supersedes the <code>atmosphere</code> child — the built-in Earth owns its own atmosphere (raymarched, surface radius tracked from the camera's latitude). Remove <code>atmosphere</code> when enabling <code>earth</code> (it is ignored with a warning). Remove any <code>object_3d</code> Earth GLB and <code>world_mesh "globe"</code> too; the built-in globe replaces them.</li>
+<li>Supersedes the <code>atmosphere</code> child — the built-in Earth owns its own atmosphere (raymarched, surface radius tracked from the camera's latitude). Remove <code>atmosphere</code> when enabling <code>earth</code> (it is ignored with a warning). Remove any <code>object_3d</code> Earth GLB too; the built-in globe replaces it.</li>
 <li>Implementation note: the atmosphere is parented to the rotated Earth root, so its local rotation cancels the parent's rotation. This keeps Bevy's atmosphere frame globally unrotated and its limb concentric with the globe.</li>
 <li>Native editor builds only (the embedded Earth assets and GPU particles are excluded from wasm).</li>
 </ul>
@@ -970,14 +965,6 @@ larger the error confidence interval, the larger the ellipsoid.</li>
 label anchor, or absolutely by specifying a number in a string with an 'm'
 suffix, .e.g., "0.3m" for 0.3 meters from origin (default "0.1m").</li>
 </ul>
-<h3 id="world-mesh">world_mesh</h3>
-<ul>
-<li>Positional <code>region</code>: required terrain region identifier, e.g. <code>"death_valley"</code> or <code>"globe"</code>.</li>
-<li><code>lod_count</code>: optional LOD depth override.</li>
-<li><code>translate</code>: optional <code>(x,y,z)</code> offset in the selected coordinate frame, in meters.</li>
-<li><code>frame</code>: optional; <code>ENU</code>, <code>NED</code>, or <code>ECEF</code>. Specifies the coordinate frame for interpreting terrain axes and translation. Inherits from global <code>coordinate</code> if omitted.</li>
-<li><code>visible</code>: bool, default <code>#true</code>.</li>
-</ul>
 <h2 id="schema-at-a-glance">Schema at a glance</h2>
 <p>Legend: parentheses group alternatives; <code>|</code> means “or”; square brackets <code>[...]</code> are optional; curly braces <code>{...}</code> repeat; <code>*</code> is zero-or-more, <code>+</code> is one-or-more; angle brackets <code>&lt;...&gt;</code> mark positional args.</p>
 <pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="kdl"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">schematic</span><span> =</span></span>
@@ -992,7 +979,6 @@ suffix, .e.g., "0.3m" for 0.3 meters from origin (default "0.1m").</li>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">  |</span><span style="color: light-dark(#2AA198, #2AA198);"> line_3d</span></span>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">  |</span><span style="color: light-dark(#2AA198, #2AA198);"> point_trails</span></span>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">  |</span><span style="color: light-dark(#2AA198, #2AA198);"> vector_arrow</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">  |</span><span style="color: light-dark(#2AA198, #2AA198);"> world_mesh</span></span>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">  )*</span></span>
 <span class="giallo-l"></span>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">coordinate</span><span> = </span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);">coordinate</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span></span>
@@ -1222,13 +1208,6 @@ suffix, .e.g., "0.3m" for 0.3 meters from origin (default "0.1m").</li>
 <span class="giallo-l"><span>             [</span><span style="color: light-dark(#93A1A1, #93A1A1);">show_name</span><span style="color: light-dark(#93A1A1, #93A1A1);">=</span><span style="color: light-dark(#2AA198, #2AA198);">bool</span><span>]</span></span>
 <span class="giallo-l"><span>             [</span><span style="color: light-dark(#93A1A1, #93A1A1);">arrow_thickness</span><span style="color: light-dark(#93A1A1, #93A1A1);">=</span><span style="color: light-dark(#2AA198, #2AA198);">float</span><span>]</span></span>
 <span class="giallo-l"><span>             [</span><span style="color: light-dark(#93A1A1, #93A1A1);">label_position</span><span style="color: light-dark(#93A1A1, #93A1A1);">=</span><span style="color: light-dark(#D33682, #D33682);">0</span><span style="color: light-dark(#2AA198, #2AA198);">..1</span><span>]</span></span>
-<span class="giallo-l"></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">world_mesh</span><span> = </span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);">world_mesh</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">           &lt;region&gt;</span></span>
-<span class="giallo-l"><span>           [</span><span style="color: light-dark(#93A1A1, #93A1A1);">lod_count</span><span style="color: light-dark(#93A1A1, #93A1A1);">=</span><span style="color: light-dark(#2AA198, #2AA198);">int</span><span>]</span></span>
-<span class="giallo-l"><span>           [</span><span style="color: light-dark(#93A1A1, #93A1A1);">translate</span><span style="color: light-dark(#93A1A1, #93A1A1);">=</span><span style="color: light-dark(#2AA198, #2AA198);">(x,y,z)</span><span>]</span></span>
-<span class="giallo-l"><span>           [</span><span style="color: light-dark(#93A1A1, #93A1A1);">frame</span><span style="color: light-dark(#93A1A1, #93A1A1);">=</span><span style="color: light-dark(#2AA198, #2AA198);">ENU|NED|ECEF</span><span>]</span></span>
-<span class="giallo-l"><span>           [</span><span style="color: light-dark(#93A1A1, #93A1A1);">visible</span><span style="color: light-dark(#93A1A1, #93A1A1);">=</span><span style="color: light-dark(#2AA198, #2AA198);">bool</span><span>]</span></span>
 <span class="giallo-l"></span>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">color</span><span> = </span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);">color</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span></span>
 <span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">      (</span><span style="color: light-dark(#2AA198, #2AA198);"> r</span><span style="color: light-dark(#2AA198, #2AA198);"> g</span><span style="color: light-dark(#2AA198, #2AA198);"> b</span><span> [</span><span style="color: light-dark(#2AA198, #2AA198);">a</span><span>]</span></span>
