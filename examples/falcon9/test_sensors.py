@@ -125,6 +125,32 @@ def test_imu_reads_thrust_specific_force():
     assert abs(accel[1]) < 0.1 and abs(accel[2]) < 0.1
 
 
+def test_imu_reads_landing_leg_force():
+    """Pads in contact, before the landed latch: the accelerometer reads the
+    leg reaction (~1 g up the body axis), not free fall."""
+    import frames
+    import propulsion
+
+    lox, rp1 = 2_000.0, 1_000.0  # landing residuals
+    up = frames.ellipsoid_up(math.radians(LZ1_LAT_DEG), math.radians(LZ1_LON_DEG))
+    cg = float(propulsion.stack_mass_props(lox, rp1, 0.0)[1])
+    # Pads 5 cm into the deck and still sinking at 1.5 m/s: legs loaded, not yet settled.
+    world, system = build_powered(
+        lz1_ecef() + up * (cg - 0.05),
+        -up * 1.5,
+        init_attitude=_attitude_along_up(up),
+        lox_kg=lox,
+        rp1_kg=rp1,
+        extra_systems=_script(_no_valves, _engines_off),
+    )
+    get = _run(world, system, 5)
+    assert float(get("landed")[0]) < 0.5
+    mass = float(propulsion.stack_mass_props(lox, rp1, 0.0)[0])
+    leg_accel = get("leg_wrench")[:3] / mass
+    assert leg_accel[0] > 9.8
+    assert np.linalg.norm(get("imu_accel") - leg_accel) < 5 * sn.IMU_ACCEL_SIGMA + 0.05
+
+
 def test_gps_cadence_hold_and_display_quantization():
     world, system = build_powered(
         pad_ecef(),
