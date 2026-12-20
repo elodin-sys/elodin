@@ -469,9 +469,11 @@ def rw_drag(speed: RWSpeed, force: RWForce, axis: RWAxis) -> tuple[RWForce, RWFr
 
 @el.map
 def saturate_force(force: RWForce, ang_momentum: RWAngMomentum) -> tuple[RWForce, RWAngMomentum]:
-    new_ang_momentum = ang_momentum + force.torque() * SIM_TIME_STEP
-    torque = jax.lax.select(np.abs(new_ang_momentum) < 0.04, force.torque(), np.zeros(3))
-    torque = np.clip(torque, -rw_force_clamp, rw_force_clamp)
+    # Clip before the momentum cutoff: checking the raw command times the time step can refuse
+    # a command while the wheel still has room.
+    torque = np.clip(force.torque(), -rw_force_clamp, rw_force_clamp)
+    new_ang_momentum = ang_momentum + torque * SIM_TIME_STEP
+    torque = jax.lax.select(np.abs(new_ang_momentum) < 0.04, torque, np.zeros(3))
     return (el.SpatialForce(torque=torque), ang_momentum + torque * SIM_TIME_STEP)
 
 
