@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::Block;
-use super::format::{Kind, Labels, Reader, Schema, Tick};
+use elodin_witness::{BatchSchema, Kind, Labels, Reader, Schema, Tick};
 
 /// Where two witnesses first differ. `left` and `right` are the differing byte of each, when both
 /// kept that tick's exact bytes.
@@ -168,9 +168,7 @@ pub fn schema_difference(left: &Schema, right: &Schema) -> String {
         return format!("the batches are {:?} and {:?}", names(left), names(right));
     }
     for (l, r) in left.batches.iter().zip(&right.batches) {
-        let fields = |b: &super::format::BatchSchema| {
-            b.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>()
-        };
+        let fields = |b: &BatchSchema| b.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
         if fields(l) != fields(r) {
             return format!(
                 "batch {:?} has fields {:?} and {:?}",

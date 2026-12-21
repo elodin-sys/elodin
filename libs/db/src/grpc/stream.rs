@@ -671,6 +671,8 @@ async fn run_live_message(
     let waiter = log.waiter();
     let mut next = log.timestamps().len().saturating_sub(1);
     loop {
+        // Subscribe before draining so an append made during the drain wakes it.
+        let wait = waiter.wait();
         // A truncated log rewinds the index; re-prime with its latest
         // surviving message just like the initial subscribe.
         let len = log.timestamps().len();
@@ -689,7 +691,7 @@ async fn run_live_message(
             next += 1;
         }
         tokio::select! {
-            _ = waiter.wait() => {}
+            _ = wait => {}
             _ = tx.closed() => return,
         }
     }
@@ -1155,7 +1157,7 @@ mod tests {
         log.push(Timestamp(11), b"second").unwrap();
         assert_eq!(rx.recv().await.unwrap().unwrap().payload, b"second");
         // A rollover truncation rewinds the log; the next append re-primes.
-        log.truncate();
+        log.truncate().unwrap();
         log.push(Timestamp(12), b"fresh").unwrap();
         assert_eq!(rx.recv().await.unwrap().unwrap().payload, b"fresh");
         task.abort();

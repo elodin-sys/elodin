@@ -15,7 +15,9 @@ fn main() {
     match env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("linux") => println!("cargo::rustc-cdylib-link-arg=-Wl,-soname,libelodin_model.so"),
         Ok("macos") => {
-            println!("cargo::rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libelodin_model.dylib")
+            println!("cargo::rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libelodin_model.dylib");
+            // Rust's libc links libiconv, which nothing here calls; under Nix it is a store path.
+            println!("cargo::rustc-cdylib-link-arg=-Wl,-dead_strip_dylibs");
         }
         _ => {}
     }

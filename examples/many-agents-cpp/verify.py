@@ -109,7 +109,7 @@ def elodin(name: str, controller: Path) -> dict:
 
 
 def cpp(name: str, *options: str) -> Path:
-    """Runs the C++ host with a raw witness; returns the witness path."""
+    """Runs the C++ host with a raw witness under the baseline's schema; returns its path."""
     witness = args.out / f"{name}.witness"
     command = [
         str(args.bin / "many_agents_cpp"),
@@ -119,6 +119,8 @@ def cpp(name: str, *options: str) -> Path:
         "0",
         "--witness",
         str(witness),
+        "--witness-schema",
+        str(SCHEMA),
         "--witness-raw",
         "--receipt",
         str(args.out / f"{name}.json"),
@@ -181,6 +183,8 @@ def series(path: Path, stage: str, name: str, width: int) -> np.ndarray:
 print(f"many-agents, lockstep, {args.agents} agents, {args.ticks} ticks, 8 workers")
 baseline_receipt = elodin("elodin", CONTROLLER)
 baseline = Path(baseline_receipt["path"])
+SCHEMA = args.out / "witness-schema.json"
+SCHEMA.write_text(json.dumps(determinism.inspect(baseline)["header"]["schema"], indent=2) + "\n")
 
 fsw = elodin("elodin-cpp-fsw", args.bin / "many_agents_fsw")
 check(

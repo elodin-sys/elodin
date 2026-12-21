@@ -40,7 +40,7 @@ use impeller::types::{ComponentId, OwnedPacket};
 use impeller::types::{Msg, Timestamp};
 use impeller_bevy::{
     ComponentMetadataRegistry, ComponentPathRegistry, ComponentSchemaRegistry, ComponentValueMap,
-    ConnectionAddr, EntityMap, MsgRequestIdHandlers, PacketHandlerInput, PacketHandlers,
+    ConnectionAddr, EntityMap, MsgRequestIdHandlers, NewConnectionHandlers, PacketHandlerInput,
     PacketIdHandlers, RequestIdHandlers,
 };
 use impeller_wkt::{CurrentTimestamp, NewConnection, Object3D, WorldPos};
@@ -54,14 +54,13 @@ use plugins::navigation_gizmo::NavigationGizmoPlugin;
 use plugins::render_layer_alloc;
 use plugins::view_cube::{ViewCubeConfig, ViewCubePlugin};
 use ui::{
-    UI_ORDER_BASE,
     colors::{ColorExt, get_scheme},
     create_egui_context,
     inspector::viewport::{
         retry_viewport_eql_compile, set_viewport_pos, sync_viewport_focus_pick_targets,
     },
     plot::{CollectedGraphData, gpu::LineHandle},
-    tiles,
+    tiles, ui_camera,
     utils::FriendlyEpoch,
 };
 
@@ -74,6 +73,7 @@ pub struct Coordinate(pub Option<GeoFrame>);
 
 /// `navigator.gpu` is not a usable adapter. Brave defines the property and
 /// still returns null from `requestAdapter()`, and wgpu then refuses WebGL.
+/// Linux Chrome does the same until Vulkan is enabled.
 #[cfg(target_arch = "wasm32")]
 static WASM_WEBGPU_ADAPTER: AtomicBool = AtomicBool::new(false);
 
@@ -85,12 +85,26 @@ static WASM_WEBGPU_ADAPTER: AtomicBool = AtomicBool::new(false);
 pub async fn prepare_wasm_graphics() {
     let available = wgpu::util::is_browser_webgpu_supported().await;
     WASM_WEBGPU_ADAPTER.store(available, Ordering::Relaxed);
-    let message: &str = if available {
-        "elodin-web: graphics backends WebGPU | WebGL"
+    let message = wasm_graphics_probe_message(available, browser_defines_navigator_gpu());
+    if available {
+        web_sys::console::log_1(&message.into());
     } else {
-        "elodin-web: no WebGPU adapter; graphics backend WebGL"
+        web_sys::console::warn_1(&message.into());
+    }
+}
+
+/// `navigator.gpu` exists. A null `requestAdapter()` is a different failure
+/// from a browser that never defined the property.
+#[cfg(target_arch = "wasm32")]
+fn browser_defines_navigator_gpu() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
     };
-    web_sys::console::log_1(&message.into());
+    let navigator = window.navigator();
+    let key = wasm_bindgen::JsValue::from_str("gpu");
+    js_sys::Reflect::get(navigator.as_ref(), &key)
+        .ok()
+        .is_some_and(|gpu| !gpu.is_undefined() && !gpu.is_null())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -104,6 +118,27 @@ pub(crate) fn wasm_render_backends(webgpu_adapter: bool) -> wgpu::Backends {
         wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL
     } else {
         wgpu::Backends::GL
+    }
+}
+
+/// Console line for the wasm graphics probe.
+///
+/// `navigator_gpu` is whether the browser defined `navigator.gpu`. Linux Chrome
+/// and Brave define it and still return null from `requestAdapter()` until
+/// Vulkan and ANGLE share one device.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+pub(crate) fn wasm_graphics_probe_message(
+    adapter_available: bool,
+    navigator_gpu: bool,
+) -> &'static str {
+    if adapter_available {
+        "elodin-web: graphics backends WebGPU | WebGL"
+    } else if navigator_gpu {
+        "elodin-web: navigator.gpu is present but requestAdapter() returned null; graphics backend WebGL. \
+         Linux Chrome and Brave need Vulkan, Default ANGLE Vulkan, and Vulkan from ANGLE \
+         (--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE). Thruster particles require WebGPU."
+    } else {
+        "elodin-web: no navigator.gpu; graphics backend WebGL. Thruster particles require WebGPU."
     }
 }
 
@@ -150,6 +185,22 @@ mod wasm_backend_tests {
     fn missing_adapter_is_webgl_only() {
         assert_eq!(wasm_render_backends(false), wgpu::Backends::GL);
     }
+
+    #[test]
+    fn probe_message_names_the_linux_null_adapter_case() {
+        use super::wasm_graphics_probe_message;
+
+        assert_eq!(
+            wasm_graphics_probe_message(true, true),
+            "elodin-web: graphics backends WebGPU | WebGL"
+        );
+        let null_adapter = wasm_graphics_probe_message(false, true);
+        assert!(null_adapter.contains("requestAdapter() returned null"));
+        assert!(null_adapter.contains("Vulkan,DefaultANGLEVulkan,VulkanFromANGLE"));
+        let missing = wasm_graphics_probe_message(false, false);
+        assert!(missing.contains("no navigator.gpu"));
+        assert!(!missing.contains("requestAdapter()"));
+    }
 }
 
 mod embedded_lfs;
@@ -182,16 +233,82 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod stream_filter {
     use std::collections::HashSet;
+    use std::time::Duration;
 
     use bevy::prelude::*;
     use impeller::types::{ComponentId, IntoLenPacket};
     use impeller_bevy::{
         ComponentFilteredStream, ConnectionStatus, CurrentStreamId, PacketTx, SeriesFetchPriority,
-        ThreadConnectionStatus,
+        SinkBackpressure, ThreadConnectionStatus,
     };
     use impeller_wkt::SetStreamFilter;
+    use web_time::Instant;
 
     use crate::sensor_camera::SensorCameraConfigs;
+
+    /// Adaptive live-stream frequency ladder used when per-frame sink ingest
+    /// saturates on slow GPUs or faster-than-real-time simulations. Full-resolution
+    /// plot history continues to backfill on demand via `GetTimeSeries`.
+    const ADAPTIVE_FREQUENCIES: &[Option<u64>] = &[None, Some(120), Some(60), Some(30), Some(15)];
+    const STEP_DOWN_SATURATED_FRAMES: u32 = 3;
+    const STEP_DOWN_COOLDOWN: Duration = Duration::from_millis(500);
+    const STEP_UP_CLEAR_DURATION: Duration = Duration::from_secs(15);
+
+    #[derive(Default)]
+    pub(crate) struct AdaptiveStreamRate {
+        stream: Option<StreamKey>,
+        level: usize,
+        saturated_streak: u32,
+        last_saturated_at: Option<Instant>,
+        last_step_down_at: Option<Instant>,
+    }
+
+    impl AdaptiveStreamRate {
+        fn disconnect(&mut self) {
+            self.stream = None;
+            self.level = 0;
+            self.saturated_streak = 0;
+            self.last_saturated_at = None;
+            self.last_step_down_at = None;
+        }
+
+        fn update(&mut self, stream: StreamKey, saturated: bool, now: Instant) -> Option<u64> {
+            if self.stream != Some(stream) {
+                self.stream = Some(stream);
+                self.level = 0;
+                self.saturated_streak = 0;
+                self.last_saturated_at = None;
+                self.last_step_down_at = None;
+            }
+            if saturated {
+                self.last_saturated_at = Some(now);
+                let in_cooldown = self
+                    .last_step_down_at
+                    .is_some_and(|t| now.duration_since(t) < STEP_DOWN_COOLDOWN);
+                if !in_cooldown {
+                    self.saturated_streak = self.saturated_streak.saturating_add(1);
+                    if self.saturated_streak >= STEP_DOWN_SATURATED_FRAMES
+                        && self.level + 1 < ADAPTIVE_FREQUENCIES.len()
+                    {
+                        self.level += 1;
+                        self.saturated_streak = 0;
+                        self.last_step_down_at = Some(now);
+                    }
+                }
+            } else {
+                self.saturated_streak = 0;
+                if self.level > 0
+                    && self
+                        .last_saturated_at
+                        .is_some_and(|t| now.duration_since(t) >= STEP_UP_CLEAR_DURATION)
+                {
+                    self.level -= 1;
+                    self.last_saturated_at = (self.level > 0).then_some(now);
+                }
+            }
+            ADAPTIVE_FREQUENCIES[self.level]
+        }
+    }
 
     /// How often a component-filtered real-time stream should emit.
     #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -289,13 +406,16 @@ mod stream_filter {
         packet_tx: Option<Res<PacketTx>>,
         connection: Option<Res<ThreadConnectionStatus>>,
         configs: Option<Res<SensorCameraConfigs>>,
+        backpressure: Option<Res<SinkBackpressure>>,
         rate: Res<StreamFilterRate>,
         mut sent: Local<SentStreamFilter>,
+        mut adaptive: Local<AdaptiveStreamRate>,
     ) {
         let (Some(filtered_stream), Some(stream_id), Some(packet_tx), Some(connection)) =
             (filtered_stream, stream_id, packet_tx, connection)
         else {
             sent.disconnect();
+            adaptive.disconnect();
             return;
         };
         // Older DBs ignore an empty filter or persist the message as telemetry.
@@ -303,11 +423,19 @@ mod stream_filter {
             || connection.status() != ConnectionStatus::Success
         {
             sent.disconnect();
+            adaptive.disconnect();
             return;
         }
 
         let stream = (filtered_stream.connection, stream_id.0);
-        let frequency = rate.frequency(configs.as_deref());
+        let frequency = match *rate {
+            StreamFilterRate::FullResolution => adaptive.update(
+                stream,
+                backpressure.is_some_and(|bp| bp.saturated),
+                Instant::now(),
+            ),
+            StreamFilterRate::CameraMaxFps => rate.frequency(configs.as_deref()),
+        };
         if !sent.needs_update(stream, &priority.high, frequency) {
             return;
         }
@@ -434,6 +562,58 @@ mod stream_filter {
             assert!(run_sync(Some(false), ConnectionStatus::Success).is_empty());
             assert!(run_sync(None, ConnectionStatus::Success).is_empty());
             assert!(run_sync(Some(true), ConnectionStatus::Connecting).is_empty());
+        }
+
+        #[test]
+        fn adaptive_stream_rate_steps_down_on_saturation_and_recovers_with_hysteresis() {
+            let mut adaptive = AdaptiveStreamRate::default();
+            let t0 = Instant::now();
+
+            // Transient spikes below the threshold stay at full resolution.
+            assert_eq!(adaptive.update((1, 7), true, t0), None);
+            assert_eq!(adaptive.update((1, 7), true, t0), None);
+            assert_eq!(adaptive.update((1, 7), false, t0), None);
+
+            // Sustained saturation steps down the frequency ladder with cooldown between
+            // rungs (preventing backlog drain from cascading down multiple rungs at once)
+            // and clamps at 15 Hz.
+            let mut now = t0;
+            for expected in [Some(120), Some(60), Some(30), Some(15), Some(15)] {
+                let mut freq = None;
+                for _ in 0..STEP_DOWN_SATURATED_FRAMES {
+                    freq = adaptive.update((1, 7), true, now);
+                }
+                assert_eq!(freq, expected);
+                // Saturation within the cooldown window must not step down another rung.
+                for _ in 0..STEP_DOWN_SATURATED_FRAMES {
+                    assert_eq!(
+                        adaptive.update((1, 7), true, now + Duration::from_millis(100)),
+                        expected
+                    );
+                }
+                now += STEP_DOWN_COOLDOWN;
+            }
+
+            // Clearing briefly does not immediately step back up.
+            assert_eq!(
+                adaptive.update((1, 7), false, now + Duration::from_secs(2)),
+                Some(15)
+            );
+            // Sustained clean draining steps back up one rung at a time.
+            assert_eq!(
+                adaptive.update((1, 7), false, now + STEP_UP_CLEAR_DURATION),
+                Some(30)
+            );
+            assert_eq!(
+                adaptive.update((1, 7), false, now + STEP_UP_CLEAR_DURATION * 2),
+                Some(60)
+            );
+
+            // A new connection resets immediately to full resolution.
+            assert_eq!(
+                adaptive.update((2, 7), false, now + STEP_UP_CLEAR_DURATION * 2),
+                None
+            );
         }
     }
 }
@@ -673,7 +853,7 @@ impl Plugin for EditorPlugin {
             })
             .add_plugins(plugins::gpu_info::GpuInfoPlugin);
         #[cfg(target_arch = "wasm32")]
-        app.add_plugins(plugins::wasm_shadows::plugin);
+        app.add_plugins(plugins::wasm_shaders::plugin);
         // After DefaultPlugins so the render app exists for the external-texture upload.
         #[cfg(target_family = "wasm")]
         app.add_plugins(webcodecs_video::bevy::WebcodecsVideoPlugin)
@@ -737,6 +917,8 @@ impl Plugin for EditorPlugin {
         app.add_plugins(plugins::cinematic_earth::CinematicEarthPlugin);
         #[cfg(not(target_family = "wasm"))]
         app.add_plugins(plugins::screenshot::EnvScreenshotPlugin);
+        #[cfg(target_family = "wasm")]
+        app.add_plugins(plugins::web_screenshot::WebScreenshotPlugin);
         #[cfg(not(target_family = "wasm"))]
         app.add_plugins(plugins::fps_log::EnvFpsLogPlugin);
         app.add_plugins(ui::UiPlugin)
@@ -770,8 +952,8 @@ impl Plugin for EditorPlugin {
                 PreUpdate,
                 (
                     clamp_current_time,
-                    advance_playback.run_if(plugins::cesium::playback_ready),
-                    follow_latest.run_if(plugins::cesium::playback_ready),
+                    advance_playback,
+                    follow_latest,
                     // Update selection after playback advances to keep line_3d and object_3d in sync.
                     set_selected_range,
                     impeller_bevy::apply_cached_data,
@@ -866,8 +1048,6 @@ impl Plugin for EditorPlugin {
             .add_plugins(bevy_mat3_material::Mat3MaterialPlugin)
             .add_plugins(rim_glow_material::RimGlowMaterialPlugin)
             .add_plugins(object_3d::Object3DPlugin);
-        #[cfg(not(target_family = "wasm"))]
-        app.add_plugins(plugins::world_mesh::EditorWorldMeshPlugin);
         app.add_plugins(GeoFramePlugin {
             apply_transforms: false,
             ..default()
@@ -886,6 +1066,12 @@ impl Plugin for EditorPlugin {
             sensor_camera::update_sensor_camera_frustum_source_transforms.after(PositionSync),
         )
         .add_systems(Update, sensor_camera::patch_sensor_view_dims)
+        .add_systems(
+            Update,
+            ui::video_asset::attach_video_assets
+                .after(sensor_camera::patch_sensor_view_dims)
+                .before(ui::video_stream::connect_streams),
+        )
         .add_systems(Update, throttle_for_sensor_cameras);
 
         app.insert_resource(stream_filter::StreamFilterRate::FullResolution)
@@ -1187,10 +1373,7 @@ fn spawn_ui_cam(mut commands: Commands, mut query: Query<Entity, With<PrimaryWin
 
     commands.entity(primary_window_ent).insert((
         Camera2d,
-        Camera {
-            order: UI_ORDER_BASE,
-            ..Default::default()
-        },
+        ui_camera(),
         RenderTarget::Window(WindowRef::Entity(primary_window_ent)),
         egui_context,
     ));
@@ -1902,13 +2085,16 @@ pub fn sync_object_3d(
     }
 }
 
-pub fn setup_clear_state(mut packet_handlers: ResMut<PacketHandlers>, mut commands: Commands) {
+pub fn setup_clear_state(
+    mut new_connection_handlers: ResMut<NewConnectionHandlers>,
+    mut commands: Commands,
+) {
     // Timestamp reset must run before clear_state mutates SeriesStoreSession.addr,
     // so soft/hard is decided against the pre-reconnect session identity.
     let sys = commands.register_system(reset_timestamps_on_new_connection);
-    packet_handlers.0.push(sys);
+    new_connection_handlers.0.push(sys);
     let sys = commands.register_system(clear_state_new_connection);
-    packet_handlers.0.push(sys);
+    new_connection_handlers.0.push(sys);
 }
 
 /// Tracks which DB the SeriesStore currently mirrors (addr + recording start).
@@ -2113,6 +2299,8 @@ struct SeriesStoreReconnect<'w> {
     connection_addr: Option<Res<'w, ConnectionAddr>>,
     msg_handlers: ResMut<'w, MsgRequestIdHandlers>,
     req_handlers: ResMut<'w, RequestIdHandlers>,
+    req_queue: Option<ResMut<'w, impeller_bevy::RequestQueue>>,
+    msg_queue: Option<ResMut<'w, impeller_bevy::MsgRequestQueue>>,
     packet_id_handlers: ResMut<'w, PacketIdHandlers>,
     telemetry_cache: ResMut<'w, impeller_bevy::TelemetryCache>,
     backfill_state: ResMut<'w, impeller_bevy::BackfillState>,
@@ -2155,6 +2343,12 @@ pub(crate) fn sync_series_store_session_from_db_config(
         &mut series.packet_id_handlers,
         &mut series.visible_prefetch,
     );
+    if let Some(queue) = series.req_queue.as_mut() {
+        queue.cancel(&mut editor_ui.commands);
+    }
+    if let Some(queue) = series.msg_queue.as_mut() {
+        queue.cancel(&mut editor_ui.commands);
+    }
     hard_clear_series_store(
         &mut series.telemetry_cache,
         &mut series.backfill_state,
@@ -2196,6 +2390,12 @@ fn clear_state_new_connection(
         &mut series.packet_id_handlers,
         &mut series.visible_prefetch,
     );
+    if let Some(queue) = series.req_queue.as_mut() {
+        queue.cancel(&mut editor_ui.commands);
+    }
+    if let Some(queue) = series.msg_queue.as_mut() {
+        queue.cancel(&mut editor_ui.commands);
+    }
 
     let addr = series.connection_addr.as_ref().map(|a| a.socket);
     let soft = series_store_soft_reconnect(&series.session, addr);
@@ -2394,6 +2594,14 @@ fn resolve_time_range_anchors(
         playhead_capped
     } else {
         full_latest
+    };
+    // At the first sample, a playhead-relative half-open window would be
+    // empty. Include that one timestamp so a rewind replaces the previous
+    // display and fetch ranges, even while playback is paused.
+    let selected_latest = if selected_latest == earliest && earliest < db_latest {
+        Timestamp(earliest.0 + 1)
+    } else {
+        selected_latest
     };
     let selected = behavior.calculate_selected_range(earliest, selected_latest);
     (full_range, selected)
@@ -2762,6 +2970,23 @@ mod time_range_tests {
         let selected = selected.expect("valid last_5s window");
         assert_eq!(selected.start, earliest);
         assert_eq!(selected.end, playhead);
+    }
+
+    #[test]
+    fn rewind_to_first_sample_selects_a_nonempty_window() {
+        let first = timestamp_secs(100);
+        let last = timestamp_secs(200);
+        for (behavior, replay) in [
+            (TimeRangeBehavior::LAST_30S, false),
+            (TimeRangeBehavior::LAST_30S, true),
+            (TimeRangeBehavior::FULL, true),
+        ] {
+            let (_, selected) = resolve_time_range_anchors(first, last, first, behavior, replay);
+            assert_eq!(selected, Ok(first..Timestamp(first.0 + 1)));
+        }
+        let (_, full) =
+            resolve_time_range_anchors(first, last, first, TimeRangeBehavior::FULL, false);
+        assert_eq!(full, Ok(first..last));
     }
 
     #[test]

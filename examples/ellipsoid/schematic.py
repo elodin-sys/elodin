@@ -46,7 +46,7 @@ def build(
                     pos="(0,0,0,1, 2,2,1.5)",
                     look_at="(0,0,0,0, 0,0,0)",
                 ),
-                ui.sensor_view(
+                ui.video_stream(
                     "drone.scene_cam",
                     name="Sensor Camera",
                 ),

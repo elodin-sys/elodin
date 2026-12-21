@@ -48,7 +48,7 @@ flowchart TB
 - `pre_commit` hooks (blue) are the **pre-commit style**. They get an [`el.WorldStepContext`](/reference/python-api/#class-elodin-worldstepcontext) and work on the world's arrays before the commit.
 - "Read outside writes" copies into the world what a bridge or a database client wrote to the database since the last tick, such as commands in `external_control` components.
 
-In both styles, a command written at tick N is recorded at tick N and used by the systems at tick N+1. The [run receipt](/reference/python-api/#run-receipts) times each phase: `pre_step`, `copy_db_to_world`, `world_run`, `pre_commit`, `commit`, and `post_step`.
+In both styles, a command written at tick N is recorded at tick N and used by the systems at tick N+1. When `telemetry_rate` is set below `simulation_rate`, the Systems phase batches `simulation_rate / telemetry_rate` physics ticks and the callbacks and commit run once per telemetry frame (`pre_step` receives the frame's first tick; `pre_commit` and `post_step` receive its last tick). The [run receipt](/reference/python-api/#run-receipts) times each phase: `pre_step`, `copy_db_to_world`, `world_run`, `pre_commit`, `commit`, and `post_step`.
 
 ## Post-step style
 
@@ -223,7 +223,7 @@ Most of the native hook's 325 µs is spent waiting for the 24 controllers to rep
 | **Lockstep:** the simulation waits for each reply | Repeatable and fast: campaigns and CI (falcon9) | Repeatable and watchable, with people or tools attached (betaflight-sitl, many-agents) |
 | **Free-running:** each side keeps its own clock | Rarely useful: the flight software sees time jump | Flight software or hardware that keeps its own clock (aleph-ardupilot) |
 
-**Feed sensors, not truth.** Model sensors in systems, with their noise, bias, rate, and delay, and send the flight software those values. For cameras, a [sensor camera](https://github.com/elodin-sys/elodin/tree/main/examples/sensor-camera) renders frames into the database as messages. Read a frame by the time it was captured: `ctx.read_at(frames, t, "exact")` in a hook, or `ctx.read_msg(name, timestamp=t)` in `post_step`. To model the camera's delay, read the frame from `latency` microseconds before the current tick.
+**Feed sensors, not truth.** Model sensors in systems, with their noise, bias, rate, and delay, and send the flight software those values. For cameras, a [sensor camera](https://github.com/elodin-sys/elodin/tree/main/examples/sensor-camera) renders frames into the database as messages. Read a frame by the time it was captured: `ctx.read_at(frames, t, "exact")` in a hook, or `ctx.read_msg(name, timestamp=t)` in `post_step`. To model the camera's delay, read the frame from `latency` microseconds before the current tick. `ctx.read_video_at(name, timestamp)` reads either kind of frame: an MP4 imported with `elodin-db import-video` (`format="rgba"` is decoded pixels and `format="annexb"` is the H.264 access unit), or a sensor-camera message when `format` matches the stored bytes. `ctx.read_at` on `world.prepare_video_history(name)` reads the imported MP4 from a `pre_commit` hook.
 
 **Scale out.** The same SITL runs headless under [`elodin monte-carlo`](/reference/elodin-cli#elodin-monte-carlo), with one simulation and flight software stack per worker.
 

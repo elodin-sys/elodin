@@ -71,7 +71,8 @@ This builds `libs/elodin-model` around the model and lays out a CMake package:
 ```text
 ElodinModel/
   ElodinModelConfig.cmake
-  include/elodin_model.h, elodin_model.hpp, elodin_step_hook.h
+  include/elodin_model.h, elodin_model.hpp, elodin_step_hook.h,
+          elodin_witness.h, elodin_witness.hpp
   lib/libelodin_model.so   (libelodin_model.dylib on macOS)
   lib/libelodin_model.a
   schema.json, state.bin, step.o, step.stablehlo.mlir

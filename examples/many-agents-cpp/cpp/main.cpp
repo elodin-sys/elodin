@@ -6,18 +6,18 @@
 //   3. record what changed;
 //   4. wait for the next tick when paced.
 //
-// With --witness it records the same deterministic witness Elodin records for the `lockstep`
-// mode of examples/many-agents, so `elodin determinism compare` checks the two runs byte for byte.
+// Given the schema of a witness Elodin recorded for the `lockstep` mode of examples/many-agents,
+// --witness records the same witness, so `elodin determinism compare` checks the two runs byte
+// for byte.
 #include "elodin_model.hpp"
+#include "elodin_witness.hpp"
 #include "exchange.hpp"
 #include "pacing.hpp"
 #include "protocol.hpp"
-#include "witness.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -37,6 +37,7 @@ struct Options {
     uint16_t port_base = 13000;
     long timeout_ms = 250;
     std::string witness;
+    std::string witness_schema;
     bool witness_raw = false;
     std::string csv;
     std::string receipt;
@@ -57,6 +58,7 @@ const char* USAGE = R"(usage: many_agents_cpp [options]
   --timeout-ms N        how long to wait for the flight software (250)
   --workers N           threads of the simulation step; 0 for the exported count (0)
   --witness PATH        record the run's deterministic witness
+  --witness-schema PATH the schema to record it under, from `elodin determinism inspect --schema`
   --witness-raw         keep every tick's exact bytes in the witness
   --csv PATH            write each agent's position, velocity and command at every tick
   --receipt PATH        write the run's timings as JSON
@@ -100,6 +102,8 @@ Options parse(int argc, char** argv)
             options.workers = integer();
         else if (flag == "--witness")
             options.witness = value;
+        else if (flag == "--witness-schema")
+            options.witness_schema = value;
         else if (flag == "--csv")
             options.csv = value;
         else if (flag == "--receipt")
@@ -116,6 +120,10 @@ Options parse(int argc, char** argv)
             std::fprintf(stderr, "unknown option %s\n%s", flag.c_str(), USAGE);
             std::exit(2);
         }
+    }
+    if (options.witness.empty() != options.witness_schema.empty()) {
+        std::fprintf(stderr, "--witness and --witness-schema go together\n%s", USAGE);
+        std::exit(2);
     }
     return options;
 }
@@ -193,7 +201,7 @@ std::vector<uint8_t> gather_flags(const std::vector<uint8_t>& flags, const std::
 }
 
 template <typename T>
-void add(witness::Writer& writer, const std::vector<T>& values)
+void add(elodin::WitnessWriter& writer, const std::vector<T>& values)
 {
     writer.add(values.data(), values.size() * sizeof(T));
 }
@@ -216,62 +224,19 @@ int run(const Options& options)
         return Column { width, simulation.read<double>(component) };
     };
 
-    // The rows of each batch Elodin's example witnesses: `exchange` has a row per agent with the
-    // object it follows, `objects` a row per object.
-    std::vector<size_t> agent_rows, observed_rows, object_rows;
-    for (size_t agent = 0; agent < agents; ++agent) {
-        agent_rows.push_back(agent);
+    // The object each agent follows, its row of the `exchange` batch's object fields.
+    std::vector<size_t> observed_rows;
+    for (size_t agent = 0; agent < agents; ++agent)
         observed_rows.push_back(agent % objects);
-    }
-    for (size_t object = 0; object < objects; ++object)
-        object_rows.push_back(object);
 
-    std::unique_ptr<witness::Writer> witness;
+    std::optional<elodin::WitnessWriter> witness;
     if (!options.witness.empty()) {
-        std::map<uint64_t, std::string> names;
-        auto entities = [&](size_t component, const std::vector<size_t>& rows) {
-            std::vector<uint64_t> ids;
-            for (size_t row : rows) {
-                ids.push_back(model.entity_id(component, row));
-                names[ids.back()] = model.entity_name(component, row);
-            }
-            return ids;
-        };
-        auto field = [&](const char* name, size_t component, uint64_t width, bool write,
-                         const std::vector<size_t>& rows) {
-            return witness::Field { name, name, { width }, width * 8, write, entities(component, rows) };
-        };
-        std::vector<witness::Batch> batches = {
-            { "exchange",
-                {
-                    field("position", c.position, 3, false, agent_rows),
-                    field("velocity", c.velocity, 3, false, agent_rows),
-                    field("sensor_frame", c.sensor_frame, 16, false, agent_rows),
-                    field("diagnostic_bank", c.diagnostic_bank, 32, false, agent_rows),
-                    field("object_position", c.object_position, 3, false, observed_rows),
-                    field("object_velocity", c.object_velocity, 3, false, observed_rows),
-                    field("object_signal", c.object_signal, 16, false, observed_rows),
-                    field("command", c.command, 3, true, agent_rows),
-                } },
-            { "objects",
-                {
-                    field("object_position", c.object_position, 3, false, object_rows),
-                    field("object_velocity", c.object_velocity, 3, false, object_rows),
-                    field("object_signal", c.object_signal, 16, false, object_rows),
-                } },
-        };
-        std::vector<witness::Channel> channels = {
-            { "controller.ingress", 0, protocol::STATE_SIZE, false },
-            { "controller.response", 0, protocol::RESPONSE_SIZE, false },
-            { "controller.reply", 0, protocol::COMMAND_SIZE, true },
-        };
         // The exchange stands in for the example's native hook, under its name, so Elodin can
         // replay it from this witness; the second hook writes nothing until the last tick.
-        std::vector<witness::Hook> hooks = {
-            { "many_agent_step", "exchange", { { 0, agents } } },
-            { "finish_step", "", {} },
-        };
-        witness = std::make_unique<witness::Writer>(options.witness, batches, channels, hooks, names,
+        const std::string labels = R"({"build":"many_agents_cpp","start_timestamp":0,"hooks":[)"
+                                   R"({"name":"many_agent_step","batch":"exchange","partitions":[[0,)"
+            + std::to_string(agents) + R"(]]},{"name":"finish_step","batch":null,"partitions":[]}]})";
+        witness = elodin::WitnessWriter::from_schema_file(options.witness, options.witness_schema, labels,
             options.witness_raw);
     }
 

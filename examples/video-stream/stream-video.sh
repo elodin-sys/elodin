@@ -5,13 +5,15 @@
 # 1. Waits for Elodin DB to be ready
 # 2. Runs a GStreamer pipeline to stream H.264 video to Elodin DB
 #
-# Requires `nix develop` or `nix develop .#run` (elodinsink, x264enc, gst-launch).
+# Requires `nix develop` + `just install` (or `just install elodinsink`), or
+# `nix develop .#run` (elodinsink, x264enc, gst-launch).
 
 set -e
 
 if ! command -v gst-inspect-1.0 >/dev/null 2>&1 || ! gst-inspect-1.0 elodinsink >/dev/null 2>&1; then
     echo "ERROR: GStreamer element elodinsink is not available." >&2
-    echo "Run from \`nix develop\` or \`nix develop .#run\` — those shells set GST_PLUGIN_PATH." >&2
+    echo "In \`nix develop\`, run \`just install\` (or \`just install elodinsink\`)." >&2
+    echo "Or run from \`nix develop .#run\`, which includes the packaged plugin." >&2
     exit 1
 fi
 

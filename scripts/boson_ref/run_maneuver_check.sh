@@ -2,7 +2,7 @@
 # LWIR maneuver visual check: mountains -> sky -> loop -> ground return.
 # Run from the repo root inside `nix develop`:
 #   scripts/boson_ref/run_maneuver_check.sh
-# Env: SKIP_BUILD=1 reuses target/release/elodin; ELODIN_LWIR_MANEUVER_OUT
+# Env: SKIP_BUILD=1 reuses the release elodin; ELODIN_LWIR_MANEUVER_OUT
 # overrides the output directory (default /tmp/lwir-maneuver).
 set -euo pipefail
 
@@ -20,7 +20,7 @@ LOG="$OUT/run.log"
 ELODIN_LWIR_MANEUVER_OUT="$OUT" \
 ELODIN_DB_PATH="$OUT/db" \
 RUST_LOG=elodin_editor=info,wgpu=error \
-  ./target/release/elodin run scripts/boson_ref/lwir_maneuver_sim.py 2>&1 | tee "$LOG"
+  "${CARGO_TARGET_DIR:-target}/release/elodin" run scripts/boson_ref/lwir_maneuver_sim.py 2>&1 | tee "$LOG"
 
 echo
 echo "captures + report: $OUT"

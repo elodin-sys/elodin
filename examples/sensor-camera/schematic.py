@@ -28,8 +28,8 @@ def build(*, ball_radius: float = BALL_RADIUS) -> ui.Schematic:
                 show_frustums=True,
             ),
             ui.vsplit(
-                ui.sensor_view("cam_ball_a.scene_cam", name="RGB Camera (Cyan Ball)"),
-                ui.sensor_view("cam_ball_b.thermal_cam", name="Thermal (Magenta Ball)"),
+                ui.video_stream("cam_ball_a.scene_cam", name="RGB Camera (Cyan Ball)"),
+                ui.video_stream("cam_ball_b.thermal_cam", name="Thermal (Magenta Ball)"),
             ),
         ),
         *(

@@ -225,6 +225,30 @@ def step(ns, ctx, tick):
     ns["_sitl_post_step"](tick, ctx)
 
 
+def test_packet_clock_continues_from_warmup_into_simulation():
+    ns, ctx = callback_namespace()
+    bridge = ns["bridge"][0]
+    bridge.start = Mock()
+    ns["bridge"][0] = None
+    buf = MemoryBuffer()
+    buf.timestamp = 0.0
+    ns.update(
+        BetaflightSyncBridge=lambda timeout_ms: bridge,
+        SensorDataBuffer=lambda: buf,
+        MAX_RC_CHANNELS=MAX_RC_CHANNELS,
+        RCPacket=RCPacket,
+        time=SimpleNamespace(sleep=Mock(), time=time.time),
+    )
+    step(ns, ctx, 0)
+    ctx.fail_read = True
+    step(ns, ctx, 1)
+    dt = ns["config"].dt
+    for index, (fdm, rc, _) in enumerate(bridge.exchanges):
+        assert fdm == pytest.approx(index * dt)
+        assert rc == fdm
+    assert ns["state"][0].sim_time == dt
+
+
 @pytest.mark.parametrize("rate", [60, 100, 120])
 def test_held_ticks_skip_guidance_inputs_and_progress_but_not_io_or_hold_grade(rate):
     ns, ctx = callback_namespace(rate)

@@ -165,9 +165,11 @@ metadata = json.loads(
     ).stdout
 )
 packages = {package["id"]: package for package in metadata["packages"]}
-revision = command_output("git", "rev-parse", "HEAD")
-if revision != "unknown" and command_output("git", "status", "--porcelain"):
-    revision += "-dirty"
+revision = os.environ.get("ELODIN_REVISION")
+if not revision:
+    revision = command_output("git", "rev-parse", "HEAD")
+    if revision != "unknown" and command_output("git", "status", "--porcelain"):
+        revision += "-dirty"
 package_build = {
     "backend": args.backend,
     "compiled_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
@@ -231,7 +233,13 @@ shutil.rmtree(args.package, ignore_errors=True)
 (args.package / "lib").mkdir()
 shutil.copy2(shared, args.package / "lib" / shared.name)
 shutil.copy2(static, args.package / "lib" / static.name)
-for header in ("elodin_model.h", "elodin_model.hpp", "elodin_step_hook.h"):
+for header in (
+    "elodin_model.h",
+    "elodin_model.hpp",
+    "elodin_step_hook.h",
+    "elodin_witness.h",
+    "elodin_witness.hpp",
+):
     shutil.copy2(CRATE / "include" / header, args.package / "include")
 shutil.copy2(CRATE / "ElodinModelConfig.cmake", args.package)
 for name in model_manifest["files"]:
@@ -258,7 +266,11 @@ runtime_packages = sorted(
 )
 licenses = args.package / "licenses"
 licenses.mkdir()
-shutil.copy2(CRATE.parents[1] / "LICENSE", licenses / "Elodin-Apache-2.0.txt")
+for source_name, package_name in (
+    ("LICENSE-APACHE2", "Elodin-Apache-2.0.txt"),
+    ("LICENSE-MIT", "Elodin-MIT.txt"),
+):
+    shutil.copy2(CRATE.parents[1] / source_name, licenses / package_name)
 sbom_packages = []
 for package in runtime_packages:
     copied = []

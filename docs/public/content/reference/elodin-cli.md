@@ -21,6 +21,7 @@ This document contains the help content for the Elodin command-line programs.
 * [`elodin`↴](#elodin)
 * [`elodin login`↴](#elodin-login)
 * [`elodin upload`↴](#elodin-upload)
+* [`elodin runs`↴](#elodin-runs)
 * [`elodin editor`↴](#elodin-editor)
 * [`elodin run`↴](#elodin-run)
 * [`elodin monte-carlo`↴](#elodin-monte-carlo)
@@ -33,13 +34,14 @@ This document contains the help content for the Elodin command-line programs.
 * [`elodin-db merge`↴](#elodin-db-merge)
 * [`elodin-db prune`↴](#elodin-db-prune)
 * [`elodin-db compact`↴](#elodin-db-compact)
-* [`elodin-db truncate`↴](#elodin-db-truncate)
 * [`elodin-db time-align`↴](#elodin-db-time-align)
+* [`elodin-db time-shift`↴](#elodin-db-time-shift)
 * [`elodin-db drop`↴](#elodin-db-drop)
 * [`elodin-db info`↴](#elodin-db-info)
 * [`elodin-db query`↴](#elodin-db-query)
 * [`elodin-db export`↴](#elodin-db-export)
 * [`elodin-db export-videos`↴](#elodin-db-export-videos)
+* [`elodin-db import-video`↴](#elodin-db-import-video)
 
 ---
 
@@ -55,6 +57,7 @@ This document contains the help content for the Elodin command-line programs.
 * `determinism` — Compare deterministic witnesses and replay pre_commit hooks from them
 * `login` — Log in to Elodin Cloud through your browser
 * `upload` — Upload a stopped TelemetryDB directory, compacting transmitted logs
+* `runs` — List, inspect, and rename Elodin Cloud runs
 
 ###### **Options**
 
@@ -80,31 +83,75 @@ to inspect your identity and `elodin logout` to end that issuer's session.
 
 ## `elodin upload`
 
-**Usage:** `elodin upload <DB_PATH> [--project <NAME_OR_UUID>] [--json] [--timeout <SECONDS>]`
+**Usage:** `elodin upload <DB_PATH> [--project <NAME_OR_UUID>] [--name <NAME>] [--json] [--timeout <SECONDS>] [--fps <FPS>]`
 
-Only TelemetryDB directories containing `db_state` are supported. Stop the writer
-and keep it stopped until upload finishes. The command automatically sends only
-committed log bytes, excluding sparse preallocation. It does not modify the source database or infer
-simulation/flight provenance from its contents. Symlinks, special files, and
-nonportable paths are rejected.
+Upload a TelemetryDB directory containing `db_state`. Stop its writer and keep it
+stopped until the command finishes.
+
+Recorded video is uploaded as MP4. Each recorded sensor camera and each H.264
+message log, such as one from `elodinsink`, becomes `assets/videos/<name>.mp4`
+and a frame-index component `<name>`, as `elodin-db import-video` writes. Each
+retained frame keeps its recorded timestamp, so `video_stream` panels play it at
+the same time. `--fps` is a hard maximum for uploaded video and defaults to 24.
+Video already at or below the cap is copied or remuxed without re-encoding. Raw
+RGBA and gray8 frames are encoded to H.264, which is lossy, and the uploaded
+`db_state` lists those cameras as `format: "h264"`. Imported H.264 assets over
+the cap are replaced at the same asset key. The MP4s are written to a temporary
+directory. Upload preparation fails instead of keeping an uncapped or corrupt
+recognized video.
 
 ```bash
-elodin login
-elodin projects create demo
-elodin upload dbs/ball
-elodin upload dbs/ball --project demo --json
+elodin upload dbs/ball --project demo
+elodin upload dbs/ball --project demo --name "Ball flight 14" --json
 ```
 
-One available project is selected automatically; multiple projects prompt for a
-destination. In scripts, specify `--project` or `ELODIN_PROJECT`. Files stream
-with a manifest of sizes and SHA-256 digests. Success means the server has published
-the run, not merely accepted the upload. `--json` prints the final ticket/run status
-to stdout, with progress on stderr. Publication failures return a nonzero exit code.
+- **Project:** use a name or UUID with `--project` or `ELODIN_PROJECT`. A single
+  available project is selected automatically; otherwise the CLI prompts. Specify
+  the project explicitly in scripts.
+- **Name:** defaults to the directory name (`dbs/ball` → `ball`). `--name` overrides
+  both this default and embedded recording metadata.
+- **Output:** success means the run is published. `--json` writes the final status
+  to stdout; progress goes to stderr. Publication failures return a nonzero exit code.
+- **Resume:** rerun the same snapshot after interruption. `--restart` starts a new
+  upload. After a successful upload, the next invocation also starts a new one.
+  Retries replace the pending name with the current choice; recovery preserves
+  renames and clears made after publication.
+- **Timeout:** `--timeout` limits the publication wait, not transmission. A timed-out
+  upload may still publish; the error includes its ticket and status URL.
 
-`--timeout` bounds the publication wait (default 300 seconds), not transmission.
-On timeout the accepted upload may still publish; the error includes its ticket
-and status URL. Each invocation starts a new upload intent; chunk resumption and
-automatic transmission retries are not supported.
+**Name rules**
+
+- Surrounding whitespace is trimmed. Names allow up to 256 Unicode characters and no control characters.
+- Names must be unique within a project, with case-sensitive comparison.
+- Blank, invalid, or conflicting upload names publish as unnamed. Upload still
+  succeeds, without falling back to embedded metadata. Check the saved name with `elodin runs get`.
+
+Uploads preserve source files and metadata, sending only committed log bytes and
+excluding sparse preallocation. File sizes and SHA-256 checksums are verified.
+Symlinks, special files, and nonportable paths are rejected; simulation/flight provenance is not inferred.
+
+## `elodin runs`
+
+```bash
+elodin runs list --project demo
+elodin runs get "Drop test 14" --project demo --json
+elodin runs rename "Drop test 14" "Drop test 14 corrected" --project demo
+elodin runs rename "Drop test 14 corrected" --clear --project demo
+```
+
+- **Select a run:** `get` and `rename` accept a UUID or an exact, case-sensitive
+  saved name within the selected project. Project selection works as for upload.
+- **ID precedence:** UUID-shaped inputs always mean IDs, for projects and runs.
+  Use the actual ID from `list` for unnamed runs or names that look like UUIDs.
+- **Read:** `list` shows names and IDs, labeling unnamed runs `(unnamed)`. `get`
+  also shows original metadata and uploader details. All commands support `--json`.
+- **Rename:** requires effective member or admin access to the project and follows
+  the name rules above. Invalid edits fail; conflicts return `409 run_name_conflict`.
+  Errors leave the saved name unchanged.
+- **Clear:** use `--clear` without a new name to save a null name. After a rename,
+  use the new name or the unchanged ID. Missing names fail without changing a run.
+
+Edits change only the display name, preserving the run ID, storage, and original metadata.
 
 ## `elodin editor`
 
@@ -130,6 +177,10 @@ Launch the Elodin editor (default)
 
   Default value: `[::]:2240`
 
+* `--read-only` — Open an existing database directory read-only and reject
+  client writes. Time-series files are mapped read-only. Asset ingest and HTTP
+  asset uploads are disabled. Requires a database directory.
+
 * `--schematic <PATH>` — Open this schematic after connecting. Accepts a
   `.kdl` file or a Python script that defines `build() -> elodin.ui.Schematic`.
   Relative paths are resolved from the current directory, then from a
@@ -144,6 +195,7 @@ Launch the Elodin editor (default)
 elodin editor dbs/apollo --replay
 elodin editor dbs/apollo --schematic schematics/review.kdl
 elodin editor dbs/apollo --schematic assets/schematics/main.py
+elodin editor --read-only dbs/apollo
 ```
 
 ###### **Environment**
@@ -172,6 +224,9 @@ Run an Elodin simulation in headless mode (not available on Windows)
 
 * `--addr <ADDR>` — Address to use when launching a Python simulation or
   serving a database directory. Default: `[::]:2240`.
+
+* `--read-only` — Serve an existing database directory read-only. Same rules as
+  `elodin editor --read-only`.
 
 For campaigns, use `elodin monte-carlo run` (below).
 
@@ -487,11 +542,13 @@ python examples/drone/main.py bench --ticks 1000 --profile
 * `compact` — Truncate preallocated (sparse) database files to their real size
 * `truncate` — Clear all data from a database, preserving schemas
 * `time-align` — Align component timestamps to a target timestamp
+* `time-shift` — Add one timestamp offset to every selected component
 * `drop` — Drop (delete) components from a database
 * `info` — Display information about a database
 * `query` — Run an EQL or SQL query and print results (table, CSV, parquet, or arrow-ipc)
 * `export` — Export database contents to parquet, arrow-ipc, or csv files
-* `export-videos` — Export video message logs to MP4 files
+* `export-videos` — Export video message logs and imported video assets to MP4 files
+* `import-video` — Import an H.264 MP4 as an asset and a frame-index time series
 
 
 ## `elodin-db run`
@@ -514,7 +571,7 @@ Run the Elodin database server
 
   Default value: `info`
 
-* `--start-timestamp <TIMESTAMP>` — Start timestamp in microseconds
+* `--start-timestamp <TIMESTAMP>` — Absolute timestamp since the Unix epoch, for example `1764547200s` or `1764547200000000us` (`µs` is the same as `us`, and `ms` and `ns` are accepted). A bare number is microseconds.
 
 * `--config <PATH>` — Path to a Lua configuration file to run on startup
 
@@ -754,48 +811,6 @@ elodin-db compact ./my-database
 ```
 
 
-## `elodin-db truncate`
-
-Clear all data from a database while preserving component schemas and metadata. This effectively resets the database to an empty state, ready for fresh data collection.
-
-**Usage:** `elodin-db truncate [OPTIONS] <PATH>`
-
-###### **Arguments**
-
-* `<PATH>` — Path to the database directory
-
-###### **Options**
-
-* `--dry-run` — Show what would be truncated without modifying the database
-
-* `-y`, `--yes` — Skip the confirmation prompt
-
-###### **What is Preserved**
-
-When truncating a database, the following are preserved:
-- Component schemas (data type definitions)
-- Component metadata (names, IDs)
-- Message log metadata
-
-###### **What is Removed**
-
-- All time-series data entries
-- All message log entries
-
-###### **Example**
-
-```bash
-# Preview what would be truncated
-elodin-db truncate --dry-run ./my-database
-
-# Truncate all data (requires confirmation)
-elodin-db truncate ./my-database
-
-# Truncate without confirmation prompt
-elodin-db truncate -y ./my-database
-```
-
-
 ## `elodin-db time-align`
 
 Align component timestamps to a target timestamp. This is useful when a database contains components that were recorded at the same real-world moment but have different timestamp offsets.
@@ -847,6 +862,47 @@ elodin-db time-align --timestamp 0.0 --component "rocket.velocity" -y ./my-datab
 
 # Align all components to start at t=10.5 seconds
 elodin-db time-align --timestamp 10.5 --all -y ./my-database
+```
+
+
+## `elodin-db time-shift`
+
+Add one timestamp offset to every selected component. Unlike `time-align`, every component moves by the same delta, so the spacing between a vehicle's channels stays put.
+
+Stop the database before running this command. Sample bytes, message logs, and `time.start_timestamp` are not modified.
+
+**Usage:** `elodin-db time-shift [OPTIONS] --offset <DURATION> <PATH>`
+
+###### **Arguments**
+
+* `<PATH>` — Path to the database directory
+
+###### **Options**
+
+* `--offset <DURATION>` — Offset added to every selected timestamp (required). Units are `s`, `ms`, `us`/`µs`, and `ns`. A bare number is microseconds. Negative values are allowed. Pass microseconds (`-310454165us`) when the value must not be rounded through a floating-point seconds count
+
+* `--pattern <GLOB>` — `*`/`?` glob matched against component names (for example `vehicle_19.*`)
+
+* `--component <NAME>` — Exact component name
+
+* `--all` — Shift every component that has samples
+
+* `--dry-run` — Show each component's old and new first and last timestamps, and its sample count, without modifying the database
+
+* `-y`, `--yes` — Skip the confirmation prompt
+
+###### **Component Selection**
+
+Specify exactly one of `--pattern`, `--component`, or `--all`. Empty indexes are skipped. A timestamp that would overflow `i64` fails the command and leaves the database unchanged.
+
+###### **Example**
+
+```bash
+# Preview moving every vehicle_19 channel, including its video, by the same delta
+elodin-db time-shift --offset -310454165us --pattern 'vehicle_19.*' --dry-run ./telemetry
+
+# Apply that shift
+elodin-db time-shift --offset -310454165us --pattern 'vehicle_19.*' -y ./telemetry
 ```
 
 
@@ -1077,12 +1133,12 @@ The export runs in parallel across components and is dramatically faster than th
 
 - Every component becomes a JSON channel (`drone.world_pos` → `/drone/world_pos`) with fields named after the component's `element_names`; dotted names nest (`e.r` → `.e.r`).
 - Pose components (`*.world_pos`, 7 elements) additionally publish `foxglove.FrameTransforms` on `/tf` (`world` → entity), driving the Foxglove 3D panel.
-- Schematic `object_3d` meshes/GLBs (including literal-pose entities), `line_3d` trajectories (decimated, pixel-width scale-invariant lines), constant `vector_arrow`s, and `world_mesh "globe"` (swapped to `earth.glb` on the Earth frame) become `foxglove.SceneUpdate` entities — **one topic per entity** (`/scene/<entity-id>`), because Foxglove backfills only the latest message per topic when a 3D panel (re)mounts. Data-driven `vector_arrow`s (≤30 Hz) publish one topic each (`/scene_dynamic/<name>`). Multiple `object_3d` on the same entity get unique ids (`{frame}-model`, `{frame}-model-2`, …). Literal poses compose with GLB `translate`/`rotate`.
+- Schematic `object_3d` meshes/GLBs (including literal-pose entities), `line_3d` trajectories (decimated, pixel-width scale-invariant lines), and constant `vector_arrow`s become `foxglove.SceneUpdate` entities — **one topic per entity** (`/scene/<entity-id>`), because Foxglove backfills only the latest message per topic when a 3D panel (re)mounts. Data-driven `vector_arrow`s (≤30 Hz) publish one topic each (`/scene_dynamic/<name>`). Multiple `object_3d` on the same entity get unique ids (`{frame}-model`, `{frame}-model-2`, …). Literal poses compose with GLB `translate`/`rotate`.
 - Viewport `near`/`far` are honored in the 3D panel `cameraState`; `far` is clamped to ≥4× the camera distance (derived from the viewport `pos` offset, including `translate_world(x,y,z)`-style method chains). Each 3D panel follows its own `look_at`/`pos` subject and subscribes to every scene topic.
 - A schematic `coordinate lat=… lon=… alt=…` node emits static world→`NED`/`ENU` anchor transforms and re-parents entities whose `object_3d` declares `frame="NED"`/`"ENU"` under them.
 - Message logs export as `foxglove.CompressedVideo` (native H.264 and sensor-camera RGBA re-encoded via openh264 when the `video-export` feature is on), `foxglove.RawImage` (sensor cameras without video-export), `foxglove.Log` (LogEntry streams → Log/`RosOut` panel), or base64 JSON (other).
 - Schematic KDL files and referenced GLB assets travel along as MCAP attachments; DB and component metadata as MCAP metadata records (including `elodin.time_offset_us` when timestamps are rebased).
-- The generated layout mirrors the Elodin schematic: tabs/splits map to Foxglove tabs/splits, `graph` EQL expressions expand to Plot panel series, `viewport` becomes a 3D panel following the vehicle, `component_monitor` becomes Raw Messages, `log_stream` becomes a Log panel. SQL `query_plot`, icons, thrusters, bloom/hdr, and non-globe `world_mesh` regions are skipped with a console note.
+- The generated layout mirrors the Elodin schematic: tabs/splits map to Foxglove tabs/splits, `graph` EQL expressions expand to Plot panel series, `viewport` becomes a 3D panel following the vehicle, `component_monitor` becomes Raw Messages, `log_stream` becomes a Log panel. SQL `query_plot`, icons, thrusters, and bloom/hdr are skipped with a console note.
 
 ```bash
 # Export and open locally (drag into app.foxglove.dev or the desktop app)
@@ -1217,9 +1273,17 @@ Video is stored in Elodin DB as **message logs**: each frame is a timestamped bi
 
 - **GStreamer + elodinsink**: A GStreamer pipeline (e.g. `videotestsrc` → `x264enc` → `h264parse` → `elodinsink`) sends H.264 frames over TCP to the database. The `elodinsink` plugin uses a configurable message name (e.g. `test-video`) that becomes the log name. See the Video Streaming Example in the repository (`examples/video-stream/`) for a full setup.
 - **Sensor cameras**: `world.sensor_camera(...)` registers camera metadata and the headless render server writes raw RGBA frames into the database. `export-videos` detects these streams from `sensor_cameras` metadata and encodes them during export.
-- **Schematic**: A `video_stream "name"` entry in the schematic ties a video tile in the Elodin Editor to that message name; the same name is used when exporting with `export-videos`.
+- **Recorded files**: [`elodin-db import-video`](#elodin-db-import-video) copies an H.264 MP4 into `assets/videos/` and writes a frame-index time series at a chosen time.
+- **Schematic**: A `video_stream "name"` entry in the schematic ties a video tile in the Elodin Editor to that name, whichever of these wrote it; the same name is used when exporting with `export-videos`.
 
 For H.264 streams, resolution and frame rate are read from the SPS in the first keyframe and no re-encoding is done. For `sensor_camera` streams, resolution and frame rate come from the camera metadata and raw RGBA frames are encoded during export. Output files use fast-start layout for web and player compatibility.
+
+The output directory also contains `video-timestamps.json`. Its
+`ElodinVideoTimestampManifestV1` records the exact database timestamp of every
+frame actually written to each MP4 (`frame_timestamps_us`), together with the
+source frame count and any skipped leading, malformed, or missing frames. This
+sidecar is the authoritative way to preserve absolute database time because MP4
+playback timestamps are normalized to the beginning of each exported file.
 
 ###### **Example**
 
@@ -1232,4 +1296,62 @@ elodin-db export-videos ./my-database -o ./videos --pattern "test-*"
 
 # Use a specific default FPS when SPS has no timing info
 elodin-db export-videos ./my-database -o ./videos --fps 60
+```
+
+
+## `elodin-db import-video`
+
+Copy an MP4 into the database and write a frame-index time series, so a `video_stream` panel with the same name plays it in sync with the recording. The file lands at `assets/videos/<name>.mp4`. Component `<name>` stores one `i64` sample index per frame, at that frame's display time, and a final `-1` at the end of the last frame. Its `video.asset` metadata is the asset key. The editor reads the file's `moov` box and the samples near the playhead over HTTP `Range`.
+
+Import while the database is stopped.
+
+**Usage:** `elodin-db import-video [OPTIONS] <PATH> <VIDEO>`
+
+###### **Arguments**
+
+* `<PATH>` — Path to the database directory
+* `<VIDEO>` — MP4 or MOV file with an H.264 video track
+
+###### **Options**
+
+* `--fps <FPS>` — Re-encode the video at this frame rate before importing. This also converts it to importable H.264 without B-frames.
+* `--reencode` — Re-encode the video as importable H.264 without changing frame timestamps, including a variable frame rate. An odd width or height is padded to the next even size.
+* `--name <NAME>` — Component name for the video, and the name the panel uses. Defaults to the file name without its extension. Must be a single path segment.
+* `--offset <DURATION>` — Time from the database's playback start to the first frame, for example `5s`, `1500ms`, or `5000000us` (`µs` is the same as `us`, and `ns` is nanoseconds). A bare number is microseconds and prints a warning. The playback start is the recorded start time, or the first sample when none was recorded. Default: `0`.
+* `--start-timestamp <TIMESTAMP>` — Absolute timestamp of the first frame since the Unix epoch, for example `1764547200s` or `1764547200000000us` (`µs` is the same as `us`, and `ms` and `ns` are accepted). A bare number is microseconds, for example a value copied with the editor TIME field's **µs** button. Conflicts with `--offset`.
+
+Later frames keep their spacing from the imported file, so frame `i` lands at the first frame's timestamp plus its presentation time. The stored value is the sample index, not the frame bytes. Without `--fps` or `--reencode`, the source file is copied unchanged.
+
+###### **Requirements**
+
+- Without `--fps` or `--reencode`, the video must be H.264, non-fragmented, and stored in display order (no B-frames). A fragmented file is rejected with:
+
+  ```bash
+  ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4
+  ```
+
+  Any other rejected file includes:
+
+  ```bash
+  ffmpeg -i in.mp4 -fps_mode vfr -enc_time_base 1/1000000 -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -c:v libx264 -bf 0 -g 30 -pix_fmt yuv420p -an out.mp4
+  ```
+
+  Keyframes a second or two apart (`-g` frames) keep scrubbing in the editor responsive. The file's own keyframe table is what the editor seeks with.
+- The name must not belong to a sensor camera that records raw frames, and the component must not already exist. One clip per name.
+- The file is checked before a missing database is created or the asset is copied. If a later step fails, the import removes what it wrote (a database it created, the asset, the component), so the same command can be retried.
+
+###### **Example**
+
+```bash
+# First frame 5 s after the recording starts
+elodin-db import-video ./flight-db flight.mp4 --name drone.fpv --offset 5s
+
+# First frame at an absolute timestamp copied from the editor
+elodin-db import-video ./flight-db flight.mp4 --name drone.fpv --start-timestamp 1764547200s
+
+# Convert to 16 fps and import
+elodin-db import-video ./flight-db flight.mov --name drone.fpv --fps 16
+
+# Normalize the codec and container while preserving each frame's timestamp
+elodin-db import-video ./flight-db flight.mov --name drone.fpv --reencode
 ```

@@ -1,4 +1,11 @@
-use std::{ops::Range, path::Path, sync::Arc, sync::RwLock};
+use std::{
+    ops::Range,
+    path::Path,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use impeller::types::Timestamp;
 use stellarator::sync::WaitQueue;
@@ -14,6 +21,7 @@ pub struct TimeSeries {
     index: AppendLog<Timestamp>,
     data: AppendLog<u64>,
     data_waker: Arc<WaitQueue>,
+    write_gen: Arc<AtomicU64>,
     watchers: Watchers,
 }
 
@@ -34,21 +42,40 @@ impl TimeSeries {
             index,
             data,
             data_waker: data_waker.clone(),
+            write_gen: Arc::new(AtomicU64::new(0)),
             watchers: Watchers::default(),
         };
         Ok(time_series)
     }
 
     pub fn open(path: impl AsRef<Path>, name: String) -> Result<Self, Error> {
+        Self::open_inner(path, name, false)
+    }
+
+    pub fn open_read_only(path: impl AsRef<Path>, name: String) -> Result<Self, Error> {
+        Self::open_inner(path, name, true)
+    }
+
+    fn open_inner(path: impl AsRef<Path>, name: String, read_only: bool) -> Result<Self, Error> {
         let path = path.as_ref();
-        let index = AppendLog::open(path.join("index"))?;
-        let data = AppendLog::open(path.join("data"))?;
+        let (index, data) = if read_only {
+            (
+                AppendLog::open_read_only(path.join("index"))?,
+                AppendLog::open_read_only(path.join("data"))?,
+            )
+        } else {
+            (
+                AppendLog::open(path.join("index"))?,
+                AppendLog::open(path.join("data"))?,
+            )
+        };
         let data_waker = Arc::new(WaitQueue::new());
         let time_series = Self {
             name: Arc::new(RwLock::new(name)),
             index,
             data,
             data_waker: data_waker.clone(),
+            write_gen: Arc::new(AtomicU64::new(0)),
             watchers: Watchers::default(),
         };
         Ok(time_series)
@@ -74,7 +101,7 @@ impl TimeSeries {
         self.index.set_extra(ts);
     }
 
-    fn timestamps(&self) -> &[Timestamp] {
+    pub(crate) fn timestamps(&self) -> &[Timestamp] {
         <[Timestamp]>::ref_from_bytes(self.index.get(..).expect("couldn't get full range"))
             .expect("mmep unaligned")
     }
@@ -168,6 +195,28 @@ impl TimeSeries {
         self.data_waker.clone()
     }
 
+    /// Monotonic write generation, bumped on every append.
+    pub(crate) fn cursor(&self) -> u64 {
+        self.write_gen.load(Ordering::Acquire)
+    }
+
+    /// Waits for a sample appended after `seen` and returns the newest; bursts
+    /// coalesce to it. Subscribes before checking `write_gen`, so an append made
+    /// between two calls (for instance while sending the previous packet) is
+    /// never missed.
+    pub(crate) async fn next_latest(&self, seen: &mut u64) -> (&Timestamp, &[u8]) {
+        loop {
+            let _ = self.data_waker.wait_for(|| self.cursor() != *seen).await;
+            // Read the cursor before reading `latest()` so an append landing
+            // concurrently with `latest()` cannot be skipped.
+            let generation = self.cursor();
+            *seen = generation;
+            if let Some(latest) = self.latest() {
+                return latest;
+            }
+        }
+    }
+
     pub fn latest(&self) -> Option<(&Timestamp, &[u8])> {
         if self.index.is_empty() {
             return None;
@@ -201,15 +250,6 @@ impl TimeSeries {
         if let Ok(mut guard) = self.name.write() {
             *guard = name;
         }
-    }
-
-    /// Truncate the time series, clearing all data while preserving the schema.
-    ///
-    /// This resets both the index and data append logs, effectively removing
-    /// all stored time-series data without deallocating the underlying files.
-    pub fn truncate(&self) {
-        self.index.truncate();
-        self.data.truncate();
     }
 
     /// Marks `slot` of `cursor` on every append, until the cursor is dropped.
@@ -256,6 +296,7 @@ impl TimeSeries {
         // always write index last so we get consistent reads
         self.index.write(&timestamp.to_le_bytes())?;
 
+        self.write_gen.fetch_add(1, Ordering::Release);
         self.watchers.mark(writer);
         self.data_waker.wake_all();
         Ok(())

@@ -18,7 +18,7 @@ Python](@/reference/migration/kdl-to-python.md).
 
 ## Glossary
 
-- Top-level nodes: `coordinate`, `terrain`, `theme`, `timeline`, `telemetry_mode`, `skybox`, `environment`, `panel` variants, `object_3d`, `line_3d`, `point_trails`, `vector_arrow`, `world_mesh`, `window`.
+- Top-level nodes: `coordinate`, `terrain`, `theme`, `timeline`, `telemetry_mode`, `skybox`, `environment`, `panel` variants, `object_3d`, `line_3d`, `point_trails`, `vector_arrow`, `window`.
 - EQL: expressions are evaluated in the runtime EQL context. Vector-like fields expect 3 components; `world_pos` is a 7-component array (quat + position).
 - Colors: `color r g b [a]` or named (`black`, `white`, `blue`, `red`, `orange`, `yellow`, `yalk`, `pink`, `cyan`, `gray`, `green`, `mint`, `turquoise`, `slate`, `pumpkin`, `yolk`, `peach`, `reddish`, `hyperblue`); alpha optional. Colors can be inline or in `color`/`colour` child nodes. Defaults to white when omitted unless noted.
 - Booleans: KDL booleans are `#true`/`#false`. A bare `True` is a *string*, not a boolean — most flags silently fall back to their default if given one. Viewport flags (`hdr`, `show_grid`, `active`, ...) leniently accept `True`/`"true"` (case-insensitive), but prefer the `#` forms everywhere.
@@ -27,7 +27,7 @@ Python](@/reference/migration/kdl-to-python.md).
 ### coordinate
 - Optional top-level node that sets the global coordinate frame for the schematic.
 - `frame`: `"ENU"` (default), `"NED"`, or `"ECEF"`.
-- Elements (`viewport`, `object_3d`, `line_3d`, `point_trails`, `vector_arrow`, `world_mesh`) that don't specify their own `frame` attribute inherit this global frame.
+- Elements (`viewport`, `object_3d`, `line_3d`, `point_trails`, `vector_arrow`) that don't specify their own `frame` attribute inherit this global frame.
 - Example: `coordinate frame="NED"` sets the entire schematic to use North-East-Down coordinates.
 
 ### terrain
@@ -93,7 +93,7 @@ Python](@/reference/migration/kdl-to-python.md).
     - `city_lights`: `density` (scale, default `0.05`; 1.5M at 100%), `size` (screen pixels, default `1.0`), `height` (metres above the ellipsoid, default `0`, clamped `0…100000`), `brightness` (scale, default `0.05`). The house look keeps these minimal and lets the night map plus bloom carry the night side.
     - `airglow`: `density` (scale, default `0.55`; 520k green + 340k red at 100%), `size` (scale, default `1.05`), `brightness` (scale, default `1.45`).
     - `night_map`: `brightness` (scale on the globe's emissive night texture, default `0.05`, clamped `0…4`). This is the continuous sheet under the city-light particles — `0` leaves only particles.
-  - Supersedes the `atmosphere` child — the built-in Earth owns its own atmosphere (raymarched, surface radius tracked from the camera's latitude). Remove `atmosphere` when enabling `earth` (it is ignored with a warning). Remove any `object_3d` Earth GLB and `world_mesh "globe"` too; the built-in globe replaces them.
+  - Supersedes the `atmosphere` child — the built-in Earth owns its own atmosphere (raymarched, surface radius tracked from the camera's latitude). Remove `atmosphere` when enabling `earth` (it is ignored with a warning). Remove any `object_3d` Earth GLB too; the built-in globe replaces it.
   - Implementation note: the atmosphere is parented to the rotated Earth root, so its local rotation cancels the parent's rotation. This keeps Bevy's atmosphere frame globally unrotated and its limb concentric with the globe.
   - Native editor builds only (the embedded Earth assets and GPU particles are excluded from wasm).
 - Example (lunar scene):
@@ -151,8 +151,7 @@ The playhead's UTC timestamp aims the sun. Pin it with `sun direction="(x, y, z)
 - `query_plot`: `name` (required pane title), `query` (required), `refresh_interval` in ms (default 1000), `auto_refresh` (default false), `color` (default white), `type` (`eql` default, or `sql`), `mode` (`timeseries` default, or `xy` for numeric X-axis labels), `x_label` (optional X-axis label for XY mode), `y_label` (optional Y-axis label).
 - `data_overview`: `name` (optional pane title).
 - `schematic_tree`: `name` (optional pane title). (Hierarchy/Inspector sidebars are implicit and not serialized.)
-- `sensor_view`: positional `camera_name` (required; the full sensor camera name in `"entity.camera"` format, e.g., `"drone.scene_cam"`), `name` (optional display label). Displays raw RGBA frames from a sensor camera registered via `world.sensor_camera()`. Frames are rendered continuously by the headless render server at the camera's configured `fps` and pushed to the DB; the panel reads them by timestamp. Unlike `video_stream` (which decodes H.264), `sensor_view` displays raw pixel data directly — no codec involved. Sensor cameras registered with `create_frustum=True` are also available as frustum sources in 3D viewports with `show_frustums=#true`, including coverage and 2D projection overlays. Ellipsoid debug objects are hidden from sensor cameras by default; pass `show_ellipsoids=True` to `world.sensor_camera()` to render them. With `world.sensor_camera(render_local=True)`, the pane instead renders the replayed scene directly in the editor, including WebGL browsers. Particles appear on desktop and WebGPU. It shares the schematic environment and records no video; the atmosphere remains on the primary cinematic viewport.
-- `video_stream`: positional `msg_name` (required; the message name matching the `elodinsink` `msg-name` property), `name` (optional display label; defaults to `"Video Stream <msg_name>"`). Displays an H.264 video stream received by Elodin DB. The video source can be a GStreamer pipeline using `elodinsink`, an OBS Studio SRT stream via a receiver pipeline, or any source that sends H.264 NAL units to Elodin DB. See the [OBS Studio Integration](#obs-studio-integration) section below.
+- `video_stream`: positional `msg_name` (required; the name the video is stored under in Elodin DB), `name` (optional display label; defaults to `"Video Stream <msg_name>"`). Plays the video stored under `msg_name` whatever wrote it, so one schematic serves a simulation, a bench test, and a flight. When a sensor camera registered via `world.sensor_camera()` has that full `"entity.camera"` name (e.g. `"drone.scene_cam"`), the panel shows the frames the headless render server renders at the camera's `fps`, its tab carries the camera's frustum color, and the inspector shows the camera. Otherwise, a component of that name whose metadata `video.asset` names an MP4 under `assets/` is played from that file: the component is a frame index, and the editor range-reads the samples near the playhead. Otherwise the panel decodes H.264 written by a GStreamer pipeline ending in `elodinsink` (its `msg-name` property), an OBS Studio SRT stream via a receiver pipeline, or `rtsp-streamer`; see the [OBS Studio Integration](#obs-studio-integration) section below. `elodin-db import-video` writes the asset and the frame index. Sensor cameras registered with `create_frustum=True` are also available as frustum sources in 3D viewports with `show_frustums=#true`, including coverage and 2D projection overlays. Ellipsoid debug objects are hidden from sensor cameras by default; pass `show_ellipsoids=True` to `world.sensor_camera()` to render them. With `world.sensor_camera(render_local=True)`, the pane instead renders the replayed scene directly in the editor, including WebGL browsers. Particles appear on desktop and WebGPU. It shares the schematic environment and records no video; the atmosphere remains on the primary cinematic viewport. `sensor_view` is accepted as an alias.
 - `dashboard`: layout node (Bevy UI style). Key properties: `name` (optional), `display` (`flex` default, or `grid`/`block`/`none`), `box_sizing` (`border-box` default or `content-box`), `position_type` (`relative` default or `absolute`), `overflow` (per-axis; defaults visible), `overflow_clip_margin` (visual_box + margin, defaults content-box / 0), sizing (`left`/`right`/`top`/`bottom`/`width`/`height`/`min_*`/`max_*` accept `auto`, `px`, `%`, `vw`, `vh`, `vmin`, `vmax`; default `auto`), `aspect_ratio` (optional f32), alignment (`align_items`/`justify_items`/`align_self`/`justify_self`/`align_content`/`justify_content`, all default to `default` variants), flex (`flex_direction`, `flex_wrap`, `flex_grow` default 0, `flex_shrink` default 1, `flex_basis` default `auto`, `row_gap`/`column_gap` default `auto`), `children` (nested dashboard nodes), colors via `bg`/`background` child (default transparent), `text` (optional), `font_size` (default 16), `text_color` child (default white), spacing via `margin`/`padding`/`border` children with `left`/`right`/`top`/`bottom`.
 
 ### viewport bloom
@@ -182,7 +181,7 @@ viewport hdr=#true {
   - `glb`: `path` (required), `scale` (default 1.0), `translate` `(x,y,z)` (default 0s), `rotate` `(deg_x,deg_y,deg_z)` in degrees (default 0s). On DB record, local paths are stored as `db:…` and served over HTTP on replay; see [DB Asset Server](/reference/db-asset-server). Material overrides (both open-ended strengths, default 0.0 = use the GLB's own materials):
     - `emissivity`: brightens the surface — boosts the model's emissive by `4 × emissivity`, modulated by its base-color texture so the pattern still shows.
     - `glow` + `glow_color` (named color or tuple string, default white): view-dependent fresnel rim, in multiples of white — lights the silhouette so bloom can halo it. Only reads as a glow on an `hdr=#true` viewport; pair with [viewport bloom](#viewport-bloom) and keep `glow` above the bloom `threshold`.
-    - `animate` child nodes (optional, multiple): For rigged GLB models, animate specific joints/bones.
+    - `animate` child nodes (optional, multiple): Animate named GLB nodes, including joints/bones.
       - `joint`: required string; the exact name of the joint/bone in the GLB file.
       - `rotation_vector`: required EQL expression; must evaluate to a 3-element vector `(x, y, z)` where:
         - The vector direction is the rotation axis.
@@ -253,6 +252,10 @@ viewport hdr=#true {
   - `emission_rate`: particles per second at intensity `1.0`. For presets, defaults to `400.0`. For `.effect` files, omit it to use the spawn rate authored inside the file (recommended — the tuning already happened in the authoring tool); setting it overrides the authored rate.
   - `cutoff`: intensity threshold below which the emitter is hidden, default `0.02`.
   - `effect` child nodes (optional, repeated): additional **effect layers** rendered from the same emitter — `effect "<path>.effect"` with a positional path. All layers share the node's position/direction/intensity, so one thruster node replaces duplicate emitter declarations. The standard recipe for volumetric plumes is a velocity-stretched core (the `effect=` property) plus a camera-facing halo layer: stretched sprites foreshorten into a flat fan wherever their divergence points at the viewer, and the billboarded halo is what holds the plume's volume from every angle. `emission_rate` overrides and the `light` child apply to the primary effect only; layers always use the rates authored in their files.
+  - `thermal` child node (optional): gives the particles an apparent temperature in `lwir` sensor cameras, blended into the scene before camera AGC. `temperature_c` is required; `end_temperature_c` defaults to the start temperature and is reached linearly over each particle's normalized lifetime; `emissivity` defaults to `1.0`. Both temperatures must be finite and in `-100..=3000` °C, and emissivity must be finite and in `0..=1`. These are apparent-temperature inputs, not radiometric measurements; the 8-bit sensor output is a post-AGC display value, not a direct Celsius mapping. The profile applies to the primary effect and every stacked `effect` child. Declare separate thruster nodes at the same emitter when core, flame, and smoke need different profiles.
+    - LWIR cameras show only thrusters that have a `thermal` block; other plumes are invisible to them.
+    - Each layer with a thermal profile runs a second GPU particle simulation alongside the visible one.
+    - Particle textures mapped with `Modulate` must be greyscale for an accurate temperature: the texture color scales the encoded channels, so a tinted texture skews the result. Colored textures need a new texture mapping in the elodin-sys/bevy_hanabi fork, which is planned.
   - `light` child node (optional): a dynamic light at the nozzle whose luminous power tracks the same intensity signal as the particles. Additive plume particles emit no light of their own, so this is what illuminates the nozzle, vehicle structure, and ground. It is emitter-level configuration, deliberately **not** part of the `.effect` file (that is a pure bevy_hanabi asset) — the schema mirrors pyrotechnique's `LightConfig` so tuned values port 1:1.
     - `color`: required `(r, g, b)` linear RGB, 0-1 per channel.
     - `intensity`: required peak luminous power in **lumens** at intensity `1.0`. Illuminance at distance d is `lm / (4π d²)` lux; megalumens are normal for an engine that must read against a ~100 klx sun.
@@ -265,6 +268,7 @@ viewport hdr=#true {
 thruster name="DPS" effect="effects/apollo-lander/descent_plume.effect" body_frame=#true \
          position="(0, -1.9, 0)" direction="(0, -1, 0)" intensity="lander.main_thrust_viz[2]" {
     effect "effects/apollo-lander/descent_glow.effect"
+    thermal temperature_c=1800.0 end_temperature_c=1200.0 emissivity=0.95
     light color="(1.0, 0.95, 0.88)" intensity=3000000.0 range=40.0 offset=0.8 shadows=#true
 }
 ```
@@ -337,13 +341,6 @@ point_trails "payload.positions" start="payload.released" max_length=3
    label anchor, or absolutely by specifying a number in a string with an 'm'
    suffix, .e.g., "0.3m" for 0.3 meters from origin (default "0.1m").
 
-### world_mesh
-- Positional `region`: required terrain region identifier, e.g. `"death_valley"` or `"globe"`.
-- `lod_count`: optional LOD depth override.
-- `translate`: optional `(x,y,z)` offset in the selected coordinate frame, in meters.
-- `frame`: optional; `ENU`, `NED`, or `ECEF`. Specifies the coordinate frame for interpreting terrain axes and translation. Inherits from global `coordinate` if omitted.
-- `visible`: bool, default `#true`.
-
 ## Schema at a glance
 
 Legend: parentheses group alternatives; `|` means “or”; square brackets `[...]` are optional; curly braces `{...}` repeat; `*` is zero-or-more, `+` is one-or-more; angle brackets `<...>` mark positional args.
@@ -361,7 +358,6 @@ schematic =
   | line_3d
   | point_trails
   | vector_arrow
-  | world_mesh
   )*
 
 coordinate = "coordinate"
@@ -408,7 +404,6 @@ panel =
   | query_plot
   | data_overview
   | schematic_tree
-  | sensor_view
   | video_stream
   | dashboard
   | split
@@ -497,10 +492,7 @@ data_overview = "data_overview"
 schematic_tree = "schematic_tree"
                [name=string]
 
-sensor_view = "sensor_view" <camera_name>
-            [name=string]
-
-video_stream = "video_stream" <msg_name>
+video_stream = ("video_stream" | "sensor_view") <msg_name>
              [name=string]
 
 dashboard      = "dashboard" { dashboard_node }+
@@ -543,7 +535,12 @@ thruster = "thruster"
           [scale=float]
           [emission_rate=float]
           [cutoff=float]
-          { ("effect" string)* [light] }
+          { ("effect" string)* [thermal] [light] }
+
+thermal = "thermal"
+        temperature_c=float
+        [end_temperature_c=float]
+        [emissivity=float]
 
 light = "light"
       color=tuple3
@@ -590,13 +587,6 @@ vector_arrow = "vector_arrow"
              [show_name=bool]
              [arrow_thickness=float]
              [label_position=0..1]
-
-world_mesh = "world_mesh"
-           <region>
-           [lod_count=int]
-           [translate=(x,y,z)]
-           [frame=ENU|NED|ECEF]
-           [visible=bool]
 
 color = "color"
       ( r g b [a]
@@ -695,10 +685,10 @@ vector_arrow "rocket.velocity" origin="rocket.world_pos" scale=0.5 {
 
 In this example, all elements use the NED (North-East-Down) coordinate frame. The camera is positioned 10 meters East and looks at the origin. Individual elements can override the global frame with their own `frame` attribute.
 
-Sensor camera panel (from `world.sensor_camera(..., fps=...)`; frames render automatically):
+Sensor camera panel (from `world.sensor_camera(..., fps=...)`; frames render automatically). A flight recording that stores its camera's H.264 under the same name plays in the same panel:
 
 ```kdl
-sensor_view "drone.scene_cam" name="Forward Camera"
+video_stream "drone.scene_cam" name="Forward Camera"
 ```
 
 Viewport + sensor cameras side by side:
@@ -707,8 +697,8 @@ Viewport + sensor cameras side by side:
 hsplit {
     viewport name="3D View" show_grid=#true
     vsplit {
-        sensor_view "drone.scene_cam" name="RGB Camera"
-        sensor_view "drone.thermal_cam" name="Thermal"
+        video_stream "drone.scene_cam" name="RGB Camera"
+        video_stream "drone.thermal_cam" name="Thermal"
     }
 }
 ```
@@ -743,6 +733,38 @@ vector_arrow
   color 64 128 255
 }
 ```
+
+**Continuous rotation during playback**
+
+Each `animate` binding defaults to `interpolation="linear"`. The editor samples
+its F32/F64 inputs at the playhead **before** evaluating `rotation_vector` and
+constructing the quaternion. Record unwrapped degrees for spinning rotors so
+complete revolutions between samples are preserved. With samples 0° and 936°
+10 ms apart, the default joint is at 234° at 2.5 ms, including on backward seeks.
+
+Use `interpolation="step"` to hold recorded values instead:
+
+```kdl
+animate joint="Rotor" rotation_vector="(0, drone.phase[0], 0)" interpolation="step"
+```
+
+The Python equivalent is `ui.joint("Rotor", "(0, drone.phase[0], 0)",
+interpolation="step")`. KDL and Python use the same linear default. Existing
+schematics without the option now interpolate. **Wrapped-angle bindings must
+opt into step**: linear interpolation from +179° to −179° would pass through 0°.
+The Crazyflie and DB-client examples explicitly use step for their wrapped rotors.
+
+Interpolation is local to the binding: the same component can drive a smooth
+joint and a stepped joint while inspectors and raw plots retain recorded values.
+Matching floating-point shapes and a covered neighboring pair are required.
+Without a valid pair (including the live edge or a cache gap), the preceding
+recorded value is held; the editor does not extrapolate. Integer inputs hold their
+recorded values, even if the expression later casts them to floating point.
+
+For sparse telemetry, also include `"record_every_tick": "true"` in the metadata of
+the interpolated component when repeated values represent a stopped interval.
+The drone rotor phase does this so a later restart does not interpolate motion
+through an earlier stationary interval.
 
 Rigged GLB model with animated joints:
 

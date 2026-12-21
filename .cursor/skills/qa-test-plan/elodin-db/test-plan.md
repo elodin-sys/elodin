@@ -64,7 +64,7 @@ then runs the **whole `elodin-db` command surface** over them. Coverage map (eve
 
 1. **Teardown = process-group kill.** `elodin run` spawns an s10-managed python child with an *instant restart* policy; killing only the child respawns it and port 2240 never frees. Always `setsid` + `kill -9 -- -$PID` + wait for the port (run_probe.sh does all three).
 2. **Port arithmetic.** A DB on TCP port `N` spawns its asset HTTP server on `N+1`. A source on 2240 therefore owns 2241 — put followers on **2242+**, never 2241.
-3. `elodin-db` offline commands print `INFO`/`WARN` housekeeping lines on stderr (e.g. `Skipping component without schema` for entity-name metadata dirs) — normal, not failures.
+3. `elodin-db` offline commands print `INFO` housekeeping lines on stderr — normal, not failures. `WARN Skipping component without schema` means a component directory holds samples but no schema.
 4. `query` gotchas: `--precision` has no `-p` short form; `--time-format` values are `omit|datetime|seconds|milliseconds|microseconds` (the `mono-us`/`mono-ns` spellings belong to `export`).
 
 ## Execution Rules
@@ -214,8 +214,8 @@ mv logstream-db /tmp/qa-db/logstream
 #### - [ ] DB-102 — Generate: video-stream H.264 DB
 
 - **Priority:** P1 | **Mode:** agent | **Requires:** SDK-001
-- **Description:** Runs the video-stream example headlessly: GStreamer `videotestsrc → x264enc → elodinsink` ingests real H.264 NALs into the `test-video` message log alongside the rolling-ball sim. Optional receivers (`rtsp-receiver` without `RTSP_URL`, OBS SRT) may exit 0 immediately — s10 leaves the sim and GStreamer pipeline running (sidecar Ok exits do not cancel the group). Its `db_path="./video-stream-db"` is repo-root-relative; move it afterwards. No display needed — the pipeline is software-only.
-- **Expected duration:** ~2.5 min (first run builds `libgstelodin.so`)
+- **Description:** Runs the video-stream example headlessly: GStreamer `videotestsrc → x264enc → elodinsink` ingests real H.264 NALs into the `test-video` message log alongside the rolling-ball sim. Optional receivers (`rtsp-receiver` without `RTSP_URL`, OBS SRT) may exit 0 immediately — s10 leaves the sim and GStreamer pipeline running (sidecar Ok exits do not cancel the group). Its `db_path="./video-stream-db"` is repo-root-relative; move it afterwards. No display needed — the pipeline is software-only. Requires `elodinsink` from `SDK-001`'s `just install` in the same shell (`ELODIN_SHELL_ID`), or `nix develop .#run`.
+- **Expected duration:** ~1.5 min (uses `elodinsink` installed by `SDK-001`)
 
 **Steps**
 
@@ -292,7 +292,7 @@ nix develop --command elodin-db query --eql "lander.thrust" --offset -2 --limit 
 **Pass criteria**
 
 - [ ] Run log contains the `elodin simulation summary` block (all 3600 ticks stepped, SITL `post_step` timing reported)
-- [ ] `list-components --long` shows `lander.*` components with ~1201 entries each and **1969** first/last timestamps
+- [ ] `list-components --long` shows `lander.*` components with ~721 entries each and **1969** first/last timestamps
 - [ ] `lander.thrust` is non-zero at the end of the run (LGC guidance commanded the DPS — the SITL loop actually controlled the vehicle)
 - [ ] No traceback / panic
 
@@ -347,7 +347,7 @@ nix develop --command elodin-db list-components --long /tmp/qa-db/drone
 
 - [ ] `info` prints `version_created` / `version_last_opened` matching the built version, `recording: true`, `default_stream_time_step`, and metadata including `time.start_timestamp` and `schematic.active: schematics/main.kdl`
 - [ ] Plain listing shows all `drone.*` component names; `--long` adds `first`/`last`/`entries` columns with ~3000 entries per 100 Hz component and consistent timestamps
-- [ ] Exit code 0 for all three (stderr `WARN Skipping component without schema` lines are normal — see operational rule 4)
+- [ ] Exit code 0 for all three, with no `WARN Skipping component without schema` on stderr (see operational rule 3)
 
 **Result:**
 **Evidence:**
@@ -758,30 +758,28 @@ nix develop --command elodin-db prune --yes /tmp/qa-db/surgery
 
 ---
 
-#### - [ ] DB-154 — compact + truncate
+#### - [ ] DB-154 — compact
 
 - **Priority:** P2 | **Mode:** agent | **Requires:** DB-153
-- **Description:** `compact` shrinks the 8 GB sparse preallocations to real size (archival prep); `truncate` clears all data while preserving schemas/metadata (fresh-start workflow). Both run on the DB-153 scratch copy — order matters: compact first (measurable reclaim), then truncate (destructive).
+- **Description:** `compact` shrinks the 8 GB sparse preallocations to real size (archival prep). Runs on the DB-153 scratch copy for measurable reclaim.
 - **Expected duration:** < 2 min
 
 **Steps**
 
 ```bash
 nix develop --command elodin-db compact /tmp/qa-db/surgery
-nix develop --command elodin-db truncate --yes /tmp/qa-db/surgery
 nix develop --command sh -c 'elodin-db list-components /tmp/qa-db/surgery 2>/dev/null | head -5'
 ```
 
 **Pass criteria**
 
 - [ ] `compact` reports files compacted with an apparent-size reduction (hundreds of GiB of sparse preallocation on a ~33-component DB)
-- [ ] `truncate` reports the entry count cleared and confirms schemas/metadata preserved
 - [ ] `list-components` still lists the component names afterwards (schemas survived)
 - [ ] All commands exit 0
 
 **Result:**
 **Evidence:**
-**Notes:** AUTHOR-VALIDATED 2026-07-11 @822eb89a9: `Compacted 66 file(s): apparent size reduced by 528.0 GiB`; truncate cleared `99066` entries and printed `Schemas and metadata preserved`.
+**Notes:** AUTHOR-VALIDATED 2026-07-11 @822eb89a9: `Compacted 66 file(s): apparent size reduced by 528.0 GiB`.
 
 ---
 

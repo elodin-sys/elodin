@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Isolated RGBA/gray8 LWIR parity check for the RC-jet scene."""
 
+import copy
 import json
 import os
 import sys
@@ -14,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from terrain_schematic import terrain_mode
+from boson640p import BOSON_640P
 from visual_check_schematic import build as build_schematic
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -53,9 +54,8 @@ CAPTURES = [
     ("ground_return", 13.0),
     ("high_altitude", 17.0),
 ]
-TERRAIN_MODE = terrain_mode()
 TARGET_PHASES = {"ground", "ground_return", "high_altitude"}
-DYNAMIC_RANGE_PHASES = TARGET_PHASES if TERRAIN_MODE == "atlas" else {"ground", "ground_return"}
+DYNAMIC_RANGE_PHASES = {"ground", "ground_return"}
 PARITY_MAX_DN = 1
 TARGET_CONTRAST_MIN_DN = 15.0
 DYNAMIC_RANGE_MIN_DN = 50
@@ -177,17 +177,17 @@ rig = world.spawn(VisualRig(world_pos=initial_rig), name="cam")
 target = world.spawn(VisualTarget(world_pos=initial_target), name="target")
 world.thermal_tag(target, temperature_c=18.0, emissivity=0.92)
 
+effect_params = copy.deepcopy(BOSON_640P["effect_params"])
+effect_params["agc"] |= {"low": 0.0, "smoothing": 0.0}
+effect_params |= {
+    "temporal_noise_sigma_dn": 0.0,
+    "column_fpn_sigma_dn": 0.0,
+    "dead_pixel_ppm": 0.0,
+}
 camera_args = {
+    **BOSON_640P,
     "entity": rig,
-    "camera_model": "boson640p",
-    "lens_hfov": 18.0,
-    "effect": "lwir",
-    "effect_params": {
-        "agc": {"low": 0.0, "smoothing": 0.0},
-        "temporal_noise_sigma_dn": 0.0,
-        "column_fpn_sigma_dn": 0.0,
-        "dead_pixel_ppm": 0.0,
-    },
+    "effect_params": effect_params,
     "near": 0.1,
     "far": FAR_M,
     "pos_offset": [0.0, 0.0, 0.0],

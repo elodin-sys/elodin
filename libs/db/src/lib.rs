@@ -78,9 +78,11 @@ pub mod export_mcap;
 pub mod export_videos;
 pub mod fix_timestamps;
 pub mod follow;
+mod follow_identity;
 mod follow_stream;
 #[cfg(feature = "grpc")]
 pub mod grpc;
+pub mod import_video;
 pub mod list_components;
 pub mod merge;
 pub mod msg_log;
@@ -88,9 +90,13 @@ pub mod prune;
 pub mod query;
 pub mod time_align;
 pub(crate) mod time_series;
+pub mod time_shift;
 pub mod trim;
-pub mod truncate;
 pub mod utils;
+#[cfg(feature = "video-export")]
+pub mod video_assets;
+#[cfg(feature = "video-export")]
+pub mod video_frames;
 mod vtable_stream;
 mod watch;
 
@@ -268,11 +274,15 @@ pub struct DB {
     /// Fast-path flag: true when `followed_components` is non-empty.
     /// Avoids acquiring the read lock on every `apply_value` call.
     has_followed_components: std::sync::atomic::AtomicBool,
+    /// True when this database was opened with [`DB::open_read_only`]. Every
+    /// mutation entry point rejects with [`Error::ReadOnly`], and time-series
+    /// files are mapped read-only.
+    pub read_only: AtomicBool,
     /// True on a follower replica: the asset tree is a read-only mirror of the
     /// source, so client-originated asset writes (Impeller `StoreAsset`) are
     /// rejected, matching the HTTP `PUT` 405 gate. Otherwise a TCP client could
     /// diverge the mirror until the next full mirror pass (RFD #724).
-    pub assets_read_only: std::sync::atomic::AtomicBool,
+    pub assets_read_only: AtomicBool,
     /// Serializes follower full-tree asset mirrors so overlapping
     /// `SetDbConfig`-driven syncs can't prune/download against each other
     /// (RFD #724, Bug 1). Idle on a non-follower DB. Only present with the asset
@@ -398,12 +408,21 @@ impl DB {
             db_start_wall_clock: AtomicCell::new(now),
             followed_components: RwLock::new(HashSet::default()),
             has_followed_components: std::sync::atomic::AtomicBool::new(false),
-            assets_read_only: std::sync::atomic::AtomicBool::new(false),
+            read_only: AtomicBool::new(false),
+            assets_read_only: AtomicBool::new(false),
             #[cfg(feature = "axum")]
             asset_mirror: crate::assets_http::AssetMirrorCoordinator::default(),
         };
         db.save_db_state()?;
         Ok(db)
+    }
+
+    pub(crate) fn ensure_writable(&self) -> Result<(), Error> {
+        if self.read_only.load(atomic::Ordering::Acquire) {
+            Err(Error::ReadOnly)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn with_state<O, F: FnOnce(&State) -> O>(&self, f: F) -> O {
@@ -418,6 +437,7 @@ impl DB {
 
     /// Sets a component's metadata and wakes real-time streams to re-send it.
     pub fn set_component_metadata(&self, metadata: ComponentMetadata) -> Result<(), Error> {
+        self.ensure_writable()?;
         self.with_state_mut(|state| state.set_component_metadata(metadata, &self.path))?;
         self.metadata_gen.fetch_add(1, atomic::Ordering::SeqCst);
         Ok(())
@@ -435,6 +455,7 @@ impl DB {
     }
 
     pub fn save_db_state(&self) -> Result<(), Error> {
+        self.ensure_writable()?;
         let earliest = self.earliest_timestamp.latest();
         let has_data = self.last_updated.latest().0 != i64::MIN;
         self.with_state_mut(|state| {
@@ -457,6 +478,7 @@ impl DB {
     /// as an asset via [`store_asset`](Self::store_asset) (RFD #724), so a patch
     /// only repoints `schematic.active`; this never carries inline content.
     pub fn apply_set_db_config(&self, update: SetDbConfig) -> Result<bool, Error> {
+        self.ensure_writable()?;
         // A follower must re-mirror when the pointer moves (`schematic.active`,
         // `skybox.active`) *or* when asset bytes change under an unchanged
         // pointer — the latter arrives as an `assets.revision` bump (RFD #724).
@@ -494,6 +516,7 @@ impl DB {
     /// trigger spurious re-syncs. The follow stream applies source patches via
     /// `apply_set_db_config` directly and is unaffected.
     pub fn apply_set_db_config_from_client(&self, update: SetDbConfig) -> Result<bool, Error> {
+        self.ensure_writable()?;
         const GUARDED_KEYS: [&str; 3] = [
             "schematic.active",
             "skybox.active",
@@ -516,6 +539,7 @@ impl DB {
     /// every asset write (HTTP `PUT`, `StoreAsset`) so consumers reload/re-mirror
     /// when bytes change without the `schematic.active` pointer moving.
     pub fn bump_assets_revision(&self) -> Result<(), Error> {
+        self.ensure_writable()?;
         self.with_state_mut(|s| s.db_config.bump_assets_revision());
         self.save_db_state()?;
         self.db_config_gen.fetch_add(1, atomic::Ordering::SeqCst);
@@ -542,6 +566,12 @@ impl DB {
     /// (same path as tree ingest), so uploads route their assets through the
     /// Asset Server too. Unparsable or non-schematic `.kdl` is stored verbatim.
     pub fn store_asset(&self, key: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.ensure_writable().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "database is read-only",
+            )
+        })?;
         let assets_dir = crate::assets_http::assets_dir(&self.path);
         crate::assets::write_uploaded_asset(&assets_dir, key, bytes)?;
         // Bytes changed: bump the revision so followers re-mirror and editors
@@ -574,6 +604,7 @@ impl DB {
     /// validated as a readable in-tree asset so the pointer never dangles.
     /// Consumers fetch the bytes over the Asset Server HTTP (RFD #724).
     pub fn set_active_schematic(&self, key: &str) -> Result<(), Error> {
+        self.ensure_writable()?;
         let assets_dir = crate::assets_http::assets_dir(&self.path);
         // Validate the asset exists and is readable before repointing.
         crate::assets_http::read_asset_file(&assets_dir, key)?;
@@ -625,23 +656,12 @@ impl DB {
         Ok(())
     }
 
-    /// Truncate all component data and message logs, clearing all data while preserving schemas and metadata.
-    ///
-    /// This effectively resets the database to an empty state, ready for fresh data.
-    /// The vtable generation is incremented to signal that clients should refresh their views.
-    pub fn truncate(&self) {
-        self.with_state(|state| {
-            state.truncate_all();
-        });
-        self.last_updated.store(Timestamp(i64::MIN));
-        self.vtable_gen.fetch_add(1, atomic::Ordering::SeqCst);
-    }
-
     /// Set the earliest timestamp for this database.
     ///
     /// This is typically called during initialization to set the starting timestamp
     /// for the simulation. If not called, defaults to the current system time.
     pub fn set_earliest_timestamp(&self, timestamp: Timestamp) -> Result<(), Error> {
+        self.ensure_writable()?;
         self.with_state_mut(|state| {
             state.db_config.set_time_start_timestamp_micros(timestamp.0);
         });
@@ -659,6 +679,16 @@ impl DB {
     }
 
     pub fn open(path: PathBuf) -> Result<Self, Error> {
+        Self::open_with(path, false)
+    }
+
+    /// Open an existing database without persisting anything and with every
+    /// time-series file mapped read-only. Missing databases are not created.
+    pub fn open_read_only(path: PathBuf) -> Result<Self, Error> {
+        Self::open_with(path, true)
+    }
+
+    fn open_with(path: PathBuf, read_only: bool) -> Result<Self, Error> {
         let mut component_metadata = HashMap::new();
         let mut components = HashMap::new();
         let mut msg_logs = HashMap::new();
@@ -677,6 +707,7 @@ impl DB {
                 || path.file_name() == Some(OsStr::new("msgs"))
                 || path.file_name() == Some(OsStr::new("assets"))
                 || path.file_name() == Some(OsStr::new("simulation_source"))
+                || path.file_name() == Some(OsStr::new("follow_messages"))
             {
                 trace!("Skipping non-component directory: {}", path.display());
                 continue;
@@ -698,11 +729,14 @@ impl DB {
 
             let schema_path = path.join("schema");
             if !schema_path.exists() {
-                warn!(
-                    component.id = ?component_id.0,
-                    component.dir = %path.display(),
-                    "Skipping component without schema while opening database"
-                );
+                // Entities are metadata-only directories, so only orphaned samples are worth a warning.
+                if path.join("index").exists() || path.join("data").exists() {
+                    warn!(
+                        component.id = ?component_id.0,
+                        component.dir = %path.display(),
+                        "Skipping component without schema while opening database"
+                    );
+                }
                 continue;
             }
 
@@ -712,7 +746,7 @@ impl DB {
                 .get(&component_id)
                 .map(|m| m.name.clone())
                 .unwrap_or_else(|| component_id.to_string());
-            let component = Component::open(&path, component_id, name, schema.clone())?;
+            let component = Component::open(&path, component_id, name, schema.clone(), read_only)?;
 
             // Check if this component is a timestamp source - if so, exclude from time calculations
             let is_timestamp_source = component_metadata
@@ -748,7 +782,11 @@ impl DB {
                     .and_then(|p| p.to_str())
                     .and_then(|p| p.parse().ok())
                     .ok_or(Error::InvalidMsgId)?;
-                let msg_log = MsgLog::open(path)?;
+                let msg_log = if read_only {
+                    MsgLog::open_read_only(path)?
+                } else {
+                    MsgLog::open(path)?
+                };
                 if let Some(first_timestamp) = msg_log.timestamps().first()
                     && first_timestamp.0 != 0
                 {
@@ -858,16 +896,21 @@ impl DB {
             db_start_wall_clock: AtomicCell::new(now),
             followed_components: RwLock::new(HashSet::default()),
             has_followed_components: std::sync::atomic::AtomicBool::new(false),
-            assets_read_only: std::sync::atomic::AtomicBool::new(false),
+            read_only: AtomicBool::new(read_only),
+            assets_read_only: AtomicBool::new(read_only),
             #[cfg(feature = "axum")]
             asset_mirror: crate::assets_http::AssetMirrorCoordinator::default(),
         };
-        // Save updated version info
-        db.save_db_state()?;
+        // A read-only open keeps the in-memory version bump but must not
+        // rewrite `db_state` on an archival database.
+        if !read_only {
+            db.save_db_state()?;
+        }
         Ok(db)
     }
 
     pub fn insert_vtable(&self, vtable: VTableMsg) -> Result<(), Error> {
+        self.ensure_writable()?;
         info!(id = ?vtable.id, "inserting vtable");
 
         // Find byte ranges that are used as timestamp sources
@@ -1041,7 +1084,24 @@ impl DB {
         Ok(())
     }
 
+    /// Existing message log for a subscribe. Read-only databases do not create
+    /// a log directory for a stream that was never recorded.
+    fn msg_log_for_stream(&self, id: PacketId) -> Result<MsgLog, Error> {
+        if self.read_only.load(atomic::Ordering::Acquire) {
+            self.with_state(|state| {
+                state
+                    .msg_logs
+                    .get(&id)
+                    .cloned()
+                    .ok_or(Error::MsgNotFound(id))
+            })
+        } else {
+            self.with_state_mut(|state| state.get_or_insert_msg_log(id, &self.path).cloned())
+        }
+    }
+
     pub fn push_msg(&self, timestamp: Timestamp, id: PacketId, msg: &[u8]) -> Result<(), Error> {
+        self.ensure_writable()?;
         let exists = self.with_state(|s| {
             if let Some(msg_log) = s.msg_logs.get(&id) {
                 msg_log.push(timestamp, msg)?;
@@ -1073,6 +1133,8 @@ impl DB {
         values: &[(ComponentId, Vec<u8>)],
         repair_partial: bool,
     ) -> Result<(), ComponentRowApplyError> {
+        self.ensure_writable()
+            .map_err(ComponentRowApplyError::Internal)?;
         self.with_state_mut(|state| {
             let mut seen = HashSet::with_capacity(values.len());
             let mut occurrences = Vec::with_capacity(values.len());
@@ -1192,12 +1254,13 @@ impl DB {
 
     /// Truncate a specific message log (clears all messages, preserves metadata).
     /// Used when the log hits MapOverflow so sensor camera frames can continue.
-    pub fn truncate_msg_log(&self, id: PacketId) {
+    pub fn truncate_msg_log(&self, id: PacketId) -> Result<(), Error> {
         self.with_state_mut(|s| {
             if let Some(log) = s.msg_logs.get(&id) {
-                log.truncate();
+                log.truncate()?;
             }
-        });
+            Ok(())
+        })
     }
 
     pub fn get_or_insert_fixed_rate_state(
@@ -1480,16 +1543,6 @@ impl State {
         msg_log.set_metadata(metadata)?;
         Ok(())
     }
-
-    /// Truncate all components and message logs, clearing all data while preserving schemas and metadata.
-    pub fn truncate_all(&self) {
-        for component in self.components.values() {
-            component.truncate();
-        }
-        for msg_log in self.msg_logs.values() {
-            msg_log.truncate();
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1668,8 +1721,13 @@ impl Component {
         component_id: ComponentId,
         name: String,
         schema: ComponentSchema,
+        read_only: bool,
     ) -> Result<Self, Error> {
-        let time_series = TimeSeries::open(path, name)?;
+        let time_series = if read_only {
+            TimeSeries::open_read_only(path, name)?
+        } else {
+            TimeSeries::open(path, name)?
+        };
         Ok(Component {
             component_id,
             time_series,
@@ -1700,11 +1758,6 @@ impl Component {
     /// Returns the raw start_timestamp from the index file header.
     pub fn index_extra(&self) -> &Timestamp {
         self.time_series.index_extra()
-    }
-
-    /// Truncate the component, clearing all time-series data while preserving the schema.
-    pub fn truncate(&self) {
-        self.time_series.truncate();
     }
 
     /// Update the human-readable name for this component.
@@ -1861,6 +1914,13 @@ impl Server {
         Server::from_listener(listener, path)
     }
 
+    pub fn new_read_only(path: impl AsRef<Path>, addr: SocketAddr) -> Result<Server, Error> {
+        let path = path.as_ref();
+        info!(?addr, "listening read-only with path {:?}", path.display());
+        let listener = TcpListener::bind(addr)?;
+        Server::from_listener_read_only(listener, path)
+    }
+
     pub fn from_listener(listener: TcpListener, path: impl AsRef<Path>) -> Result<Server, Error> {
         let path = path.as_ref().to_path_buf();
         let db = if path.exists() {
@@ -1869,6 +1929,15 @@ impl Server {
             DB::create(path)?
         };
         let db = Arc::new(db);
+        Ok(Server { listener, db })
+    }
+
+    /// Serve an existing database. Does not create a database when `path` is missing.
+    pub fn from_listener_read_only(
+        listener: TcpListener,
+        path: impl AsRef<Path>,
+    ) -> Result<Server, Error> {
+        let db = Arc::new(DB::open_read_only(path.as_ref().to_path_buf())?);
         Ok(Server { listener, db })
     }
 
@@ -1889,7 +1958,7 @@ impl Server {
         let (rx, tx) = socket.split();
         let rx = PacketStream::new(rx).with_max_len(MAX_PACKET_LEN);
         let tx = Arc::new(Mutex::new(PacketSink::new(tx)));
-        handle_conn_inner(tx, rx, db).await?;
+        handle_conn_inner(tx, rx, db, None).await?;
         Ok(())
     }
 }
@@ -1900,23 +1969,78 @@ impl Server {
 /// memory and reject malformed/hostile length prefixes.
 const MAX_PACKET_LEN: usize = 256 * 1024 * 1024;
 
+async fn run_until_cancelled<F, T>(
+    cancel: Option<&stellarator::util::CancelToken>,
+    fut: F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    match cancel {
+        Some(cancel) => {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            futures_lite::future::race(async { Some(fut.await) }, async {
+                cancel.wait().await;
+                None
+            })
+            .await
+        }
+        None => Some(fut.await),
+    }
+}
+
+fn finish_stream_result(
+    result: Result<(), Error>,
+    conn_cancel: Option<&stellarator::util::CancelToken>,
+    stream_name: &'static str,
+) {
+    match result {
+        Ok(()) => {}
+        Err(Error::WriteTimeout) => {
+            warn!(
+                stream = stream_name,
+                "stream write timed out; closing connection"
+            );
+            if let Some(cancel) = conn_cancel {
+                cancel.cancel();
+            }
+        }
+        Err(err) if err.is_stream_closed() => {
+            if let Some(cancel) = conn_cancel {
+                cancel.cancel();
+            }
+        }
+        Err(err) => {
+            warn!(?err, stream = stream_name, "error streaming data");
+        }
+    }
+}
+
 pub async fn handle_conn(stream: TcpStream, db: Arc<DB>) {
     let (rx, tx) = stream.split();
+    let tcp = rx.inner().clone();
     let rx = PacketStream::new(rx).with_max_len(MAX_PACKET_LEN);
     let tx = Arc::new(Mutex::new(PacketSink::new(tx)));
-    match handle_conn_inner(tx, rx, db).await {
+    let conn_cancel = stellarator::util::CancelToken::new();
+    let _conn_cancel_guard = conn_cancel.clone().drop_guard();
+    match handle_conn_inner(tx, rx, db, Some(conn_cancel.clone())).await {
         Ok(_) => {}
         Err(err) if err.is_stream_closed() => {}
         Err(err) => {
             warn!(?err, "error handling stream")
         }
     }
+    conn_cancel.cancel();
+    let _ = tcp.shutdown(std::net::Shutdown::Both);
 }
 
 async fn handle_conn_inner<A: AsyncRead + AsyncWrite + Send + Sync + 'static>(
     mut tx: Arc<Mutex<PacketSink<OwnedWriter<A>>>>,
     mut rx: PacketStream<OwnedReader<A>>,
     db: Arc<DB>,
+    conn_cancel: Option<stellarator::util::CancelToken>,
 ) -> Result<(), Error> {
     let _conn_span = tracing::info_span!("handle_conn").entered();
     let mut buf = vec![0u8; 8 * 1024 * 1024];
@@ -1925,7 +2049,10 @@ async fn handle_conn_inner<A: AsyncRead + AsyncWrite + Send + Sync + 'static>(
     loop {
         // `next_grow` lets the buffer grow past its initial 8 MiB for large
         // asset uploads; `with_max_len` above bounds that growth.
-        let pkt = rx.next_grow(buf).await?;
+        let Some(pkt) = run_until_cancelled(conn_cancel.as_ref(), rx.next_grow(buf)).await else {
+            return Ok(());
+        };
+        let pkt = pkt?;
         let req_id = pkt.req_id();
         let mut pkt_tx = PacketTx {
             req_id,
@@ -1933,7 +2060,7 @@ async fn handle_conn_inner<A: AsyncRead + AsyncWrite + Send + Sync + 'static>(
             pkt: Some(resp_pkt),
             silent,
         };
-        let result = handle_packet(&pkt, &db, &mut pkt_tx, silent).await;
+        let result = handle_packet(&pkt, &db, &mut pkt_tx, silent, conn_cancel.clone()).await;
         buf = pkt.into_buf().into_inner();
         match result {
             Ok(PacketAction::Continue) => {}
@@ -1942,6 +2069,7 @@ async fn handle_conn_inner<A: AsyncRead + AsyncWrite + Send + Sync + 'static>(
             }
             Ok(PacketAction::StartFollowStream {
                 target_packet_size,
+                indexed,
                 req_id: follow_req_id,
             }) => {
                 // The connection is now dedicated to the follow stream.
@@ -1955,6 +2083,7 @@ async fn handle_conn_inner<A: AsyncRead + AsyncWrite + Send + Sync + 'static>(
                     sink.writer(),
                     target_packet_size,
                     follow_req_id,
+                    indexed,
                 )
                 .await?;
                 return Ok(());
@@ -1994,6 +2123,7 @@ enum PacketAction {
     /// Transition the connection into follow-stream mode.
     StartFollowStream {
         target_packet_size: u32,
+        indexed: bool,
         req_id: u8,
     },
 }
@@ -2126,6 +2256,7 @@ fn silent_connection_ignores_msg(id: PacketId) -> bool {
         GetComponentMetadata::ID,
         DumpMetadata::ID,
         DumpSchema::ID,
+        DumpTimeRanges::ID,
         SubscribeLastUpdated::ID,
         GetEarliestTimestamp::ID,
         GetDbSettings::ID,
@@ -2149,6 +2280,7 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
     db: &Arc<DB>,
     tx: &mut PacketTx<A>,
     silent: bool,
+    conn_cancel: Option<stellarator::util::CancelToken>,
 ) -> Result<PacketAction, Error> {
     let _pkt_span = tracing::info_span!("handle_packet").entered();
     trace!(?pkt, "handling pkt");
@@ -2189,7 +2321,7 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
             let stream = m.parse::<Stream>()?;
             let tx = tx.tx.clone();
             let db = db.clone();
-            handle_stream(tx, stream, db, m.req_id);
+            handle_stream(tx, stream, db, m.req_id, conn_cancel);
         }
         Packet::Msg(m) if m.id == SetStreamFilter::ID => {
             let filter = m.parse::<SetStreamFilter>()?;
@@ -2348,49 +2480,61 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
 
             tx.send_msg(&msg).await?;
         }
+        Packet::Msg(m) if m.id == DumpTimeRanges::ID => {
+            let msg = db.with_state(|state| {
+                let ranges = state
+                    .components
+                    .values()
+                    .filter_map(|c| {
+                        let timestamps = c.time_series.timestamps();
+                        let (&min, &max) = (timestamps.first()?, timestamps.last()?);
+                        Some((
+                            c.component_id,
+                            ComponentTimeRange {
+                                min,
+                                max,
+                                count: timestamps.len() as u64,
+                            },
+                        ))
+                    })
+                    .collect();
+                DumpTimeRangesResp { ranges }
+            });
+            tx.send_msg(&msg).await?;
+        }
 
         Packet::Msg(m) if m.id == SubscribeLastUpdated::ID => {
             let mut tx = tx.clone();
             let db = db.clone();
             stellarator::spawn(async move {
-                let mut last_config_gen = db.db_config_gen.latest();
-                loop {
-                    let last_updated = db.last_updated.latest();
-                    // Push a fresh DbConfig whenever it changed (metadata patch
-                    // or asset write) so passive clients reload/re-mirror without
-                    // polling — asset bytes can change under an unchanged
-                    // `schematic.active` (RFD #724).
-                    let config_gen = db.db_config_gen.latest();
-                    if config_gen != last_config_gen {
-                        last_config_gen = config_gen;
-                        match tx.send_msg(&db.client_db_config()).await {
-                            Err(err) if err.is_stream_closed() => return,
-                            Err(err) => {
-                                warn!(?err, "failed to send db config");
-                                return;
-                            }
-                            _ => (),
+                let result = run_until_cancelled(conn_cancel.as_ref(), async {
+                    let mut last_config_gen = db.db_config_gen.latest();
+                    loop {
+                        let last_updated = db.last_updated.latest();
+                        // Push a fresh DbConfig whenever it changed (metadata patch
+                        // or asset write) so passive clients reload/re-mirror without
+                        // polling — asset bytes can change under an unchanged
+                        // `schematic.active` (RFD #724).
+                        let config_gen = db.db_config_gen.latest();
+                        if config_gen != last_config_gen {
+                            last_config_gen = config_gen;
+                            tx.send_msg(&db.client_db_config()).await?;
                         }
+                        tx.send_msg(&LastUpdated(last_updated)).await?;
+                        // Wake on any change (not only increase) so rolling windows
+                        // track correctly, or on a config change so the push above
+                        // fires without waiting for the next data tick.
+                        let last_seen_gen = last_config_gen;
+                        futures_lite::future::race(
+                            db.last_updated.wait_for(|time| time != last_updated),
+                            db.db_config_gen.wait_for(move |cur| cur != last_seen_gen),
+                        )
+                        .await;
                     }
-                    {
-                        match tx.send_msg(&LastUpdated(last_updated)).await {
-                            Err(err) if err.is_stream_closed() => return,
-                            Err(err) => {
-                                warn!(?err, "failed to send packet");
-                                return;
-                            }
-                            _ => (),
-                        }
-                    }
-                    // Wake on any change (not only increase) so rolling windows
-                    // track correctly, or on a config change so the push above
-                    // fires without waiting for the next data tick.
-                    let last_seen_gen = last_config_gen;
-                    futures_lite::future::race(
-                        db.last_updated.wait_for(|time| time != last_updated),
-                        db.db_config_gen.wait_for(move |cur| cur != last_seen_gen),
-                    )
-                    .await;
+                })
+                .await;
+                if let Some(result) = result {
+                    finish_stream_result(result, conn_cancel.as_ref(), "subscribe_last_updated");
                 }
             });
         }
@@ -2398,14 +2542,19 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
             let update = m.parse::<SetDbConfig>()?;
             // A rejected patch (read-only follower guarding its replicated
             // asset pointers) is logged but must not drop the connection; the
-            // echoed config lets the client observe the actual state.
+            // echoed config lets the client observe the actual state. A fully
+            // read-only database reports `Error::ReadOnly` like other writes.
             if let Err(err) = db.apply_set_db_config_from_client(update) {
+                if matches!(err, Error::ReadOnly) {
+                    return Err(err);
+                }
                 tracing::warn!(?err, "rejected db config patch");
             }
             tx.send_msg(&db.client_db_config()).await?;
         }
         Packet::Msg(m) if m.id == StoreAsset::ID => {
             let StoreAsset { key, bytes } = m.parse::<StoreAsset>()?;
+            db.ensure_writable()?;
             // A bad/unwritable asset (or a read-only follower rejecting the
             // write) is logged but must not drop the connection.
             match db.store_asset_from_client(&key, &bytes) {
@@ -2425,6 +2574,7 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
             tx.send_msg(&db.client_db_config()).await?;
         }
         Packet::Table(table) => {
+            db.ensure_writable()?;
             let _table_span = tracing::info_span!("sink_table").entered();
             trace!(table.len = table.buf.len(), "sinking table");
             let table_id = table.id;
@@ -2461,33 +2611,71 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
         Packet::Msg(m) if m.id == SQLQuery::ID => {
             let SQLQuery(query) = m.parse::<SQLQuery>()?;
             let db = db.clone();
-            let (tokio_tx, rx) = thingbuf::mpsc::channel::<Vec<u8>>(4);
-            let res = stellarator::struc_con::tokio(move |_| async move {
-                let mut ctx = db.as_session_context()?;
-                db.insert_views(&mut ctx).await?;
-                let df = ctx.sql(&query).await?;
-                let mut stream = df.execute_stream().await?;
+            let mut tx = tx.clone();
+            stellarator::spawn(async move {
+                let Some(result) = run_until_cancelled(conn_cancel.as_ref(), async {
+                    let (tokio_tx, rx) = thingbuf::mpsc::channel::<Vec<u8>>(4);
+                    let res = stellarator::struc_con::tokio_spawn(move |_| async move {
+                        let mut ctx = db.as_session_context()?;
+                        db.insert_views(&mut ctx).await?;
+                        let df = ctx.sql(&query).await?;
+                        let mut stream = df.execute_stream().await?;
 
-                while let Some(batch) = stream.next().await {
-                    let batch = batch?;
-                    let mut buf = vec![];
-                    let mut writer =
-                        ::arrow::ipc::writer::StreamWriter::try_new(&mut buf, batch.schema_ref())?;
-                    writer.write(&batch)?;
-                    writer.finish()?;
-                    let _ = tokio_tx.send(buf).await;
-                }
-                Ok::<_, Error>(())
-            })
-            .join();
-            while let Some(batch) = rx.recv().await {
-                tx.send_msg(&ArrowIPC {
-                    batch: Some(Cow::Owned(batch)),
+                        while let Some(batch) = stream.next().await {
+                            let batch = batch?;
+                            let mut buf = vec![];
+                            let mut writer = ::arrow::ipc::writer::StreamWriter::try_new(
+                                &mut buf,
+                                batch.schema_ref(),
+                            )?;
+                            writer.write(&batch)?;
+                            writer.finish()?;
+                            if tokio_tx.send(buf).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok::<_, Error>(())
+                    })
+                    .join();
+                    while let Some(batch) = rx.recv().await {
+                        tx.send_msg(&ArrowIPC {
+                            batch: Some(Cow::Owned(batch)),
+                        })
+                        .await?;
+                    }
+                    res.await??;
+                    tx.send_msg(&ArrowIPC { batch: None }).await?;
+                    Ok::<_, Error>(())
                 })
-                .await?;
-            }
-            res.await??;
-            tx.send_msg(&ArrowIPC { batch: None }).await?;
+                .await
+                else {
+                    return;
+                };
+                match result {
+                    Ok(()) => {}
+                    Err(Error::WriteTimeout) => {
+                        finish_stream_result(
+                            Err(Error::WriteTimeout),
+                            conn_cancel.as_ref(),
+                            "sql_query",
+                        );
+                    }
+                    Err(err) if err.is_stream_closed() => {
+                        finish_stream_result(Err(err), conn_cancel.as_ref(), "sql_query");
+                    }
+                    Err(err) => {
+                        debug!(?err, "error handling sql query");
+                        if let Err(send_err) = tx
+                            .send_msg(&ErrorResponse {
+                                description: err.to_string(),
+                            })
+                            .await
+                        {
+                            finish_stream_result(Err(send_err), conn_cancel.as_ref(), "sql_query");
+                        }
+                    }
+                }
+            });
         }
         Packet::Msg(m) if m.id == SparklineQuery::ID => {
             let query = m.parse::<SparklineQuery>()?;
@@ -2719,26 +2907,42 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
                 msg.id = ?id,
                 "setting msg metadata"
             );
+            db.ensure_writable()?;
             db.with_state_mut(|s| s.set_msg_metadata(id, metadata, &db.path))?;
         }
         Packet::Msg(m) if m.id == MsgStream::ID => {
             let MsgStream { msg_id } = m.parse::<MsgStream>()?;
-            let msg_log =
-                db.with_state_mut(|s| s.get_or_insert_msg_log(msg_id, &db.path).cloned())?;
+            let msg_log = db.msg_log_for_stream(msg_id)?;
             let req_id = m.req_id;
-            stellarator::spawn(handle_msg_stream(msg_id, req_id, msg_log, tx.tx.clone()));
+            let tx = tx.tx.clone();
+            stellarator::spawn(async move {
+                let result = run_until_cancelled(
+                    conn_cancel.as_ref(),
+                    handle_msg_stream(msg_id, req_id, msg_log, tx),
+                )
+                .await;
+                if let Some(result) = result {
+                    finish_stream_result(result, conn_cancel.as_ref(), "msg_stream");
+                }
+            });
         }
         Packet::Msg(m) if m.id == FixedRateMsgStream::ID => {
             let FixedRateMsgStream { msg_id, fixed_rate } = m.parse::<FixedRateMsgStream>()?;
-            let msg_log =
-                db.with_state_mut(|s| s.get_or_insert_msg_log(msg_id, &db.path).cloned())?;
+            let msg_log = db.msg_log_for_stream(msg_id)?;
             let stream_state =
                 db.get_or_insert_fixed_rate_state(fixed_rate.stream_id, fixed_rate.behavior);
             {
                 let req_id = m.req_id;
                 let tx = tx.tx.clone();
-                stellarator::struc_con::stellar(move || {
-                    handle_fixed_rate_msg_stream(msg_id, req_id, msg_log, tx, stream_state)
+                stellarator::struc_con::stellar(move || async move {
+                    let result = run_until_cancelled(
+                        conn_cancel.as_ref(),
+                        handle_fixed_rate_msg_stream(msg_id, req_id, msg_log, tx, stream_state),
+                    )
+                    .await;
+                    if let Some(result) = result {
+                        finish_stream_result(result, conn_cancel.as_ref(), "fixed_rate_msg_stream");
+                    }
                 });
             }
         }
@@ -2773,6 +2977,7 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
         }
         Packet::Msg(m) if m.id == SaveArchive::ID => {
             let SaveArchive { path, format } = m.parse()?;
+            db.ensure_writable()?;
             db.save_archive(&path, format)?;
             tx.send_msg(&ArchiveSaved { path }).await?;
         }
@@ -2781,13 +2986,19 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
             let vtable = db
                 .with_state(|state| state.vtable_registry.get(&id).cloned())
                 .ok_or(Error::InvalidMsgId)?;
-            stellarator::spawn(handle_vtable_stream(
-                id,
-                vtable,
-                db.clone(),
-                tx.tx.clone(),
-                m.req_id,
-            ));
+            let db = db.clone();
+            let tx = tx.tx.clone();
+            let req_id = m.req_id;
+            stellarator::spawn(async move {
+                let result = run_until_cancelled(
+                    conn_cancel.as_ref(),
+                    handle_vtable_stream(id, vtable, db, tx, req_id),
+                )
+                .await;
+                if let Some(result) = result {
+                    finish_stream_result(result, conn_cancel.as_ref(), "vtable_stream");
+                }
+            });
         }
         Packet::Msg(m) if m.id == UdpVTableStream::ID => {
             let UdpVTableStream { id, addr } = m.parse::<UdpVTableStream>()?;
@@ -2823,22 +3034,32 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
         }
         Packet::Msg(m) if m.id == FollowStream::ID => {
             let follow = m.parse::<FollowStream>()?;
+            let indexed = match m.parse::<FollowStreamV2>() {
+                Ok(extension) if extension.version == 2 => true,
+                Ok(_) => return Err(Error::FollowProtocolUnsupported),
+                Err(_) => false,
+            };
             return Ok(PacketAction::StartFollowStream {
                 target_packet_size: follow.target_packet_size,
+                indexed,
                 req_id: m.req_id,
             });
         }
         Packet::Msg(m) if m.id == TimestampedMsgStream::ID => {
             let stream = m.parse::<TimestampedMsgStream>()?;
-            let msg_log =
-                db.with_state_mut(|s| s.get_or_insert_msg_log(stream.msg_id, &db.path).cloned())?;
+            let msg_log = db.msg_log_for_stream(stream.msg_id)?;
             let req_id = m.req_id;
-            stellarator::spawn(handle_timestamped_msg_stream(
-                stream.msg_id,
-                req_id,
-                msg_log,
-                tx.tx.clone(),
-            ));
+            let tx = tx.tx.clone();
+            stellarator::spawn(async move {
+                let result = run_until_cancelled(
+                    conn_cancel.as_ref(),
+                    handle_timestamped_msg_stream(stream.msg_id, req_id, msg_log, tx),
+                )
+                .await;
+                if let Some(result) = result {
+                    finish_stream_result(result, conn_cancel.as_ref(), "timestamped_msg_stream");
+                }
+            });
         }
         Packet::Msg(m) => {
             let timestamp = m.timestamp.unwrap_or_else(|| db.apply_implicit_timestamp());
@@ -2856,11 +3077,9 @@ pub async fn handle_msg_stream<A: AsyncWrite>(
     tx: Arc<Mutex<PacketSink<A>>>,
 ) -> Result<(), Error> {
     let mut pkt = LenPacket::msg(msg_id, 64).with_request_id(req_id);
+    let mut seen = msg_log.cursor();
     loop {
-        msg_log.wait().await;
-        let Some((_timestamp, msg)) = msg_log.latest() else {
-            continue;
-        };
+        let (_timestamp, msg) = msg_log.next_latest(&mut seen).await;
         pkt.clear();
         pkt.extend_from_slice(&msg);
         pkt = send_with_timeout(&tx, pkt).await?;
@@ -2876,11 +3095,9 @@ pub async fn handle_timestamped_msg_stream<A: AsyncWrite>(
     tx: Arc<Mutex<PacketSink<A>>>,
 ) -> Result<(), Error> {
     let mut pkt = LenPacket::msg_with_timestamp(msg_id, Timestamp(0), 64).with_request_id(req_id);
+    let mut seen = msg_log.cursor();
     loop {
-        msg_log.wait().await;
-        let Some((timestamp, msg)) = msg_log.latest() else {
-            continue;
-        };
+        let (timestamp, msg) = msg_log.next_latest(&mut seen).await;
         pkt.clear();
         pkt.extend_from_slice(timestamp.as_bytes());
         pkt.extend_from_slice(&msg);
@@ -2910,7 +3127,10 @@ pub async fn handle_fixed_rate_msg_stream<A: AsyncWrite + Send + Sync>(
             // Wait for data to arrive in the msg_log.
             // This yields to the runtime (preventing scheduler starvation) without
             // advancing the stream timestamp, so we don't skip past incoming video frames.
-            msg_log.wait().await;
+            let _ = msg_log
+                .waiter()
+                .wait_for(|| !msg_log.timestamps().is_empty())
+                .await;
             continue;
         };
 
@@ -3100,7 +3320,7 @@ fn handle_unicast_stream(addr: SocketAddr, stream: Stream, db: Arc<DB>) {
         socket.connect(addr);
         let (_, tx) = socket.split();
         let tx = Arc::new(Mutex::new(PacketSink::new(tx)));
-        handle_stream(tx.clone(), stream.clone(), db.clone(), 0)
+        handle_stream(tx.clone(), stream.clone(), db.clone(), 0, None)
             .await
             .unwrap();
         Ok::<_, Error>(())
@@ -3112,15 +3332,17 @@ fn handle_stream<A: AsyncWrite + 'static>(
     stream: Stream,
     db: Arc<DB>,
     req_id: RequestId,
+    conn_cancel: Option<stellarator::util::CancelToken>,
 ) -> stellarator::JoinHandle<()> {
     match stream.behavior {
         StreamBehavior::RealTime => stellarator::spawn(async move {
-            match handle_real_time_stream(tx, req_id, db).await {
-                Ok(_) => {}
-                Err(err) if err.is_stream_closed() => {}
-                Err(err) => {
-                    warn!(?err, "error streaming data");
-                }
+            let result = run_until_cancelled(
+                conn_cancel.as_ref(),
+                handle_real_time_stream(tx, req_id, db, conn_cancel.clone()),
+            )
+            .await;
+            if let Some(result) = result {
+                finish_stream_result(result, conn_cancel.as_ref(), "real_time");
             }
         }),
         StreamBehavior::FixedRate(fixed_rate) => {
@@ -3142,12 +3364,13 @@ fn handle_stream<A: AsyncWrite + 'static>(
                 stellarator::struc_con::stellar(move || run_tick_driver(driver_state));
             }
             stellarator::spawn(async move {
-                match handle_fixed_stream(tx, req_id, state, db).await {
-                    Ok(_) => {}
-                    Err(err) if err.is_stream_closed() => {}
-                    Err(err) => {
-                        warn!(?err, "error streaming data");
-                    }
+                let result = run_until_cancelled(
+                    conn_cancel.as_ref(),
+                    handle_fixed_stream(tx, req_id, state, db),
+                )
+                .await;
+                if let Some(result) = result {
+                    finish_stream_result(result, conn_cancel.as_ref(), "fixed_rate");
                 }
             })
         }
@@ -3165,8 +3388,11 @@ fn handle_stream<A: AsyncWrite + 'static>(
                     .insert(stream_id, filter.clone());
             });
             stellarator::spawn(async move {
-                let result =
-                    handle_real_time_stream_batched(tx, req_id, db.clone(), filter.clone()).await;
+                let result = run_until_cancelled(
+                    conn_cancel.as_ref(),
+                    handle_real_time_stream_batched(tx, req_id, db.clone(), filter.clone()),
+                )
+                .await;
                 db.with_state_mut(
                     |state| match state.real_time_stream_filters.get(&stream_id) {
                         Some(current) if Arc::ptr_eq(current, &filter) => {
@@ -3175,12 +3401,8 @@ fn handle_stream<A: AsyncWrite + 'static>(
                         _ => {}
                     },
                 );
-                match result {
-                    Ok(_) => {}
-                    Err(err) if err.is_stream_closed() => {}
-                    Err(err) => {
-                        warn!(?err, "error streaming data");
-                    }
+                if let Some(result) = result {
+                    finish_stream_result(result, conn_cancel.as_ref(), "real_time_batched");
                 }
             })
         }
@@ -3191,6 +3413,7 @@ async fn handle_real_time_stream<A: AsyncWrite + 'static>(
     sink: Arc<Mutex<PacketSink<A>>>,
     req_id: RequestId,
     db: Arc<DB>,
+    conn_cancel: Option<stellarator::util::CancelToken>,
 ) -> Result<(), Error> {
     let mut visited_ids = HashSet::new();
     loop {
@@ -3232,11 +3455,17 @@ async fn handle_real_time_stream<A: AsyncWrite + 'static>(
             // Spawn the data handler for this component
             let sink_clone = sink.clone();
             let component_clone = component.clone();
-            stellarator::spawn(handle_real_time_component(
-                sink_clone,
-                component_clone,
-                req_id,
-            ));
+            let component_cancel = conn_cancel.clone();
+            stellarator::spawn(async move {
+                let result = run_until_cancelled(
+                    component_cancel.as_ref(),
+                    handle_real_time_component(sink_clone, component_clone, req_id),
+                )
+                .await;
+                if let Some(result) = result {
+                    finish_stream_result(result, component_cancel.as_ref(), "real_time_component");
+                }
+            });
         }
 
         db.vtable_gen.wait().await;
@@ -3255,7 +3484,7 @@ async fn handle_real_time_component<A: AsyncWrite>(
         component.schema.size() as u16,
         timestamp(timestamp_loc, component.as_vtable_op()),
     )]);
-    let waiter = component.time_series.waiter();
+    let mut seen = component.time_series.cursor();
     let vtable_id: PacketId = fastrand::u16(..).to_le_bytes();
     {
         let pkt = VTableMsg {
@@ -3268,10 +3497,7 @@ async fn handle_real_time_component<A: AsyncWrite>(
 
     let mut table = LenPacket::table(vtable_id, 2048 - 16);
     loop {
-        let _ = waiter.wait().await;
-        let Some((&timestamp, buf)) = component.time_series.latest() else {
-            continue;
-        };
+        let (&timestamp, buf) = component.time_series.next_latest(&mut seen).await;
         table.push_aligned(timestamp);
         table.pad_for_type(prim_type);
         table.extend_from_slice(buf);
@@ -3875,7 +4101,8 @@ mod tests {
             let layout = DBVisitor::snapshot(components.clone());
             let advertised = layout.vtable().unwrap();
             for index in [0, 2, 4] {
-                components[index].time_series.truncate();
+                components[index].time_series.index().truncate();
+                components[index].time_series.data().truncate();
             }
             // Caching must compare frozen membership too: re-reading both
             // snapshots' current emptiness would incorrectly call this equal.
@@ -4217,6 +4444,211 @@ mod tests {
         ) -> stellarator::BufResult<usize, B> {
             (Ok(buf.init_len()), buf)
         }
+    }
+
+    /// Pushes `second` while the first packet is being written.
+    struct PushDuringFirstWrite {
+        log: MsgLog,
+        written: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncWrite for PushDuringFirstWrite {
+        async fn write<B: stellarator::buf::IoBuf>(
+            &self,
+            buf: B,
+        ) -> stellarator::BufResult<usize, B> {
+            let first = self.written.lock().unwrap().is_empty();
+            if first {
+                self.log.push(Timestamp(2), b"second").unwrap();
+            }
+            self.written
+                .lock()
+                .unwrap()
+                .extend_from_slice(stellarator::buf::deref(&buf));
+            (Ok(buf.init_len()), buf)
+        }
+    }
+
+    #[stellarator::test]
+    async fn msg_stream_sends_a_push_made_during_a_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = MsgLog::create(dir.path()).unwrap();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tx = Arc::new(Mutex::new(PacketSink::new(PushDuringFirstWrite {
+            log: log.clone(),
+            written: written.clone(),
+        })));
+        let stream = handle_timestamped_msg_stream([1, 0], 0, log.clone(), tx);
+        let delivered = async {
+            stellarator::sleep(Duration::from_millis(10)).await;
+            log.push(Timestamp(1), b"first").unwrap();
+            for _ in 0..100 {
+                if written.lock().unwrap().ends_with(b"second") {
+                    return true;
+                }
+                stellarator::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let stream = async {
+            let _ = stream.await;
+            false
+        };
+        let delivered = futures_lite::future::race(stream, delivered).await;
+        assert!(
+            delivered,
+            "the message pushed during the first send never arrived"
+        );
+    }
+
+    /// Pushes `second_value` onto `series` while the first table packet is being written.
+    struct PushSeriesDuringFirstTableWrite {
+        series: TimeSeries,
+        second_ts: Timestamp,
+        second_value: [u8; 8],
+        writes: std::sync::atomic::AtomicUsize,
+        written: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl AsyncWrite for PushSeriesDuringFirstTableWrite {
+        async fn write<B: stellarator::buf::IoBuf>(
+            &self,
+            buf: B,
+        ) -> stellarator::BufResult<usize, B> {
+            let bytes = stellarator::buf::deref(&buf).to_vec();
+            let write_idx = self.writes.fetch_add(1, atomic::Ordering::SeqCst);
+            // Write 0 is the initial VTableMsg; write 1 is the first table sample.
+            if write_idx == 1 {
+                self.series
+                    .push_buf(self.second_ts, &self.second_value)
+                    .unwrap();
+            }
+            self.written.lock().unwrap().push(bytes);
+            (Ok(buf.init_len()), buf)
+        }
+    }
+
+    #[stellarator::test]
+    async fn vtable_stream_sends_a_push_made_during_a_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+        let component_id = ComponentId::new("imu.sample");
+        db.with_state_mut(|state| {
+            state
+                .insert_component(
+                    component_id,
+                    ComponentSchema::new(PrimType::U64, &[]),
+                    &db.path,
+                )
+                .unwrap();
+        });
+        let series = db.with_state(|state| state.components[&component_id].time_series.clone());
+        let first_val = 0x1111_2222_3333_4444u64.to_le_bytes();
+        let second_val = 0x5555_6666_7777_8888u64.to_le_bytes();
+        let vtable_id = [0x12, 0x34];
+        let vtable_def = vtable([raw_field(
+            0,
+            8,
+            impeller::vtable::builder::schema(
+                PrimType::U64,
+                &[],
+                impeller::vtable::builder::component("imu.sample"),
+            ),
+        )]);
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tx = Arc::new(Mutex::new(PacketSink::new(
+            PushSeriesDuringFirstTableWrite {
+                series: series.clone(),
+                second_ts: Timestamp(2000),
+                second_value: second_val,
+                writes: std::sync::atomic::AtomicUsize::new(0),
+                written: written.clone(),
+            },
+        )));
+
+        let stream = handle_vtable_stream(vtable_id, vtable_def, db.clone(), tx, 0);
+        let delivered = async {
+            stellarator::sleep(Duration::from_millis(20)).await;
+            series.push_buf(Timestamp(1000), &first_val).unwrap();
+            for _ in 0..100 {
+                if written
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|pkt| pkt.ends_with(&second_val))
+                {
+                    return true;
+                }
+                stellarator::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let stream = async {
+            let _ = stream.await;
+            false
+        };
+        let delivered = futures_lite::future::race(stream, delivered).await;
+        assert!(
+            delivered,
+            "the sample pushed during the first VTableStream send never arrived"
+        );
+    }
+
+    #[stellarator::test]
+    async fn real_time_component_sends_a_push_made_during_a_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+        let component_id = ComponentId::new("imu.single");
+        db.with_state_mut(|state| {
+            state
+                .insert_component(
+                    component_id,
+                    ComponentSchema::new(PrimType::U64, &[]),
+                    &db.path,
+                )
+                .unwrap();
+        });
+        let component = db.with_state(|state| state.components[&component_id].clone());
+        let series = component.time_series.clone();
+        let first_val = 0xaaaa_bbbb_cccc_ddddu64.to_le_bytes();
+        let second_val = 0x9999_8888_7777_6666u64.to_le_bytes();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tx = Arc::new(Mutex::new(PacketSink::new(
+            PushSeriesDuringFirstTableWrite {
+                series: series.clone(),
+                second_ts: Timestamp(2000),
+                second_value: second_val,
+                writes: std::sync::atomic::AtomicUsize::new(0),
+                written: written.clone(),
+            },
+        )));
+
+        let stream = handle_real_time_component(tx, component, 0);
+        let delivered = async {
+            stellarator::sleep(Duration::from_millis(20)).await;
+            series.push_buf(Timestamp(1000), &first_val).unwrap();
+            for _ in 0..100 {
+                if written
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|pkt| pkt.ends_with(&second_val))
+                {
+                    return true;
+                }
+                stellarator::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let stream = async {
+            let _ = stream.await;
+            false
+        };
+        let delivered = futures_lite::future::race(stream, delivered).await;
+        assert!(
+            delivered,
+            "the sample pushed during the first RealTime component send never arrived"
+        );
     }
 
     #[stellarator::test]
@@ -4625,5 +5057,323 @@ mod tests {
 
         assert!(db.set_active_schematic("schematics/missing.kdl").is_err());
         db.with_state(|s| assert_eq!(s.db_config.schematic_active(), None));
+    }
+
+    #[test]
+    fn read_only_open_rejects_writes_and_preserves_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let component_id = ComponentId::new("archive.value");
+        {
+            let db = DB::create(path.clone()).unwrap();
+            db.with_state_mut(|state| {
+                state
+                    .insert_component_with_start_timestamp(
+                        component_id,
+                        ComponentSchema::new(PrimType::F64, &[]),
+                        Timestamp(0),
+                        &db.path,
+                    )
+                    .unwrap();
+                state.components[&component_id]
+                    .time_series
+                    .push_buf(Timestamp(10), &1.0_f64.to_le_bytes())
+                    .unwrap();
+            });
+            db.set_component_metadata(ComponentMetadata {
+                component_id,
+                name: "archive.value".into(),
+                metadata: Default::default(),
+            })
+            .unwrap();
+            db.flush_all().unwrap();
+        }
+
+        let db_state_before = std::fs::read(path.join("db_state")).unwrap();
+        let data_path = path.join(component_id.to_string()).join("data");
+        let data_before = std::fs::read(&data_path).unwrap();
+        assert!(DB::open_read_only(dir.path().join("missing")).is_err());
+
+        let db = DB::open_read_only(path.clone()).unwrap();
+        assert!(db.read_only.load(atomic::Ordering::Acquire));
+        assert!(db.assets_read_only.load(atomic::Ordering::Acquire));
+
+        let err = db
+            .set_component_metadata(ComponentMetadata {
+                component_id,
+                name: "hijacked".into(),
+                metadata: Default::default(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+
+        let err = db
+            .apply_set_db_config(SetDbConfig {
+                metadata: [("ui.theme".to_string(), "dark".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+
+        let err = db.store_asset("schematics/evil.kdl", b"nope").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let err = db
+            .insert_vtable(VTableMsg {
+                id: [1, 0],
+                vtable: vtable(std::iter::empty()),
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+
+        let err = db.push_msg(Timestamp(11), [9, 9], b"nope").unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+
+        let err = db.set_earliest_timestamp(Timestamp(1)).unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+
+        let err = db
+            .with_state(|state| {
+                state.components[&component_id]
+                    .time_series
+                    .push_buf(Timestamp(11), &2.0_f64.to_le_bytes())
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+
+        db.with_state(|state| {
+            let (timestamp, value) = state.components[&component_id]
+                .time_series
+                .latest()
+                .unwrap();
+            assert_eq!(*timestamp, Timestamp(10));
+            assert_eq!(value, &1.0_f64.to_le_bytes());
+            assert_eq!(
+                state.component_metadata[&component_id].name,
+                "archive.value"
+            );
+            assert!(!state.db_config.metadata.contains_key("ui.theme"));
+        });
+
+        drop(db);
+        assert_eq!(
+            std::fs::read(path.join("db_state")).unwrap(),
+            db_state_before
+        );
+        assert_eq!(std::fs::read(&data_path).unwrap(), data_before);
+        assert!(!path.join("msgs").join("2313").exists());
+        assert!(
+            !crate::assets_http::assets_dir(&path)
+                .join("schematics/evil.kdl")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn opening_warns_only_about_samples_without_a_schema() {
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let entity = ComponentId::new("drone");
+        let db = DB::create(path.clone()).unwrap();
+        db.set_component_metadata(ComponentMetadata {
+            component_id: entity,
+            name: "drone".into(),
+            metadata: Default::default(),
+        })
+        .unwrap();
+        db.save_db_state().unwrap();
+        drop(db);
+        let warnings = dir.path().join("warnings");
+        let open = || {
+            let _log = tracing_subscriber::fmt()
+                .with_writer(std::sync::Arc::new(
+                    std::fs::File::create(&warnings).unwrap(),
+                ))
+                .with_max_level(tracing::Level::WARN)
+                .set_default();
+            DB::open_read_only(path.clone()).unwrap();
+            std::fs::read_to_string(&warnings).unwrap()
+        };
+        assert_eq!(open(), "");
+        std::fs::write(path.join(entity.to_string()).join("index"), []).unwrap();
+        assert!(open().contains("Skipping component without schema"));
+    }
+
+    #[stellarator::test]
+    async fn stalled_real_time_batched_client_closes_connection_on_write_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+        let component_id = ComponentId::new("blob.payload");
+        let payload_len = 64 * 1024;
+        db.with_state_mut(|state| {
+            state
+                .insert_component(
+                    component_id,
+                    ComponentSchema::new(PrimType::U8, &[payload_len]),
+                    &db.path,
+                )
+                .unwrap();
+        });
+        let sample = vec![0x5au8; payload_len];
+        let push_sample = |ts: i64| {
+            db.with_state(|state| {
+                state.components[&component_id]
+                    .time_series
+                    .push_buf(Timestamp(ts), &sample)
+                    .unwrap();
+            });
+            db.last_updated.update_max(Timestamp(ts));
+        };
+        push_sample(1);
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_db = db.clone();
+        let server = stellarator::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_conn(stream, server_db).await;
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (client_rx, client_tx) = client.split();
+        let client_tx = PacketSink::new(client_tx);
+        let stream_id = 42;
+        client_tx
+            .send(
+                Stream {
+                    behavior: StreamBehavior::RealTimeBatched,
+                    id: stream_id,
+                }
+                .into_len_packet(),
+            )
+            .await
+            .0
+            .unwrap();
+        client_tx
+            .send(SubscribeLastUpdated.into_len_packet())
+            .await
+            .0
+            .unwrap();
+
+        // Wait for the server to register the batched stream filter, then stop reading
+        // on the client socket while continuously writing large samples.
+        for _ in 0..100 {
+            if db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)) {
+                break;
+            }
+            stellarator::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)));
+
+        let stop_writing = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop_writing.clone();
+        let writer_db = db.clone();
+        let writer = stellarator::spawn(async move {
+            let payload = vec![0x5au8; payload_len];
+            let mut ts = 2i64;
+            while !stop_flag.load(atomic::Ordering::Acquire) {
+                writer_db.with_state(|state| {
+                    state.components[&component_id]
+                        .time_series
+                        .push_buf(Timestamp(ts), &payload)
+                        .unwrap();
+                });
+                writer_db.last_updated.update_max(Timestamp(ts));
+                ts += 1;
+                stellarator::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        enum Outcome {
+            Closed,
+            TimedOut,
+        }
+        let outcome = futures_lite::future::race(
+            async {
+                server.await.unwrap();
+                Outcome::Closed
+            },
+            async {
+                stellarator::sleep(TX_WRITE_TIMEOUT + Duration::from_secs(5)).await;
+                Outcome::TimedOut
+            },
+        )
+        .await;
+        stop_writing.store(true, atomic::Ordering::Release);
+        writer.await.unwrap();
+
+        assert!(
+            matches!(outcome, Outcome::Closed),
+            "handle_conn did not close connection after real-time stream WriteTimeout"
+        );
+        // Yield briefly so the cancelled stream task finishes removing its filter.
+        for _ in 0..50 {
+            if !db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)) {
+                break;
+            }
+            stellarator::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)),
+            "stream filter leaked after WriteTimeout teardown"
+        );
+        // Keep client socket alive until after the server tears down the connection.
+        drop((client_rx, client_tx));
+    }
+
+    #[stellarator::test]
+    async fn disconnecting_idle_real_time_batched_client_cleans_up_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(DB::create(dir.path().join("db")).unwrap());
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_db = db.clone();
+        let server = stellarator::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_conn(stream, server_db).await;
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (_client_rx, client_tx) = client.split();
+        let client_tx = PacketSink::new(client_tx);
+        let stream_id = 77;
+        client_tx
+            .send(
+                Stream {
+                    behavior: StreamBehavior::RealTimeBatched,
+                    id: stream_id,
+                }
+                .into_len_packet(),
+            )
+            .await
+            .0
+            .unwrap();
+
+        for _ in 0..100 {
+            if db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)) {
+                break;
+            }
+            stellarator::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)));
+
+        // Close the client socket while the DB receives zero further writes.
+        drop((_client_rx, client_tx));
+        server.await.unwrap();
+
+        for _ in 0..50 {
+            if !db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)) {
+                break;
+            }
+            stellarator::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !db.with_state(|s| s.real_time_stream_filters.contains_key(&stream_id)),
+            "idle RealTimeBatched stream filter was not cleaned up on disconnect"
+        );
     }
 }

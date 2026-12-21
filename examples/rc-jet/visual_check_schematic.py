@@ -12,11 +12,11 @@ def build() -> ui.Schematic:
         terrain(),
         ui.tabs(
             ui.hsplit(
-                ui.sensor_view(
+                ui.video_stream(
                     "cam.ir_rgba",
                     name="LWIR RGBA",
                 ),
-                ui.sensor_view(
+                ui.video_stream(
                     "cam.ir_gray8",
                     name="LWIR gray8",
                 ),

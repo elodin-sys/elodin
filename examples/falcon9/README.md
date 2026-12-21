@@ -255,8 +255,9 @@ telemetry (design record: `docs/design-thruster-effects-port.md` §10):
 
 - **Merlin cluster plume** — `merlin_core` + `merlin_flame` layers on one
   `thruster` node (bell-exit emitter at −1.2 m), intensity from
-  `booster.thrust_viz`. Tuned in pyrotechnique against `ascent.jpeg` for a
-  near-parallel body-aligned column.
+  `booster.plume_viz`. Tuned in pyrotechnique against `ascent.jpeg` for a
+  near-parallel body-aligned column. Particle births are distributed within
+  each frame to avoid a gap at the nozzle at low frame rates.
 - **Persistent exhaust trail** — `exhaust_smoke` uses the anchored-trail
   contract (`spawn_origin`/`spawn_axis` on a world-fixed anchor).
 - **Pad + landing clouds** — world-fixed `pad_smoke` at LC-39A / LZ-1.
@@ -302,11 +303,15 @@ They travel with the recording and display place names, roads and airport surfac
 Use **Overlays on/off** in the viewport to toggle them; the button's tooltip links
 to their sources. These overlays are independent of the terrain provider.
 
-The **Infrared** pane follows the booster beside the color Chase view. It renders
-the scene locally, including in WebGL browsers; its particles need desktop or
-WebGPU. This is a grayscale IR-style visualization, not a calibrated
-plume-temperature measurement. The DB stores
-the camera configuration; this preview does not add recorded video frames.
+The **Infrared** pane follows the booster beside the color Chase view. It is an
+LWIR sensor camera rendered locally, including in WebGL browsers; its particles
+need desktop or WebGPU. The Merlin plume and the exhaust, pad and landing smoke
+carry apparent-temperature `thermal` profiles: the plume saturates, while the
+smoke reads cooler than the plume but warmer than the booster. Auto AGC fits the
+rest of the scene. Every sensor value (scene temperatures, detector, AGC) is in
+`IR_CAM_EFFECT_PARAMS` in `sim.py`; terrain clutter is off. This is not a
+calibrated plume-temperature measurement. The DB stores the camera
+configuration; this preview does not add recorded video frames.
 
 ```text
 examples/falcon9/

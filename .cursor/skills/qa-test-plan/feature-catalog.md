@@ -11,7 +11,7 @@
 - **Nix development shell (`nix develop`)** — Reproducible unified dev environment (Rust, Python, C/C++, GStreamer, docs tooling, git-lfs) used for all development; also `nix develop .#run` (run-focused shell) and one-off `nix develop --command ...` invocations.
 - **Determinate Systems Nix install** — Recommended Nix installation path for dev machines and Aleph development.
 - **Elodin S3 binary cache** — `elodin-nix-cache.s3.us-west-2.amazonaws.com` substituter with `trusted-users` configuration to speed up builds; misconfiguration produces the documented "ignoring untrusted substituter" FAQ symptom.
-- **Just task runner** — `just install [py|editor|db|tracy|all]` builds and installs the Python SDK wheel (uv + maturin 1.12.6), `elodin` editor binary, and `elodin-db` binary into `$ELODIN_SHELL_BIN`; `just install tracy` builds all with Tracy profiling enabled (Linux only).
+- **Just task runner** — `just install [py|editor|db|elodinsink|tracy|web|all]` builds and installs the Python SDK wheel (uv + maturin 1.12.6), `elodin` editor binary, `elodin-db` binary into `$ELODIN_SHELL_BIN`, and the `elodinsink` GStreamer plugin into the shell's `lib/gstreamer-1.0` directory; `just install tracy` builds all with Tracy profiling enabled (Linux only).
 - **uv-based Python management** — All Python work uses `uv` inside the Nix shell; `just install py` installs into the nix-shell venv (Python 3.13).
 - **git-lfs assets** — Large binary assets (GLBs, terrain) are LFS-tracked; `git lfs install` required at clone time.
 - **Manual (non-Nix) setups** — Documented but discouraged alternatives: macOS via Homebrew (gstreamer, gfortran, openblas, uv, rust) and Ubuntu via apt (just, git-lfs, libasound2-dev, cmake, gfortran, patchelf), followed by `uvx maturin develop` and `cargo build`.
@@ -166,7 +166,6 @@
 - **Gizmos & annotations** — `vector_arrow` (EQL vectors; `scale`, `normalize`, `body_frame`, `arrow_thickness`, `label_position`, emissivity, text labels), body axes, `line_3d` trails (played/future color split, `perspective`, `line_width`).
 - **3D objects** — `object_3d` bound to EQL pose expressions with `frame`/`frame_orientation`/`orientation=relative|absolute`; meshes: `glb`, `sphere`, `box`, `cylinder`, `plane`, `ellipsoid` with `emissivity`, `glow`, `visibility_range`; `animate joint` drives GLB joints from telemetry (e.g. spinning rotors).
 - **Icons & effects** — `icon` (built-in Material Icons or custom PNG, distance-fade); `thruster` GPU exhaust particles (scalar/vector intensity, `plume`/`cold_gas`) — experimental, native-only.
-- **Terrain & globes** — `world_mesh` regions (`death_valley`, `globe`) with `lod_count`, `translate`, `visible`; backed by bevy_world_mesh UDLOD/clipmap engine streaming AWS Terrain Tiles + EOX Sentinel-2 imagery with on-disk tile cache.
 - **Cesium terrain** — Schematic `terrain` streams Cesium ion aerial/Photo 3D data; interactive loading has no deadline, explicit failure restores fallback scenery, and fixed captures remain bounded/fail-closed.
 - **Frustum overlays** — Per-viewport `create_frustum` publishing camera frusta rendered in other viewports (`show_frustums`), with per-source color/thickness, persistence across hidden tabs; frustum∩ellipsoid volume coverage (writes `{ellipsoid}.frustum_coverage` F32 component queryable via EQL) and 2D far-plane projection meshes, gated by inspector toggles.
 - **Skybox** — Blockade Labs AI skybox generation (needs `BLOCKADE_API_KEY`), cached presets in manifest, clear/revert; skybox copied into DB on record.
@@ -200,7 +199,7 @@
 
 ## 17. Video Streaming & Decoding
 
-- **`elodinsink` GStreamer element** — Streams Annex-B H.264 NAL units to the DB (`db-address`, `msg-name`/`msg-id`); keyframe guidance (~12-frame interval, SPS/PPS with every IDR via `h264parse config-interval=-1`); documented pipelines: `videotestsrc`, file playback, V4L2 webcams (JPEG/raw + `nvv4l2h264enc`), macOS `avfvideosrc ! vtenc_h264_hw`, GenICam via `aravissrc`; `GST_PLUGIN_PATH` is set by `nix develop` / `nix develop .#run` (and the Aleph `elodinsink` module).
+- **`elodinsink` GStreamer element** — Streams Annex-B H.264 NAL units to the DB (`db-address`, `msg-name`/`msg-id`); keyframe guidance (~12-frame interval, SPS/PPS with every IDR via `h264parse config-interval=-1`); documented pipelines: `videotestsrc`, file playback, V4L2 webcams (JPEG/raw + `nvv4l2h264enc`), macOS `avfvideosrc ! vtenc_h264_hw`, GenICam via `aravissrc`; `GST_PLUGIN_PATH` is set by `nix develop` (with `elodinsink` installed via `just install` / `just install elodinsink`), `nix develop .#run` (packaged `elodinsink`), and the Aleph `elodinsink` module.
 - **OBS ingestion** — SRT listener pipeline (port 9000, OBS in caller mode; recommended H.264 CBR settings) or obs-gstreamer direct-to-elodinsink; H.264 only (no HEVC).
 - **RTSP ingestion** — `rtsp-streamer` standalone Rust producer (`RTSP_URL`, auto-reconnect, Nix-packaged).
 - **File streaming** — `video-streamer` FFmpeg utility re-encodes files to AV1 OBUs into the DB (bitrate/keyframe/speed-preset options); ffmpeg-based live-or-preserved timestamp modes.
@@ -264,7 +263,6 @@
 - **wmm** — NOAA WMM 2020 wrapper: B-field at geodetic coordinates with secular variation, declination/inclination/intensity, error bars, hifitime epochs; magnetometer-calibration workflow; used by mekf via Lua `wmm()`; coefficient-update procedure documented.
 - **hamann-chen-line** — Curvature-based polyline simplification (2D, time-series, 3D, trajectory-time-norm shared indices); deterministic sorted-index output; archive-vs-view integration pattern; optional CSV CLI.
 - **video-toolbox** — Apple VideoToolbox H.264 decode wrapper (SPS/PPS management, hardware decode, adaptive scaling, RGBA output).
-- **bevy_world_mesh** — Terrain/globe engine (see 16.2) plus developer harnesses: region/globe render scripts, interactive fly camera (WASD/QE/mouse, speed-by-proximity on globe), 20+ keyboard debug overlays (wireframe, LOD coloring, morph/blend, frustum freeze, precision path), headless screenshot env vars, synthetic offline terrain generators.
 - **bevy_geo_frames / bevy_mat3_material** — Geographic coordinate frames for Bevy; 3×3 shear/scale vertex-shader material with inverse-transpose normals (`sphere-mat3` example).
 - **s10** — (section 9). **impeller** — (section 11).
 

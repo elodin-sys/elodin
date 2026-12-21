@@ -319,6 +319,7 @@ impl Msg for StoreAsset {
 pub struct DbConfig {
     pub recording: bool,
     pub default_stream_time_step: Duration,
+    #[serde(serialize_with = "crate::metadata::sorted")]
     pub metadata: HashMap<String, String>,
 }
 
@@ -581,6 +582,33 @@ impl Request for DumpSchema {
     type Reply<B: IoBuf + Clone> = DumpSchemaResp;
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub struct DumpTimeRanges;
+
+impl Msg for DumpTimeRanges {
+    const ID: PacketId = [224, 44];
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComponentTimeRange {
+    pub min: Timestamp,
+    pub max: Timestamp,
+    pub count: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DumpTimeRangesResp {
+    pub ranges: HashMap<ComponentId, ComponentTimeRange>,
+}
+
+impl Msg for DumpTimeRangesResp {
+    const ID: PacketId = [224, 45];
+}
+
+impl Request for DumpTimeRanges {
+    type Reply<B: IoBuf + Clone> = DumpTimeRangesResp;
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct StreamTimestamp {
     pub timestamp: Timestamp,
@@ -833,6 +861,44 @@ pub struct FollowStream {
 
 impl Msg for FollowStream {
     const ID: PacketId = [224, 37];
+}
+
+/// Indexed follow protocol extension. The legacy prefix stays readable by old
+/// sources, but followers require an explicit acknowledgement before replication.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct FollowStreamV2 {
+    pub target_packet_size: u32,
+    pub version: u8,
+}
+impl Msg for FollowStreamV2 {
+    const ID: PacketId = FollowStream::ID;
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct FollowStreamReady {
+    pub message_logs: Vec<PacketId>,
+}
+impl Msg for FollowStreamReady {
+    const ID: PacketId = [224, 42];
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum FollowMessage {
+    Log {
+        id: PacketId,
+        generation: [u8; 16],
+        count: u64,
+    },
+    Entry {
+        id: PacketId,
+        generation: [u8; 16],
+        index: u64,
+        timestamp: Timestamp,
+        payload: Vec<u8>,
+    },
+}
+impl Msg for FollowMessage {
+    const ID: PacketId = [224, 43];
 }
 
 /// Like [`MsgStream`], but responses use `MsgWithTimestamp` packets that

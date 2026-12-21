@@ -519,7 +519,8 @@
               0.0,
               0.0
             ],
-            "scale": 1.0
+            "scale": 1.0,
+            "thermal": null
           },
           {
             "body_frame": true,
@@ -540,7 +541,8 @@
               0.0,
               0.0
             ],
-            "scale": 1.0
+            "scale": 1.0,
+            "thermal": null
           },
           {
             "body_frame": true,
@@ -561,7 +563,8 @@
               1.8300000429153442,
               0.0
             ],
-            "scale": 1.0
+            "scale": 1.0,
+            "thermal": null
           },
           {
             "body_frame": true,
@@ -582,7 +585,8 @@
               1.8300000429153442,
               0.0
             ],
-            "scale": 1.0
+            "scale": 1.0,
+            "thermal": null
           },
           {
             "body_frame": true,
@@ -603,7 +607,8 @@
               -1.8300000429153442,
               0.0
             ],
-            "scale": 1.0
+            "scale": 1.0,
+            "thermal": null
           },
           {
             "body_frame": true,
@@ -624,7 +629,8 @@
               -1.8300000429153442,
               0.0
             ],
-            "scale": 1.0
+            "scale": 1.0,
+            "thermal": null
           },
           {
             "body_frame": true,
@@ -645,7 +651,8 @@
               1.8300000429153442,
               0.0
             ],
-            "scale": 1.0
+            "scale": 1.0,
+            "thermal": null
           },
           {
             "body_frame": true,
@@ -666,7 +673,8 @@
               1.8300000429153442,
               0.0
             ],
-            "scale": 1.0
+            "scale": 1.0,
+            "thermal": null
           },
           {
             "body_frame": true,
@@ -687,7 +695,8 @@
               -1.8300000429153442,
               0.0
             ],
-            "scale": 1.0
+            "scale": 1.0,
+            "thermal": null
           },
           {
             "body_frame": true,
@@ -708,7 +717,8 @@
               -1.8300000429153442,
               0.0
             ],
-            "scale": 1.0
+            "scale": 1.0,
+            "thermal": null
           }
         ]
       }
@@ -761,7 +771,8 @@
               2.0,
               0.0
             ],
-            "scale": 1.0
+            "scale": 1.0,
+            "thermal": null
           }
         ]
       }
@@ -816,7 +827,8 @@
               2.0,
               0.0
             ],
-            "scale": 1.0
+            "scale": 1.0,
+            "thermal": null
           }
         ]
       }

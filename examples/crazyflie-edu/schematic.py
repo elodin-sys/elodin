@@ -7,7 +7,7 @@ Typed elodin.ui translation of crazyflie-edu.kdl.
 # Rotor disc visualization
 # Thrust visualization arrows
 
-import elodin.ui as ui
+from elodin import ui
 
 
 def build() -> ui.Schematic:
@@ -104,18 +104,22 @@ def build() -> ui.Schematic:
                 ui.joint(
                     "Root.Propeller_0",
                     "(0, crazyflie.propeller_angle[0], 0)",
+                    interpolation="step",  # Recorded angles wrap at +/-180 degrees.
                 ),
                 ui.joint(
                     "Root.Propeller_1",
                     "(0, crazyflie.propeller_angle[1], 0)",
+                    interpolation="step",  # Recorded angles wrap at +/-180 degrees.
                 ),
                 ui.joint(
                     "Root.Propeller_2",
                     "(0, crazyflie.propeller_angle[2], 0)",
+                    interpolation="step",  # Recorded angles wrap at +/-180 degrees.
                 ),
                 ui.joint(
                     "Root.Propeller_3",
                     "(0, crazyflie.propeller_angle[3], 0)",
+                    interpolation="step",  # Recorded angles wrap at +/-180 degrees.
                 ),
             ],
         ),

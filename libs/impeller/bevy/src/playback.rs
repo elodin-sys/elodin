@@ -57,17 +57,34 @@ pub fn update(
 ) {
     cache.set_playback_budget(limits.telemetry_bytes, current);
     let center = block_start(current.0);
-    for id in series_store_backfill_candidates(&priority.high, schema) {
-        if !schema.0.contains_key(&id) {
+    let ids = series_store_backfill_candidates(&priority.high, schema);
+    // One sample at the playhead for every visible component before any
+    // component spends the in-flight budget on its neighboring blocks.
+    // Otherwise the first few series fill every slot and a video index never
+    // arrives.
+    for id in &ids {
+        if !schema.0.contains_key(id) {
             continue;
         }
-        prefetch::prefetch_hold_anchor(id, Timestamp(center), cache, prefetch, commands);
+        let at = Timestamp(center);
+        if prefetch::hold_anchor_decision(*id, at, cache, prefetch)
+            == prefetch::HoldAnchorDecision::Request
+            && !prefetch.has_capacity()
+        {
+            return;
+        }
+        prefetch::prefetch_hold_anchor(*id, at, cache, prefetch, commands);
+    }
+    for id in &ids {
+        if !schema.0.contains_key(id) {
+            continue;
+        }
         for offset in PLAYHEAD_OFFSETS {
             if !prefetch.has_capacity() {
                 return;
             }
             let start = center.saturating_add(offset.saturating_mul(BLOCK_US));
-            prefetch::request_block(id, start, cache, prefetch, commands);
+            prefetch::request_block(*id, start, cache, prefetch, commands);
         }
     }
 }
@@ -223,6 +240,32 @@ mod tests {
             Timestamp(BLOCK_US)..Timestamp(BLOCK_US * 2 - 1)
         );
         assert_eq!(again.limit, Some(limit));
+    }
+
+    #[test]
+    fn evicting_a_dense_block_keeps_other_blocks_and_shared_holds() {
+        let mut cache = TelemetryCache::default();
+        let id = ComponentId(7);
+        let value = ComponentValue::F64(nox::array![1f64].to_dyn());
+        let bytes = TelemetryCache::value_bytes(&value);
+        for i in 0..4096 {
+            cache.insert(id, Timestamp(BLOCK_US + i), value.clone());
+        }
+        cache.insert(id, Timestamp(BLOCK_US - 1), value.clone());
+        cache.insert(id, Timestamp(2 * BLOCK_US), value.clone());
+        cache.insert_predecessor(id, Timestamp(0), BLOCK_US, value.clone());
+        // The next block still needs this sample from inside the evicted block.
+        let held = Timestamp(BLOCK_US + 4095);
+        cache.insert_predecessor(id, held, 2 * BLOCK_US, value);
+        cache.drop_block(id, BLOCK_US);
+        let remaining: Vec<_> = cache.series(&id).unwrap().keys().copied().collect();
+        assert_eq!(
+            remaining,
+            [Timestamp(BLOCK_US - 1), held, Timestamp(2 * BLOCK_US)]
+        );
+        assert_eq!(cache.resident_bytes(), 3 * bytes);
+        cache.drop_block(id, 2 * BLOCK_US);
+        assert_eq!(cache.resident_bytes(), bytes);
     }
 
     #[test]

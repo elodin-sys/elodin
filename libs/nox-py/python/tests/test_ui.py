@@ -12,6 +12,7 @@ import pytest
 import elodin as el
 import elodin.db as edb
 import elodin.ui as ui
+from test_db import _free_port
 
 REPO = Path(__file__).resolve().parents[4]
 EXAMPLES = REPO / "examples"
@@ -117,6 +118,11 @@ def test_extended_typed_builders_roundtrip():
                     effect="effects/core.effect",
                     extra_effects=["effects/flame.effect"],
                     light=ui.thruster_light((1.0, 0.5, 0.1), 1_000_000.0),
+                    thermal=ui.thruster_thermal(
+                        1800.0,
+                        end_temperature_c=1200.0,
+                        emissivity=0.95,
+                    ),
                 )
             ],
             visibility=visibility,
@@ -133,6 +139,28 @@ def test_extended_typed_builders_roundtrip():
     )
     assert "fill=#false" in built.emit_kdl()
     assert ui.from_kdl(built.emit_kdl()) == built
+
+
+@pytest.mark.parametrize(
+    ("temperature_c", "end_temperature_c", "emissivity"),
+    [
+        (3001.0, None, 1.0),
+        (100.0, -101.0, 1.0),
+        (100.0, None, 1.01),
+        (float("nan"), None, 1.0),
+    ],
+)
+def test_thruster_thermal_rejects_invalid_values(
+    temperature_c: float,
+    end_temperature_c: float | None,
+    emissivity: float,
+):
+    with pytest.raises(ValueError):
+        ui.thruster_thermal(
+            temperature_c,
+            end_temperature_c=end_temperature_c,
+            emissivity=emissivity,
+        )
 
 
 def test_window_inline_children_roundtrip():
@@ -182,6 +210,21 @@ def test_viewport_frustums_up_marker_defaults_omitted():
     assert "frustums_up_marker" not in kdl
     generated = ui.to_python("viewport")
     assert "frustums_up_marker" not in generated
+
+
+def test_thruster_thermal_to_python_roundtrip():
+    source = """\
+object_3d rocket.world_pos {
+    sphere radius=0.1
+    thruster position="(-0.5, 0, 0)" direction="(-1, 0, 0)" intensity="rocket.thrust" {
+        thermal temperature_c=1800.0 end_temperature_c=1200.0 emissivity=0.95
+    }
+}
+"""
+    generated = ui.to_python(source)
+    namespace = {}
+    exec(compile(generated, "<thruster-thermal>", "exec"), namespace)
+    assert _canonical(namespace["build"]()) == _canonical(ui.from_kdl(source))
 
 
 def test_viewport_rejects_invalid_frustums_up_marker():
@@ -261,8 +304,90 @@ def test_local_sensor_camera_shares_cinematic_viewport():
         render_local=True,
         cinematic=True,
         effect="thermal",
+        effect_params={"palette": "ironbow", "contrast": 1.5, "noise_sigma": 0.02},
     )
     world.schematic(ui.schematic(ui.viewport(cinematic=True)).emit_kdl())
+
+
+LWIR_PARAMS = {
+    "palette": "white_hot",
+    "t_air_c": 30.0,
+    "t_sky_zenith_c": -50.0,
+    "t_base_c": 45.0,
+    "sun_gain": 10.0,
+    "transmission_km": 8.0,
+    "clutter_sigma_c": 0.0,
+    "clutter_scale_m": 1.0,
+    "clutter_gain": 0.5,
+    "clutter_octaves": 1,
+    "dde": 0.6,
+    "mtf_blur_px": 0.65,
+    "vignette": 0.1,
+    "sky_offset_dn": 2.0,
+    "temporal_noise_sigma_dn": 2.526,
+    "column_fpn_sigma_dn": 0.25,
+    "dead_pixel_ppm": 0.0,
+    "agc": {
+        "mode": "auto",
+        "min_c": 20.0,
+        "max_c": 60.0,
+        "gamma": 1.0,
+        "low": 0.01,
+        "high": 0.99,
+        "target_median": 0.35,
+        "hot_tail_median": 0.5,
+        "smoothing": 0.9,
+        "min_span_c": 2.0,
+        "max_span_c": 120.0,
+        "gamma_range": [0.25, 4.0],
+        "min_ground_fraction": 0.02,
+        "stats_range_c": [-60.0, 140.0],
+        "update_hz": 10.0,
+    },
+}
+
+
+def _lwir_camera(world, host, **overrides):
+    args = {
+        "width": 16,
+        "height": 16,
+        "effect": "lwir",
+        "ev100": 13.5,
+        "effect_params": LWIR_PARAMS,
+    }
+    world.sensor_camera(host, "ir", **(args | overrides))
+
+
+def test_lwir_sensor_camera_accepts_complete_profile_with_ev100():
+    world = el.World()
+    _lwir_camera(world, world.spawn(el.Body(), "camera_host"))
+
+
+def test_lwir_sensor_camera_requires_ev100():
+    world = el.World()
+    with pytest.raises(ValueError, match=r"missing \[ev100\]"):
+        _lwir_camera(world, world.spawn(el.Body(), "camera_host"), ev100=None)
+
+
+def test_sensor_camera_names_every_bad_effect_param():
+    params = {k: v for k, v in LWIR_PARAMS.items() if k != "dde"}
+    params["agc"] = {k: v for k, v in LWIR_PARAMS["agc"].items() if k != "update_hz"}
+    params["camera_model"] = "boson640p"
+    params["vignette"] = 2.0
+    world = el.World()
+    with pytest.raises(ValueError) as err:
+        _lwir_camera(world, world.spawn(el.Body(), "camera_host"), effect_params=params)
+    message = str(err.value)
+    assert "missing [dde, agc.update_hz]" in message
+    assert "unknown [camera_model]" in message
+    assert "vignette=2.0" in message
+
+
+def test_thermal_sensor_camera_has_no_default_look():
+    world = el.World()
+    host = world.spawn(el.Body(), "camera_host")
+    with pytest.raises(ValueError, match=r"missing \[palette, contrast, noise_sigma\]"):
+        world.sensor_camera(host, "thermal", width=16, height=16, effect="thermal")
 
 
 def test_local_sensor_rejects_an_independent_environment():
@@ -295,7 +420,6 @@ def test_sensor_camera_keeps_positional_parameter_order():
         [0.0, 0.0, 0.0],
         "rgba",
         "normal",
-        None,
         None,
         None,
         False,
@@ -364,7 +488,7 @@ def test_watch_follows_active_schematic_and_overlay(tmp_path):
     """
     from elodin.ui.watch import run_once
 
-    addr = "127.0.0.1:23553"
+    addr = f"127.0.0.1:{_free_port()}"
     db_path = tmp_path / "db"
     script = tmp_path / "schematic.py"
     script.write_text(
@@ -423,7 +547,8 @@ def test_push_to_embedded_server(tmp_path):
     import urllib.error
     import urllib.request
 
-    addr = "127.0.0.1:23551"
+    port = _free_port()
+    addr = f"127.0.0.1:{port}"
     db_path = tmp_path / "db"
     server = edb.Server.start(str(db_path), addr)
     time.sleep(0.3)
@@ -443,7 +568,7 @@ def test_push_to_embedded_server(tmp_path):
         assert "drone.thrust" in body
 
         # Editor loads the active schematic from the Asset Server on N+1.
-        url = "http://127.0.0.1:23552/assets/schematics/main.kdl"
+        url = f"http://127.0.0.1:{port + 1}/assets/schematics/main.kdl"
         http_deadline = time.time() + 5
         last_err: Exception | None = None
         while time.time() < http_deadline:
@@ -458,3 +583,30 @@ def test_push_to_embedded_server(tmp_path):
         pytest.fail(f"asset HTTP GET {url} failed: {last_err}")
     finally:
         server.stop()
+
+
+def test_joint_interpolation_default_step_and_python_roundtrip():
+    schematic = ui.schematic(
+        ui.object_3d(
+            "drone.world_pos",
+            mesh=ui.glb("drone.glb"),
+            animate=[
+                ui.joint("Smooth", "(0, drone.phase[0], 0)"),
+                ui.joint("Held", "(0, drone.phase[0], 0)", interpolation="step"),
+            ],
+        )
+    )
+    kdl = schematic.emit_kdl()
+    assert "interpolation=step" in kdl or 'interpolation="step"' in kdl
+    assert _canonical(ui.from_kdl(kdl)) == _canonical(schematic)
+    namespace = {}
+    exec(ui.to_python(kdl), namespace)
+    assert _canonical(namespace["build"]()) == _canonical(schematic)
+    with pytest.raises(ValueError, match="interpolation"):
+        ui.joint("Invalid", "(0, 0, 0)", interpolation="cubic")
+
+
+@pytest.mark.parametrize("example", ["crazyflie-edu", "db-client"])
+def test_wrapped_rotor_bindings_explicitly_hold_samples(example):
+    schematic = _load_example(EXAMPLES / example / "schematic.py", "wrapped_rotors").build()
+    assert schematic.emit_kdl().count("interpolation=step") == 4

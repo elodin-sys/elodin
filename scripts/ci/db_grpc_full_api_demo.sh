@@ -104,6 +104,7 @@ stop_sim() {
   fi
   wait "${sim_pid}" 2>/dev/null || true
   sim_pid=""
+  wait_ports_released
 }
 
 wait_for_sim_ready() {
@@ -226,6 +227,7 @@ stop_server() {
   local status=$?
   set -e
   server_pid=""
+  wait_ports_released
   if [[ "${status}" -ne 0 ]] && [[ "${status}" -ne 130 ]]; then
     exit "${status}"
   fi

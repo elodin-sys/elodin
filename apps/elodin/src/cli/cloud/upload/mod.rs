@@ -1,7 +1,7 @@
 //! Resumable zstd-compressed tar uploads of a stopped TelemetryDB, followed by publication polling.
 
 use std::collections::HashSet;
-use std::io::{IsTerminal, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,15 +12,16 @@ use ring::digest::{Context as Digest, SHA256};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::runtime::Runtime;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::cli::Cli;
 
-use super::AuthCtx;
 use super::auth::{random_token, tokens};
+use super::{AuthCtx, resolve_project, response};
 
 const PART_UPLOAD_CONCURRENCY: usize = 4;
 const _: () = assert!(PART_UPLOAD_CONCURRENCY * 64 * 1024 * 1024 <= 256 * 1024 * 1024);
-const ARCHIVE_CACHE_VERSION: u32 = 1;
+const ARCHIVE_CACHE_VERSION: u32 = 3;
 const ZSTD_LEVEL: i32 = 3;
 const ZSTD_THREADS: u32 = 4;
 
@@ -31,6 +32,9 @@ pub struct UploadArgs {
     /// Destination project UUID or name; optional when exactly one project is available.
     #[arg(long, env = "ELODIN_PROJECT")]
     pub project: Option<String>,
+    /// Initial display name; defaults to the source directory basename.
+    #[arg(long)]
+    pub name: Option<String>,
     /// Print the final published upload status as JSON.
     #[arg(long)]
     pub json: bool,
@@ -40,6 +44,9 @@ pub struct UploadArgs {
     /// Maximum seconds to wait for publication after acceptance.
     #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: u64,
+    /// Maximum frame rate for uploaded video.
+    #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(1..))]
+    pub fps: u32,
     /// Absolute normalized cache path outside the database; reuses unchanged prepared archives.
     #[arg(long, env = "ELODIN_UPLOAD_CACHE_DIR")]
     pub archive_cache: Option<PathBuf>,
@@ -63,6 +70,25 @@ struct Manifest {
     files: Vec<UploadFile>,
 }
 
+#[derive(Serialize)]
+struct UploadRequest<'a> {
+    #[serde(flatten)]
+    manifest: &'a Manifest,
+    name: &'a str,
+}
+
+fn upload_name(source: &Path, explicit: Option<&str>) -> miette::Result<String> {
+    if let Some(name) = explicit {
+        return Ok(name.to_owned());
+    }
+    let source = std::fs::canonicalize(source).into_diagnostic()?;
+    source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .ok_or_else(|| miette::miette!("source directory has no UTF-8 basename; specify --name"))
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 struct UploadFile {
     part: String,
@@ -75,6 +101,13 @@ struct UploadFile {
 struct Archive {
     size_bytes: u64,
     sha256: String,
+}
+
+/// A file to upload: its path in the database and where to read it.
+struct Source {
+    path: String,
+    disk_path: PathBuf,
+    size_bytes: u64,
 }
 
 struct CheckedSource {
@@ -202,9 +235,63 @@ fn archive(root: &Path, manifest: &Manifest) -> miette::Result<(tempfile::NamedT
     Ok((output, Archive { size_bytes, sha256 }))
 }
 
-fn package(
+/// Package `sources` with each recorded video stream swapped for an MP4 asset
+/// and frame index; see `elodin_db::video_assets`. The database is not modified.
+fn package_converted(
     root: &Path,
-    paths: Vec<(String, u64)>,
+    sources: Vec<Source>,
+    output: tempfile::NamedTempFile,
+    fps: u32,
+) -> miette::Result<(Manifest, tempfile::NamedTempFile, Archive)> {
+    if !sources
+        .iter()
+        .any(|source| source.path.starts_with("msgs/") || source.path.ends_with("/metadata"))
+    {
+        return package(sources, output);
+    }
+    let overlay = tempfile::tempdir().into_diagnostic()?;
+    let converted = {
+        // The CLI logs to stdout, which carries only the JSON result or archive path.
+        let _quiet = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+            .set_default();
+        elodin_db::video_assets::convert(root, overlay.path(), fps, portable_path)
+    }
+    .into_diagnostic()
+    .wrap_err("failed to convert recorded video for upload")?;
+    for stream in &converted {
+        eprintln!(
+            "Prepared video {} for upload ({} frames)",
+            stream.name, stream.frames
+        );
+    }
+    let overlay_files = listed(overlay.path())?;
+    let (replaced, mut sources): (Vec<_>, Vec<_>) = sources.into_iter().partition(|source| {
+        converted.iter().any(|stream| {
+            stream
+                .replaces
+                .iter()
+                .any(|path| source.disk_path.starts_with(root.join(path)))
+        }) || overlay_files.iter().any(|file| file.path == source.path)
+    });
+    sources.extend(overlay_files);
+    sources.sort_by(|left, right| Path::new(&left.path).cmp(Path::new(&right.path)));
+    check_paths(&sources)?;
+    let packaged = package(sources, output)?;
+    // `package` checks only the files it sends; a frame written meanwhile would be missing from the MP4.
+    for source in replaced {
+        if upload_file_len(&source.disk_path)? != source.size_bytes {
+            return Err(miette::miette!(
+                "upload source changed; keep the database stopped"
+            ));
+        }
+    }
+    Ok(packaged)
+}
+
+fn package(
+    sources: Vec<Source>,
     output: tempfile::NamedTempFile,
 ) -> miette::Result<(Manifest, tempfile::NamedTempFile, Archive)> {
     let checked = CheckedOutput {
@@ -216,10 +303,14 @@ fn package(
     encoder.multithread(ZSTD_THREADS).into_diagnostic()?;
     encoder.include_checksum(true).into_diagnostic()?;
     let mut builder = tar::Builder::new(encoder);
-    let mut files = Vec::with_capacity(paths.len());
-    for (path, size_bytes) in paths {
+    let mut files = Vec::with_capacity(sources.len());
+    for Source {
+        path,
+        disk_path,
+        size_bytes,
+    } in sources
+    {
         let part = format!("file_{}", files.len());
-        let disk_path = root.join(&path);
         let before = std::fs::metadata(&disk_path).into_diagnostic()?;
         let file = std::fs::File::open(&disk_path).into_diagnostic()?;
         let mut source = CheckedSource {
@@ -338,25 +429,26 @@ fn prepare(
     root: &Path,
     cache: Option<&Path>,
 ) -> miette::Result<(Manifest, ArchiveFile, Archive, bool)> {
-    prepare_salted(root, cache, "")
+    prepare_salted(root, cache, "", 24)
 }
 
 fn prepare_salted(
     root: &Path,
     cache: Option<&Path>,
     cache_salt: &str,
+    fps: u32,
 ) -> miette::Result<(Manifest, ArchiveFile, Archive, bool)> {
     if let Some(cache) = cache {
         validate_cache_location(root, cache)?;
     }
-    let paths = upload_paths(root)?;
+    let sources = upload_paths(root)?;
     let Some(cache) = cache else {
         let output = tempfile::NamedTempFile::new().into_diagnostic()?;
-        let (manifest, output, archive) = package(root, paths, output)?;
+        let (manifest, output, archive) = package_converted(root, sources, output, fps)?;
         return Ok((manifest, ArchiveFile::Temporary(output), archive, false));
     };
     std::fs::create_dir_all(cache).into_diagnostic()?;
-    let key = archive_cache_key(root, &paths, cache_salt)?;
+    let key = archive_cache_key(root, &sources, cache_salt, fps)?;
     let archive_path = cache.join(format!("{key}.tar.zst"));
     let metadata_path = cache.join(format!("{key}.json"));
     let _lock = CacheLock::acquire(cache.join(format!("{key}.lock")))?;
@@ -373,7 +465,7 @@ fn prepare_salted(
         ));
     }
     let output = tempfile::NamedTempFile::new_in(cache).into_diagnostic()?;
-    let (manifest, output, archive) = package(root, paths, output)?;
+    let (manifest, output, archive) = package_converted(root, sources, output, fps)?;
     let cached = CachedPackage { manifest, archive };
     remove_cached_file(&archive_path)?;
     output.persist(&archive_path).into_diagnostic()?;
@@ -449,30 +541,32 @@ fn remove_cached_file(path: &Path) -> miette::Result<()> {
 
 fn archive_cache_key(
     root: &Path,
-    paths: &[(String, u64)],
+    sources: &[Source],
     cache_salt: &str,
+    fps: u32,
 ) -> miette::Result<String> {
     let mut hash = Digest::new(&SHA256);
     hash.update(
         format!("v{ARCHIVE_CACHE_VERSION}:zstd-{ZSTD_LEVEL}-threads-{ZSTD_THREADS}\0").as_bytes(),
     );
+    hash.update(&fps.to_le_bytes());
     hash.update(&(cache_salt.len() as u64).to_le_bytes());
     hash.update(cache_salt.as_bytes());
     let root = std::fs::canonicalize(root).into_diagnostic()?;
     let root_bytes = root.as_os_str().as_encoded_bytes();
     hash.update(&(root_bytes.len() as u64).to_le_bytes());
     hash.update(root_bytes);
-    for (path, size) in paths {
-        let metadata = std::fs::metadata(root.join(path)).into_diagnostic()?;
+    for source in sources {
+        let metadata = std::fs::metadata(&source.disk_path).into_diagnostic()?;
         let modified = metadata
             .modified()
             .into_diagnostic()?
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        hash.update(&(path.len() as u64).to_le_bytes());
-        hash.update(path.as_bytes());
-        hash.update(&size.to_le_bytes());
+        hash.update(&(source.path.len() as u64).to_le_bytes());
+        hash.update(source.path.as_bytes());
+        hash.update(&source.size_bytes.to_le_bytes());
         hash.update(&metadata.len().to_le_bytes());
         hash.update(&modified.to_le_bytes());
     }
@@ -482,17 +576,6 @@ fn archive_cache_key(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect())
-}
-
-#[derive(Deserialize)]
-struct Project {
-    id: uuid::Uuid,
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct Projects {
-    projects: Vec<Project>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -544,11 +627,13 @@ pub async fn run(ctx: &AuthCtx, args: &UploadArgs) -> miette::Result<()> {
     let root = args.db_path.clone();
     let cache = args.archive_cache.clone();
     let cache_salt = args.archive_cache_salt.clone();
+    let fps = args.fps;
     let prepare_started = Instant::now();
-    let (manifest, archive_file, archive, cache_hit) =
-        tokio::task::spawn_blocking(move || prepare_salted(&root, cache.as_deref(), &cache_salt))
-            .await
-            .into_diagnostic()??;
+    let (manifest, archive_file, archive, cache_hit) = tokio::task::spawn_blocking(move || {
+        prepare_salted(&root, cache.as_deref(), &cache_salt, fps)
+    })
+    .await
+    .into_diagnostic()??;
     eprintln!(
         "event=upload_performance stage=prepare duration_ms={} files={} archive_bytes={} cache_hit={} cache_version={} zstd_level={} zstd_threads={}",
         prepare_started.elapsed().as_millis(),
@@ -565,16 +650,8 @@ pub async fn run(ctx: &AuthCtx, args: &UploadArgs) -> miette::Result<()> {
     }
     let mut creds = tokens::ensure_valid(ctx).await?;
     let base = creds.api_url.trim_end_matches('/').to_owned();
-    let projects: Projects = response(
-        ctx.client
-            .get(format!("{base}/v1/projects"))
-            .bearer_auth(&creds.access_token)
-            .send()
-            .await
-            .into_diagnostic()?,
-    )
-    .await?;
-    let project = select_project(&projects.projects, args.project.as_deref())?;
+    let project = resolve_project(ctx, &creds, args.project.as_deref()).await?;
+    let name = upload_name(&args.db_path, args.name.as_deref())?;
     let url = format!("{base}/v1/projects/{project}/runs");
     let (session_path, idempotency) = upload_key(ctx, &creds, project, &manifest, args.restart)?;
     eprintln!(
@@ -586,7 +663,10 @@ pub async fn run(ctx: &AuthCtx, args: &UploadArgs) -> miette::Result<()> {
         .post(&url)
         .bearer_auth(&creds.access_token)
         .header("Idempotency-Key", &idempotency)
-        .json(&manifest)
+        .json(&UploadRequest {
+            manifest: &manifest,
+            name: &name,
+        })
         .timeout(Duration::from_secs(30))
         .send()
         .await
@@ -1034,103 +1114,66 @@ fn upload_key(
     Ok((path, session.key))
 }
 
-fn select_project(projects: &[Project], requested: Option<&str>) -> miette::Result<uuid::Uuid> {
-    if let Some(value) = requested {
-        // UUIDs are checked by the upload endpoint, including grants and tenant scope.
-        if let Ok(id) = value.parse() {
-            return Ok(id);
-        }
-        let matches: Vec<_> = projects.iter().filter(|p| p.name == value).collect();
-        return match matches.as_slice() {
-            [project] => Ok(project.id),
-            _ => Err(miette::miette!(
-                "project '{value}' not found or ambiguous; use its UUID"
-            )),
-        };
-    }
-    match projects {
-        [] => Err(miette::miette!(
-            "no projects available; run `elodin projects create <name>` first"
-        )),
-        [project] => Ok(project.id),
-        _ if !std::io::stdin().is_terminal() => Err(miette::miette!(
-            "multiple projects available; specify --project <name or UUID> or ELODIN_PROJECT"
-        )),
-        _ => {
-            for (index, project) in projects.iter().enumerate() {
-                eprintln!("  {}. {} ({})", index + 1, project.name, project.id);
-            }
-            eprintln!("Select a destination project by number:");
-            let mut choice = String::new();
-            std::io::stdin().read_line(&mut choice).into_diagnostic()?;
-            choice
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| n.checked_sub(1))
-                .and_then(|n| projects.get(n))
-                .map(|p| p.id)
-                .ok_or_else(|| miette::miette!("invalid project selection"))
-        }
-    }
-}
-
-async fn response<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> miette::Result<T> {
-    let status = resp.status();
-    if !status.is_success() {
-        let detail: serde_json::Value = resp.json().await.unwrap_or_default();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(miette::miette!(
-                "the API rejected the token (401); run `elodin login` again"
-            ));
-        }
-        return Err(miette::miette!("API error ({status}): {detail}"));
-    }
-    resp.json()
-        .await
-        .into_diagnostic()
-        .wrap_err("invalid API response")
-}
-
-fn upload_paths(root: &Path) -> miette::Result<Vec<(String, u64)>> {
+fn upload_paths(root: &Path) -> miette::Result<Vec<Source>> {
     if !std::fs::symlink_metadata(root).into_diagnostic()?.is_dir() {
         return Err(miette::miette!(
             "upload requires a TelemetryDB directory, not a file or symlink"
         ));
     }
-    let mut paths = Vec::new();
-    collect(root, root, &mut paths, 0)?;
-    paths.sort();
-    if !paths.iter().any(|path| path == Path::new("db_state")) {
+    let sources = listed(root)?;
+    if !sources.iter().any(|source| source.path == "db_state") {
         return Err(miette::miette!(
             "not a TelemetryDB directory: missing db_state"
         ));
     }
-    let mut seen = HashSet::new();
-    paths
+    Ok(sources)
+}
+
+/// Every file under `dir`, sorted by path.
+fn listed(dir: &Path) -> miette::Result<Vec<Source>> {
+    let mut paths = Vec::new();
+    collect(dir, dir, &mut paths, 0)?;
+    paths.sort();
+    let sources = paths
         .into_iter()
         .map(|path| {
-            let path = path
-                .to_str()
-                .ok_or_else(|| miette::miette!("non-UTF-8 upload path"))?
-                .replace(std::path::MAIN_SEPARATOR, "/");
-            if !portable_path(&path) || !seen.insert(path.to_ascii_lowercase()) {
-                return Err(miette::miette!(
-                    "nonportable or colliding upload path: {path}"
-                ));
-            }
-            let compacted_len = upload_file_len(&root.join(&path))?;
-            Ok((path, compacted_len))
+            let disk_path = dir.join(&path);
+            Ok(Source {
+                path: path
+                    .to_str()
+                    .ok_or_else(|| miette::miette!("non-UTF-8 upload path"))?
+                    .replace(std::path::MAIN_SEPARATOR, "/"),
+                size_bytes: upload_file_len(&disk_path)?,
+                disk_path,
+            })
         })
-        .collect()
+        .collect::<miette::Result<Vec<_>>>()?;
+    check_paths(&sources)?;
+    Ok(sources)
+}
+
+fn check_paths(sources: &[Source]) -> miette::Result<()> {
+    let mut seen = HashSet::new();
+    for Source { path, .. } in sources {
+        if !portable_path(path) || !seen.insert(path.to_ascii_lowercase()) {
+            return Err(miette::miette!(
+                "nonportable or colliding upload path: {path}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 fn manifest(root: &Path) -> miette::Result<Manifest> {
-    let paths = upload_paths(root)?;
-    let mut files = Vec::with_capacity(paths.len());
-    for (path, compacted_len) in paths {
-        let disk_path = root.join(&path);
+    let sources = upload_paths(root)?;
+    let mut files = Vec::with_capacity(sources.len());
+    for Source {
+        path,
+        disk_path,
+        size_bytes: compacted_len,
+    } in sources
+    {
         let mut file = std::fs::File::open(&disk_path)
             .into_diagnostic()?
             .take(compacted_len);
@@ -1238,7 +1281,25 @@ impl Cli {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Project, select_project};
     use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn upload_fps_defaults_overrides_and_rejects_zero() {
+        let parsed = Cli::try_parse_from(["elodin", "upload", "db"]).unwrap();
+        let Some(crate::cli::Commands::Upload(args)) = parsed.command else {
+            panic!("expected upload");
+        };
+        assert_eq!(args.fps, 24);
+
+        let parsed = Cli::try_parse_from(["elodin", "upload", "db", "--fps", "12"]).unwrap();
+        let Some(crate::cli::Commands::Upload(args)) = parsed.command else {
+            panic!("expected upload");
+        };
+        assert_eq!(args.fps, 12);
+        assert!(Cli::try_parse_from(["elodin", "upload", "db", "--fps", "0"]).is_err());
+    }
 
     #[test]
     fn archive_is_deterministic_compressed_and_detects_changed_sources() {
@@ -1250,7 +1311,6 @@ mod tests {
         let (first, declaration) = archive(dir.path(), &manifest).unwrap();
         let (_, repeated) = archive(dir.path(), &manifest).unwrap();
         let (packaged, _, packaged_archive) = package(
-            dir.path(),
             upload_paths(dir.path()).unwrap(),
             tempfile::NamedTempFile::new().unwrap(),
         )
@@ -1312,15 +1372,110 @@ mod tests {
         assert!(!rebuilt_hit);
         assert_eq!(first_path, rebuilt.path());
         let (_, salted, _, salted_hit) =
-            prepare_salted(&root, Some(&cache), "new-cli-revision").unwrap();
+            prepare_salted(&root, Some(&cache), "new-cli-revision", 24).unwrap();
         assert!(!salted_hit);
         assert_ne!(first_path, salted.path());
+        let (_, capped, _, capped_hit) = prepare_salted(&root, Some(&cache), "", 12).unwrap();
+        assert!(!capped_hit);
+        assert_ne!(first_path, capped.path());
         std::thread::sleep(Duration::from_millis(2));
         std::fs::write(root.join("db_state"), b"xyz").unwrap();
         let (_, changed, changed_archive, changed_hit) = prepare(&root, Some(&cache)).unwrap();
         assert!(!changed_hit);
         assert_ne!(first_path, changed.path());
         assert_ne!(first_archive.sha256, changed_archive.sha256);
+    }
+
+    /// A database with gray8 camera `drone.cam` and `frames` frames 100 ms apart.
+    fn record_camera(root: &Path, frames: u8) -> elodin_db::DB {
+        let db = elodin_db::DB::create(root.to_path_buf()).unwrap();
+        let camera = impeller_wkt::SensorCameraConfig {
+            camera_name: "drone.cam".into(),
+            width: 16,
+            height: 16,
+            format: "gray8".into(),
+            fps: 10.0,
+            ..Default::default()
+        };
+        db.with_state_mut(|state| {
+            state.db_config.metadata.insert(
+                "sensor_cameras".into(),
+                serde_json::to_string(&[camera]).unwrap(),
+            )
+        });
+        for step in 0..frames {
+            push_frame(&db, step);
+        }
+        db.save_db_state().unwrap();
+        db.flush_all().unwrap();
+        db
+    }
+
+    fn push_frame(db: &elodin_db::DB, step: u8) {
+        let at = impeller::types::Timestamp(1_000_000 + i64::from(step) * 100_000);
+        db.push_msg(at, impeller::types::msg_id("drone.cam"), &[step * 16; 256])
+            .unwrap();
+    }
+
+    #[test]
+    fn recorded_camera_uploads_as_an_mp4_asset_without_touching_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let cache = dir.path().join("cache");
+        drop(record_camera(&root, 4));
+        let id = impeller::types::msg_id("drone.cam");
+        let recorded = serde_json::to_value(manifest(&root).unwrap()).unwrap();
+        let log = format!("msgs/{}/", u16::from_le_bytes(id));
+
+        let stdout = dir.path().join("stdout");
+        let (uploaded, _, _, hit) = {
+            let _cli = tracing_subscriber::fmt()
+                .with_writer(std::sync::Arc::new(std::fs::File::create(&stdout).unwrap()))
+                .set_default();
+            prepare(&root, Some(&cache)).unwrap()
+        };
+        assert!(!hit);
+        assert_eq!(std::fs::read_to_string(&stdout).unwrap(), "");
+        let paths: Vec<&str> = uploaded
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(paths.contains(&"assets/videos/drone.cam.mp4"), "{paths:?}");
+        assert!(
+            !paths.iter().any(|path| path.starts_with(&log)),
+            "{paths:?}"
+        );
+        assert_eq!(paths.iter().filter(|path| **path == "db_state").count(), 1);
+        assert_eq!(
+            serde_json::to_value(manifest(&root).unwrap()).unwrap(),
+            recorded
+        );
+        assert!(recorded.to_string().contains(&log));
+
+        let (_, _, _, hit) = prepare(&root, Some(&cache)).unwrap();
+        assert!(hit);
+        let (uncached, _, _, _) = prepare(&root, None).unwrap();
+        assert_eq!(
+            serde_json::to_value(uncached).unwrap(),
+            serde_json::to_value(uploaded).unwrap(),
+            "converting again must give the same bytes, so uploads can resume"
+        );
+    }
+
+    #[test]
+    fn a_frame_recorded_after_listing_fails_the_converted_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let db = record_camera(&root, 2);
+        let sources = upload_paths(&root).unwrap();
+        push_frame(&db, 2);
+        db.flush_all().unwrap();
+        let error = package_converted(&root, sources, tempfile::NamedTempFile::new().unwrap(), 24)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("upload source changed"), "{error}");
     }
 
     #[test]
@@ -1434,9 +1589,11 @@ mod tests {
             &UploadArgs {
                 db_path: root,
                 project: None,
+                name: None,
                 json: false,
                 restart: false,
                 timeout: 1,
+                fps: 24,
                 archive_cache: Some(dir.path().join("cache")),
                 archive_cache_salt: String::new(),
                 prepare_only: true,
@@ -1463,9 +1620,11 @@ mod tests {
             &UploadArgs {
                 db_path: root,
                 project: None,
+                name: None,
                 json: false,
                 restart: false,
                 timeout: 1,
+                fps: 24,
                 archive_cache: None,
                 archive_cache_salt: String::new(),
                 prepare_only: true,
@@ -1631,6 +1790,7 @@ mod tests {
         state: &str,
         run_id: Option<uuid::Uuid>,
         status_blips: bool,
+        name: Option<&str>,
     ) -> (miette::Result<()>, Vec<Vec<u8>>) {
         use tokio::io::AsyncWriteExt;
 
@@ -1749,9 +1909,11 @@ mod tests {
             &UploadArgs {
                 db_path: root.clone(),
                 project: None,
+                name: name.map(str::to_owned),
                 json: true,
                 restart: false,
                 timeout: if status_blips { 10 } else { 1 },
+                fps: 24,
                 archive_cache: None,
                 archive_cache_salt: String::new(),
                 prepare_only: false,
@@ -1762,12 +1924,78 @@ mod tests {
             std::fs::metadata(root.join("data")).unwrap().len(),
             8 * 1024 * 1024 * 1024
         );
-        (result, server.await.unwrap())
+        let requests = server.await.unwrap();
+        let start = requests[1]
+            .windows(4)
+            .position(|b| b == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let request: serde_json::Value = serde_json::from_slice(&requests[1][start..]).unwrap();
+        assert_eq!(request["name"], name.unwrap_or("db"));
+        assert!(request.get("files").is_some());
+        assert!(request.get("manifest").is_none());
+        (result, requests)
+    }
+
+    #[test]
+    fn source_basename_and_explicit_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("drop-14");
+        std::fs::create_dir(&root).unwrap();
+        for source in [
+            root.clone(),
+            root.join("."),
+            root.join("../drop-14"),
+            root.join(""),
+        ] {
+            assert_eq!(upload_name(&source, None).unwrap(), "drop-14");
+        }
+        for name in ["Drop test 14", "", "  ", "bad\nname", "測試"] {
+            assert_eq!(upload_name(&root, Some(name)).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn upload_name_argument_parsing() {
+        use clap::Parser;
+
+        for name in [None, Some("Drop test 14"), Some(""), Some("測試")] {
+            let mut argv = vec![
+                "elodin",
+                "upload",
+                "recordings/drop-14",
+                "--project",
+                "demo",
+                "--json",
+            ];
+            if let Some(name) = name {
+                argv.extend(["--name", name]);
+            }
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Some(crate::cli::Commands::Upload(args)) = cli.command else {
+                panic!("expected upload command");
+            };
+            assert_eq!(args.name.as_deref(), name);
+            assert_eq!(args.db_path, Path::new("recordings/drop-14"));
+            assert_eq!(args.project.as_deref(), Some("demo"));
+            assert!(args.json);
+        }
+        assert!(Cli::try_parse_from(["elodin", "upload", "db", "--name"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_upload_names_are_sent_without_changing_the_manifest() {
+        for name in ["Drop test 14", "", "bad\nname"] {
+            let (result, _) =
+                mock_upload("succeeded", Some(uuid::Uuid::nil()), false, Some(name)).await;
+            result.unwrap();
+        }
     }
 
     #[tokio::test]
     async fn uploads_only_compacted_bytes_to_storage_without_bearer_token() {
-        let (result, requests) = mock_upload("succeeded", Some(uuid::Uuid::nil()), false).await;
+        let (result, requests) =
+            mock_upload("succeeded", Some(uuid::Uuid::nil()), false, None).await;
         result.unwrap();
         let upload = String::from_utf8_lossy(&requests[1]);
         assert!(upload.starts_with("POST /v1/projects/00000000-0000-0000-0000-000000000000/runs "));
@@ -1938,14 +2166,15 @@ mod tests {
             ("succeeded", None, "omitted its run ID"),
             ("queued", None, "timed out waiting"),
         ] {
-            let (result, _) = mock_upload(state, run_id, false).await;
+            let (result, _) = mock_upload(state, run_id, false, None).await;
             assert!(result.unwrap_err().to_string().contains(error));
         }
     }
 
     #[tokio::test]
     async fn status_polling_survives_dropped_connections_and_gateway_errors() {
-        let (result, requests) = mock_upload("succeeded", Some(uuid::Uuid::nil()), true).await;
+        let (result, requests) =
+            mock_upload("succeeded", Some(uuid::Uuid::nil()), true, None).await;
         result.unwrap();
         let polls = requests
             .iter()

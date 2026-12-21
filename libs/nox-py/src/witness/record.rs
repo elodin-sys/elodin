@@ -13,11 +13,11 @@ use impeller::types::{ComponentId, Timestamp};
 use serde::Serialize;
 
 use super::compare::{Mismatch, Side, first_difference};
-use super::format::{Header, HookLabel, Labels, Reader, Tick, Writer};
 use super::{Block, Channels, Layout, Raw, WINDOW};
 use crate::World;
 use crate::prepared::HookWrites;
 use crate::tick_metrics::{PhaseStats, PhaseStatsSnapshot};
+use elodin_witness::{Header, HookLabel, Labels, Reader, Tick, Writer};
 
 /// Ticks the witness thread can fall behind before the run fails.
 const QUEUE: usize = 1024;
@@ -331,7 +331,7 @@ impl WitnessThread {
                 }
             };
             let started = Instant::now();
-            self.layout.digest(&mut block);
+            self.layout.schema.digest_block(&mut block);
             if first_mismatch.is_none()
                 && let Some(reference) = &mut reference
                 && let Some(mismatch) = self.check(reference, &mut reference_tick, &block)?

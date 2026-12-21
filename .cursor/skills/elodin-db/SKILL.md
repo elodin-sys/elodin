@@ -26,7 +26,7 @@ elodin-db lua
 ## Running the Database
 
 ```bash
-elodin-db run <bind_addr> <data_dir> [--config <lua_file>] [--assets <dir>] [--log-level <level>]
+elodin-db run <bind_addr> <data_dir> [--config <lua_file>] [--assets <dir>] [--log-level <level>] [--read-only]
 ```
 
 | Parameter | Example | Purpose |
@@ -36,6 +36,7 @@ elodin-db run <bind_addr> <data_dir> [--config <lua_file>] [--assets <dir>] [--l
 | `--config` | `libs/db/examples/db-config.lua` | Lua configuration script |
 | `--assets` | `/var/lib/elodin/assets` | Source `assets/` tree to ingest on **fresh** DB create (overrides `ELODIN_ASSETS`) |
 | `--log-level` | `warn` | Log verbosity: error, warn, info, debug, trace |
+| `--read-only` | | Open an existing database read-only. Time-series files are mapped read-only and client writes (Impeller and gRPC) are rejected. Cannot be combined with `--follows`, `--reset`, or `--start-timestamp`. Asset ingest and HTTP asset uploads are disabled. |
 
 Impeller TCP listens on port `N` (e.g. `2240`). The **DB Asset Server** always binds `N+1` (e.g. `2241`) and serves `{data_dir}/assets/` over HTTP. Do not put a follower Impeller listener on `N+1`.
 
@@ -68,8 +69,8 @@ Same layout as the simulation asset root (see elodin-simulation skill):
 | `*.glb`, `meshes/…`, `models/…` | Meshes referenced by `glb path=` (rewritten to `db:…` in stored KDL) |
 | `schematics/*.kdl` | Active schematic (default `schematics/main.kdl`) and window sub-schematics |
 | `skyboxes/manifest.ron` + `*.cubemap.ktx2` | Named skyboxes |
-| `terrains/…` | Terrain atlases for `world_mesh` |
 | `color_schemes/…` | Optional theme JSON (local editor; not required for replay of built-in names) |
+| `videos/<name>.mp4` | H.264 copied by `elodin-db import-video`. Component `<name>` is an `i64` frame index (`video.asset` metadata holds the key); a final `-1` sample ends the clip. The asset server answers a single `Range` with `206`. |
 
 `schematic.active` metadata points at the active KDL asset key (usually `schematics/main.kdl`). Consumers fetch that KDL over HTTP — there is no inline KDL mirror in DB metadata.
 
@@ -242,8 +243,8 @@ The MCAP export maps components to JSON channels (`/drone/world_pos.q0` message
 paths), emits `/tf` from `*.world_pos` poses (with world→NED/ENU anchors from a
 schematic `coordinate` node), publishes `foxglove.SceneUpdate` **one topic per
 entity** (`/scene/<id>`: GLBs, literal-pose objects with composed
-translate/rotate, pixel-width `line_3d` trails, static arrows,
-`world_mesh "globe"` → `earth.glb`) plus ≤30 Hz dynamic arrows on
+translate/rotate, pixel-width `line_3d` trails, and static arrows) plus ≤30 Hz
+dynamic arrows on
 `/scene_dynamic/<name>` (Foxglove backfills latest-per-topic on panel remount,
 so shared scene topics silently drop entities), encodes sensor-camera RGBA to
 H.264 `CompressedVideo` when `video-export` is enabled, attaches schematic

@@ -9,7 +9,7 @@ use crate::prepared::{
     BatchHandle, CallbackCounters, ComponentHandle, HistoryHandle, PreCommit, PythonPreCommit,
     TimestampedWriter,
 };
-use crate::step_context::StepContext;
+use crate::step_context::{StepContext, new_video_readers};
 use crate::system::{CompiledSystemExt, PySystem};
 use crate::tick_metrics::Timing;
 use crate::witness::{Channels, DeterminismTrace, Witness};
@@ -25,7 +25,7 @@ use impeller_kdl::FromKdl;
 use impeller_wkt::{BloomConfig, ComponentMetadata, EntityMetadata, EnvironmentConfig, Schematic};
 use miette::miette;
 use numpy::{PyArray, PyArrayMethods, ndarray::IntoDimension};
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PySystemExit, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::{
     IntoPyObjectExt, Py, PyAny,
@@ -275,7 +275,8 @@ impl WorldBuilder {
                         depends_on: Vec::new(),
                         ready: None,
                         ready_timeout: None,
-                        own_process_group: false,
+                        // nice is the leader; the group sweep reaps the render server.
+                        own_process_group: true,
                     },
                     no_watch: true,
                 }),
@@ -286,6 +287,36 @@ impl WorldBuilder {
             refs: vec![],
             recipes,
         })
+    }
+
+    /// The launcher started this sim from the plan at `plan`, or alone when there is none. A
+    /// world whose recipes differ writes its own plan there and exits for a relaunch.
+    fn check_plan(
+        &mut self,
+        plan: &Path,
+        sim: &Path,
+        addr: SocketAddr,
+        optimize: bool,
+    ) -> Result<(), Error> {
+        let retrying = std::fs::remove_file(::s10::plan_retry_marker(plan)).is_ok();
+        let sim = std::fs::canonicalize(sim).unwrap_or_else(|_| sim.to_path_buf());
+        let recipe = self.sim_recipe(sim, addr, optimize);
+        let mine = toml::to_string_pretty(&recipe)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let matches = match std::fs::read_to_string(plan) {
+            Ok(launched) => launched.parse::<toml::Table>().ok() == mine.parse().ok(),
+            Err(_) => matches!(&recipe, ::s10::Recipe::Group(group) if group.recipes.len() == 1),
+        };
+        if matches {
+            return Ok(());
+        }
+        if retrying {
+            // Recipes that differ on every launch: stop launching this sim from a saved plan.
+            let _ = std::fs::remove_file(plan);
+            return Ok(());
+        }
+        std::fs::write(plan, mine)?;
+        Err(PySystemExit::new_err(::s10::REPLAN_EXIT_CODE).into())
     }
 }
 
@@ -407,8 +438,9 @@ impl WorldBuilder {
                 let new_id = name
                     .without_boundaries(&convert_case::Boundary::digits())
                     .to_case(convert_case::Case::Snake);
-                eprintln!("convert name {:?} to ID {:?}", name, new_id);
-                info!("convert name {:?} to ID {:?}", &name, &new_id);
+                if name != &new_id {
+                    info!("convert name {:?} to ID {:?}", &name, &new_id);
+                }
                 Some(new_id)
             }
             (_, Some(id)) => Some(id),
@@ -524,6 +556,25 @@ impl WorldBuilder {
     fn prepare_message_history(&mut self, name: &str) -> HistoryHandle {
         self.uses_history = true;
         HistoryHandle::message(name)
+    }
+
+    /// The imported MP4 indexed by component `name`, for `WorldStepContext.read_at`.
+    ///
+    /// `format` is `"rgba"` (decoded pixels, the default) or `"annexb"`.
+    #[pyo3(signature = (name, format="rgba"))]
+    fn prepare_video_history(&mut self, name: &str, format: &str) -> PyResult<HistoryHandle> {
+        let format = match format {
+            "rgba" => elodin_db::video_frames::VideoFormat::Rgba,
+            "annexb" => elodin_db::video_frames::VideoFormat::AnnexB,
+            other => {
+                self.validation_failures += 1;
+                return Err(PyValueError::new_err(format!(
+                    "video format must be \"rgba\" or \"annexb\", got {other:?}"
+                )));
+            }
+        };
+        self.uses_history = true;
+        Ok(HistoryHandle::video(name, format))
     }
 
     /// Components that `WorldStepContext.defer_write` appends to: `fields` maps each value's key
@@ -662,8 +713,8 @@ impl WorldBuilder {
     #[pyo3(signature = (
         entity,
         name,
-        width = None,
-        height = None,
+        width,
+        height,
         fov = None,
         near = 0.01,
         far = 1000.0,
@@ -672,7 +723,6 @@ impl WorldBuilder {
         format = "rgba",
         effect = "normal",
         effect_params = None,
-        camera_model = None,
         lens_hfov = None,
         create_frustum = false,
         show_ellipsoids = false,
@@ -681,7 +731,7 @@ impl WorldBuilder {
         frustums_thickness = 0.006,
         frustums_up_marker = "none",
         frustums_up_marker_overlay = true,
-        fps = None,
+        fps = 30.0,
         cinematic = false,
         ev100 = None,
         bloom = None,
@@ -694,8 +744,8 @@ impl WorldBuilder {
         &mut self,
         entity: crate::entity::EntityId,
         name: String,
-        width: Option<u32>,
-        height: Option<u32>,
+        width: u32,
+        height: u32,
         fov: Option<f32>,
         near: f32,
         far: f32,
@@ -704,7 +754,6 @@ impl WorldBuilder {
         format: &str,
         effect: &str,
         effect_params: Option<&Bound<'_, PyAny>>,
-        camera_model: Option<&str>,
         lens_hfov: Option<f32>,
         create_frustum: bool,
         show_ellipsoids: bool,
@@ -713,7 +762,7 @@ impl WorldBuilder {
         frustums_thickness: f32,
         frustums_up_marker: &str,
         frustums_up_marker_overlay: bool,
-        fps: Option<f32>,
+        fps: f32,
         cinematic: bool,
         ev100: Option<f32>,
         bloom: Option<&Bound<'_, PyAny>>,
@@ -740,30 +789,6 @@ impl WorldBuilder {
                 )))
             })?;
         let pair_name = format!("{}.{}", entity_meta.name, name);
-        let preset = match camera_model {
-            Some(name) => Some(impeller_wkt::sensor_camera_model_preset(name).ok_or_else(
-                || {
-                    Error::PyO3(PyValueError::new_err(format!(
-                        "unsupported sensor camera model '{name}'; expected 'boson640p'"
-                    )))
-                },
-            )?),
-            None => None,
-        };
-        let width = width
-            .or_else(|| preset.map(|preset| preset.width))
-            .ok_or_else(|| {
-                Error::PyO3(PyValueError::new_err(
-                    "sensor_camera width is required unless camera_model supplies it",
-                ))
-            })?;
-        let height = height
-            .or_else(|| preset.map(|preset| preset.height))
-            .ok_or_else(|| {
-                Error::PyO3(PyValueError::new_err(
-                    "sensor_camera height is required unless camera_model supplies it",
-                ))
-            })?;
         if width == 0 || height == 0 {
             return Err(Error::PyO3(PyValueError::new_err(
                 "sensor_camera width and height must be greater than zero",
@@ -774,20 +799,14 @@ impl WorldBuilder {
                 "sensor_camera fov and lens_hfov are mutually exclusive",
             )));
         }
-        let resolved_lens_hfov = if fov.is_none() {
-            lens_hfov.or_else(|| preset.map(|preset| preset.lens_hfov_degrees))
-        } else {
-            None
-        };
-        if resolved_lens_hfov.is_some_and(|fov| !(fov > 0.0 && fov < 180.0 && fov.is_finite())) {
+        if lens_hfov.is_some_and(|fov| !(fov > 0.0 && fov < 180.0 && fov.is_finite())) {
             return Err(Error::PyO3(PyValueError::new_err(
                 "sensor_camera lens_hfov must be finite and between 0 and 180 degrees",
             )));
         }
         let fov = fov
             .or_else(|| {
-                resolved_lens_hfov
-                    .map(|hfov| impeller_wkt::vertical_fov_from_hfov(hfov, width, height))
+                lens_hfov.map(|hfov| impeller_wkt::vertical_fov_from_hfov(hfov, width, height))
             })
             .unwrap_or(90.0);
         if !(fov > 0.0 && fov < 180.0 && fov.is_finite()) {
@@ -795,9 +814,6 @@ impl WorldBuilder {
                 "sensor_camera fov must be finite and between 0 and 180 degrees",
             )));
         }
-        let fps = fps
-            .or_else(|| preset.map(|preset| preset.fps))
-            .unwrap_or(30.0);
         if !(near > 0.0 && far > near && near.is_finite() && far.is_finite()) {
             return Err(Error::PyO3(PyValueError::new_err(
                 "sensor_camera requires finite clipping planes with 0 < near < far",
@@ -814,32 +830,19 @@ impl WorldBuilder {
                 ));
             }
         }
-        if matches!(format, "gray8" | "h264") && (width % 2 != 0 || height % 2 != 0) {
+        if matches!(format, "gray8" | "h264")
+            && (!width.is_multiple_of(2) || !height.is_multiple_of(2))
+        {
             return Err(Error::PyO3(PyValueError::new_err(
                 "sensor_camera gray8 and h264 width and height must be even",
             )));
         }
-        if !matches!(
-            effect,
-            "normal" | "thermal" | "night_vision" | "depth" | "lwir"
-        ) {
-            return Err(Error::PyO3(PyValueError::new_err(format!(
-                "unsupported sensor camera effect '{effect}'"
-            ))));
-        }
-
-        let mut parsed_effect_params = camera_model
-            .and_then(impeller_wkt::sensor_camera_model_effect_params)
-            .unwrap_or_else(|| serde_json::json!({}));
-        if let Some(params) = effect_params {
-            let overrides = py_json_value(params)?;
-            if !overrides.is_object() {
-                return Err(Error::PyO3(PyValueError::new_err(
-                    "sensor_camera effect_params must be a dictionary",
-                )));
-            }
-            impeller_wkt::merge_json(&mut parsed_effect_params, overrides);
-        }
+        let effect_params = match effect_params {
+            Some(params) => py_json_value(params)?,
+            None => serde_json::json!({}),
+        };
+        impeller_wkt::SensorEffect::parse(effect, &effect_params, ev100)
+            .map_err(|err| Error::PyO3(PyValueError::new_err(format!("sensor_camera {err}"))))?;
 
         let pos_off = [
             *pos_offset.first().unwrap_or(&0.0),
@@ -891,11 +894,11 @@ impl WorldBuilder {
         if !cinematic_look_requires_cinematic(
             cinematic,
             environment.is_some(),
-            ev100.is_some(),
+            ev100.is_some() && effect != "lwir",
             bloom.is_some(),
         ) {
             return Err(Error::PyO3(PyValueError::new_err(
-                "ev100, bloom, and environment require cinematic=True",
+                "bloom and environment require cinematic=True; ev100 requires cinematic=True or effect='lwir'",
             )));
         }
         let bloom = bloom.map(parse_sensor_camera_bloom).transpose()?;
@@ -946,9 +949,8 @@ impl WorldBuilder {
                 rot_offset: rot_off,
                 format: format.to_string(),
                 effect: effect.to_string(),
-                effect_params: parsed_effect_params,
-                camera_model: camera_model.map(str::to_owned),
-                lens_hfov_degrees: resolved_lens_hfov,
+                effect_params,
+                lens_hfov_degrees: lens_hfov,
                 create_frustum,
                 show_ellipsoids,
                 frustums_color: color_from_vec(
@@ -1063,6 +1065,9 @@ impl WorldBuilder {
                 liveness_port,
                 optimize: _,
             } => {
+                if let Some(plan) = std::env::var_os(::s10::PLAN_ENV) {
+                    self.check_plan(Path::new(&plan), &path, addr, optimize)?;
+                }
                 // Safety: set before the sim runtime thread starts; used only by this process's
                 // final `ELODIN_SIM_SUMMARY_JSON` emission.
                 unsafe {
@@ -1082,6 +1087,7 @@ impl WorldBuilder {
                     backend,
                     workers,
                     timing.unwrap_or_default(),
+                    true,
                 )?;
                 if pre_commit.is_some() {
                     self.reject_shared_writes(&exec)?;
@@ -1095,7 +1101,7 @@ impl WorldBuilder {
                 // from within the simulation callbacks (e.g., post_step)
                 // Also store the thread handle so we can join it before Python cleanup
                 let (recipe_cancel_token, s10_thread_handle) = if !no_s10 && !recipes.is_empty() {
-                    let token = CancelToken::new();
+                    let token = ::s10::CancellationToken::new();
                     let s10_token = token.clone();
                     let handle = std::thread::spawn(move || {
                         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1145,6 +1151,9 @@ impl WorldBuilder {
                     .store(self.validation_failures, atomic::Ordering::Relaxed);
                 let hooks = hook_list(py, pre_commit)?;
                 let (pre_step_counters, post_step_counters) = (counters.clone(), counters.clone());
+                let video_readers = new_video_readers();
+                let (pre_video_readers, post_video_readers) =
+                    (video_readers.clone(), video_readers);
                 let step_callbacks = pre_step.is_some() || post_step.is_some();
                 let synchronous_commits = synchronous_commits || self.uses_history;
                 let db_server = elodin_db::Server::new(&db_path, addr)
@@ -1241,9 +1250,7 @@ impl WorldBuilder {
                                         },
                                         move |tick_count,
                                               db: &Arc<elodin_db::DB>,
-                                              tick_counter: &Arc<std::sync::atomic::AtomicU64>,
-                                              timestamp: Timestamp,
-                                              start_timestamp: Timestamp| {
+                                              timestamp: Timestamp| {
                                             if let Some(ref func) = pre_step {
                                                 Python::with_gil(|py| {
                                                     let tick_count_py = tick_count
@@ -1253,12 +1260,11 @@ impl WorldBuilder {
                                                         });
                                                     let ctx = StepContext::new(
                                                         db.clone(),
-                                                        tick_counter.clone(),
                                                         timestamp,
                                                         tick_count,
-                                                        start_timestamp,
                                                         pre_step_cancel_token.clone(),
                                                         pre_step_counters.clone(),
+                                                        pre_video_readers.clone(),
                                                     );
                                                     match Py::new(py, ctx) {
                                                         Ok(ctx_py) => {
@@ -1281,9 +1287,7 @@ impl WorldBuilder {
                                         },
                                         move |tick_count,
                                               db: &Arc<elodin_db::DB>,
-                                              tick_counter: &Arc<std::sync::atomic::AtomicU64>,
-                                              timestamp: Timestamp,
-                                              start_timestamp: Timestamp| {
+                                              timestamp: Timestamp| {
                                             if let Some(ref func) = post_step {
                                                 Python::with_gil(|py| {
                                                     let tick_count_py = tick_count
@@ -1293,12 +1297,11 @@ impl WorldBuilder {
                                                         });
                                                     let ctx = StepContext::new(
                                                         db.clone(),
-                                                        tick_counter.clone(),
                                                         timestamp,
                                                         tick_count,
-                                                        start_timestamp,
                                                         post_step_cancel_token.clone(),
                                                         post_step_counters.clone(),
+                                                        post_video_readers.clone(),
                                                     );
                                                     match Py::new(py, ctx) {
                                                         Ok(ctx_py) => {
@@ -1502,6 +1505,7 @@ impl WorldBuilder {
                         backend,
                         workers,
                         Timing::Summary,
+                        false,
                     )?;
 
                     let build_time_ms = exec.profiler_mut().build.mean();
@@ -2038,6 +2042,7 @@ impl WorldBuilder {
             backend,
             workers,
             timing.unwrap_or_default(),
+            false,
         )?;
         let db_path = match db_path {
             Some(p) => PathBuf::from(p),
@@ -2347,7 +2352,7 @@ fn hook_runner(
     channels: &Channels,
     db: Option<Arc<elodin_db::DB>>,
     counters: &Arc<CallbackCounters>,
-    recipe_cancel_token: Option<CancelToken>,
+    recipe_cancel_token: Option<::s10::CancellationToken>,
 ) -> Box<dyn PreCommit + Send> {
     if let Ok(native) = hook.downcast_bound::<NativeStepHook>(py) {
         return native.get().runner(channels);
@@ -2409,6 +2414,7 @@ impl WorldBuilder {
         backend: &str,
         workers: usize,
         timing: Timing,
+        reuse_lowering: bool,
     ) -> Result<WorldExec, Error> {
         let (engine, _device, jax_gpu) = parse_backend_config(backend)?;
         let mut start = time::Instant::now();
@@ -2437,8 +2443,12 @@ impl WorldBuilder {
                 Ok(WorldExec::Jax(Box::new(exec)))
             }
             BackendEngine::Cranelift => {
-                let tick_exec =
-                    crate::cranelift_compile::compile_cranelift_module(py, &compiled_sys, &world)?;
+                let tick_exec = crate::cranelift_compile::compile_cranelift_module(
+                    py,
+                    &compiled_sys,
+                    &world,
+                    reuse_lowering,
+                )?;
                 let mut exec = crate::cranelift_exec::CraneliftWorldExec::new(world, tick_exec);
                 exec.profiler.build.observe(&mut start);
                 Ok(WorldExec::Cranelift(Box::new(exec)))

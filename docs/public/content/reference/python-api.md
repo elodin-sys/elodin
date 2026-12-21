@@ -52,31 +52,30 @@ The Elodin simulation world.
     Load a GLB asset as an Elodin Scene Archetype.
     - `url`: the URL or filepath of the GLB asset
 
-- `sensor_camera(entity, name, width=None, height=None, fov=None, near=0.01, far=1000.0, pos_offset=[0,0,0], rot_offset=[0,0,0], format="rgba", effect="normal", effect_params={}, camera_model=None, lens_hfov=None, create_frustum=False, show_ellipsoids=False, frustums_color=None, projection_color=None, frustums_thickness=0.006, frustums_up_marker="none", frustums_up_marker_overlay=True, fps=None, cinematic=False, ev100=None, bloom=None, environment=None, frustums_face_alpha=0.17647059)` -> None
+- `sensor_camera(entity, name, width, height, fov=None, near=0.01, far=1000.0, pos_offset=[0,0,0], rot_offset=[0,0,0], format="rgba", effect="normal", effect_params={}, lens_hfov=None, create_frustum=False, show_ellipsoids=False, frustums_color=None, projection_color=None, frustums_thickness=0.006, frustums_up_marker="none", frustums_up_marker_overlay=True, fps=30.0, cinematic=False, ev100=None, bloom=None, environment=None, frustums_face_alpha=0.17647059)` -> None
 
     Register a virtual sensor camera on an entity. The headless GPU render-server emits one frame per camera every `1 / fps` µs of simulation time and pushes the bytes back to the database. The simulation reads frames asynchronously with `ctx.read_msg("entity.name", timestamp=...)`.
 
     - `entity` : [elodin.EntityId], the entity the camera is attached to.
     - `name` : `string`, the camera name. Combined with the entity name to form the full identifier (e.g., entity `"drone"` + name `"scene_cam"` → `"drone.scene_cam"`).
-    - `width` : `int | None`, frame width in pixels. Required unless supplied by `camera_model`.
-    - `height` : `int | None`, frame height in pixels. Required unless supplied by `camera_model`.
-    - `fov` : `float | None`, vertical field of view in degrees. Defaults to `90.0` without a model. Mutually exclusive with `lens_hfov`.
+    - `width` : `int`, frame width in pixels.
+    - `height` : `int`, frame height in pixels.
+    - `fov` : `float | None`, vertical field of view in degrees. Defaults to `90.0`. Mutually exclusive with `lens_hfov`.
     - `near` : `float`, near clipping plane, defaults to `0.01`.
     - `far` : `float`, far clipping plane, defaults to `1000.0`.
     - `pos_offset` : `list[float]`, body-frame translation from the entity origin in metres, defaults to `[0, 0, 0]`. Applied first.
     - `rot_offset` : `list[float]`, body-frame rotation as `[roll, pitch, yaw]` in **degrees** (intrinsic X/Y/Z, aerospace convention), defaults to `[0, 0, 0]` (camera looks along body +X with body +Z as up). Applied around the camera's own axes after `pos_offset` and inherits the entity's attitude — when the host banks, the camera image banks with it.
     - `format` : `string`, `"rgba"` (RGBA8), `"gray8"` (luma), or `"h264"` (Annex-B encoded in the render server). `h264` uses a GPU encoder when available (`h264_nvenc`, `h264_videotoolbox`) and OpenH264 otherwise. Override with `ELODIN_H264_ENCODER=cpu|auto|<ffmpeg-name>`. Defaults to `"rgba"`.
     - `effect` : `string`, final GPU sensor-output effect: `"normal"`, `"thermal"`, `"night_vision"`, `"depth"`, or `"lwir"`. Defaults to `"normal"`. `"depth"` uses real linearized camera depth.
-    - `effect_params` : `dict`, effect-specific nested parameters. LWIR supports `palette`, `agc`, `dde`, `mtf_blur_px`, detector noise, scene temperatures, atmospheric transmission, and `sky_offset_dn` (cosmetic sky black level). Auto AGC adapts from the scene temperature statistics with sky masked out and freezes on sky-only views.
-    - `camera_model` : `string | None`, calibrated camera preset. `"boson640p"` supplies 640×512, 60 Hz, the Boson+ detector defaults, and an 18° horizontal lens.
+    - `effect_params` : `dict`, every look value of the effect; Elodin supplies no defaults. A missing, unknown, or out-of-range key raises `ValueError` naming each offending key. See [sensor effect parameters](#sensor-effect-parameters).
     - `lens_hfov` : `float | None`, physical horizontal field of view in degrees. Converted to vertical `fov` using the resolved image aspect ratio. Mutually exclusive with `fov`.
     - `create_frustum` : `bool`, draw this camera's 3D frustum in schematic viewports that enable `show_frustums`. Defaults to `False`.
     - `frustums_color` : three- or four-element normalized RGB(A) list for the frustum edges.
     - `projection_color` : three- or four-element normalized RGB(A) list for the separate 2D far-plane projection overlay.
     - `show_ellipsoids` : `bool`, render ellipsoid debug objects in this sensor camera. Defaults to `False`.
-    - `fps` : `float | None`, target rendering rate in frames per second of sim time. The renderer treats this as a target — if the GPU cannot sustain it (e.g., several high-resolution cameras), frames are spaced further apart in sim time but the simulation never blocks. Defaults to the camera-model rate, or `30.0` without a model.
+    - `fps` : `float | None`, target rendering rate in frames per second of sim time. The renderer treats this as a target — if the GPU cannot sustain it (e.g., several high-resolution cameras), frames are spaced further apart in sim time but the simulation never blocks. Defaults to `30.0`.
     - `cinematic` : `bool`, same meaning as KDL `viewport cinematic=#true`. When true, the sibling render-server loads the cinematic Earth stack for this camera. Defaults to `False`.
-    - `ev100` : `float | None`, camera exposure. With `cinematic=True` the default is `13.5`. Requires `cinematic=True`.
+    - `ev100` : `float | None`, camera exposure. With `cinematic=True` the default is `13.5`. Required with `effect="lwir"`, where it sets the exposure of the scene pass the pseudo-temperature is derived from; otherwise requires `cinematic=True`.
     - `bloom` : `dict | None`, viewport bloom settings (`preset`, `intensity`, `threshold`, `threshold_softness`). `None` with `cinematic=True` uses the cinematic preset. Requires `cinematic=True`.
     - `environment` : `dict | None`, schematic `environment { }` (`sun`, `ambient_scale`, `sky_color`, `atmosphere`, `earth`). `earth` may be `True` for the house look. Omitted with `cinematic=True` implies Earth, a 100 klx sun, and ambient `0.05`. Requires `cinematic=True`.
     - `frustums_face_alpha` : `float`, opacity of the filled 3D frustum volume from `0.0` to `1.0`, independent of edge and 2D-projection alpha. Defaults to the historical `45/255` (`0.17647059`).
@@ -91,24 +90,16 @@ The Elodin simulation world.
 
 - `thermal_tag(entity, temperature_c, emissivity=1.0)` -> None
 
-    Assign an apparent LWIR surface temperature to an entity's rendered mesh. LWIR sensor cameras render tagged entities through a temperature mask, allowing an object's thermal polarity to differ from its visible color.
+    Assign an apparent LWIR surface temperature to an entity's rendered mesh, allowing an object's thermal polarity to differ from its visible color. `lwir` sensor cameras blend the tagged temperature over the scene temperature by `emissivity`: at `1.0` it replaces the scene temperature, and at `0.0` the tag is invisible. Tagged meshes are occluded by ordinary scene geometry.
     - `entity` : [elodin.EntityId], the entity whose `object_3d` visual is tagged.
     - `temperature_c` : `float`, apparent surface temperature in degrees Celsius.
     - `emissivity` : `float`, value from `0.0` to `1.0`. Defaults to `1.0`.
 
     ```python
+    from boson640p import BOSON_640P  # examples/rc-jet/boson640p.py
+
     world.thermal_tag(target_drone, temperature_c=18.0, emissivity=0.92)
-    world.sensor_camera(
-        entity=aircraft,
-        name="ir_cam",
-        camera_model="boson640p",
-        lens_hfov=18.0,
-        effect="lwir",
-        effect_params={
-            "palette": "white_hot",
-            "agc": {"mode": "auto", "low": 0.01, "high": 0.99},
-        },
-    )
+    world.sensor_camera(entity=aircraft, name="ir_cam", **BOSON_640P)
     ```
 
 - `run(system, simulation_rate, generate_real_time, telemetry_rate, default_playback_speed, max_ticks, optimize, is_canceled, pre_step, post_step, db_path, interactive, start_timestamp, log_level, backend, on_receipt, workers, pre_commit, timing, synchronous_commits, determinism_trace)` -> None
@@ -117,13 +108,13 @@ The Elodin simulation world.
     - `system` : [elodin.System], the systems to run, can be supplied as a list of systems delineated by pipes.
     - `simulation_rate` : `float`, optional, simulation frequency in Hz. Defaults to `120.0`.
     - `generate_real_time` : `bool`, optional, if `True`, pace tick generation to real time (default `False`).
-    - `telemetry_rate` : `float | None`, optional, DB commit/sync frequency in Hz. Defaults to `simulation_rate`. Must evenly divide `simulation_rate`.
+    - `telemetry_rate` : `float | None`, optional, DB commit/sync frequency in Hz. Defaults to `simulation_rate`. Must evenly divide `simulation_rate`. Each telemetry frame batches `simulation_rate / telemetry_rate` physics ticks, and `pre_step`, `pre_commit`, and `post_step` run once per frame.
     - `default_playback_speed` : `float`, optional, the default playback speed of the Elodin client when running this simulation, defaults to 1.0 (real-time).
     - `max_ticks` : `integer`, optional, the maximum number of ticks to run the simulation for before stopping.
     - `optimize` : `bool`, optional flag to enable runtime optimizations for the simulation code, defaults to `False`. If optimizations are enabled, the simulation will start slower but run faster.
     - `is_canceled` : `Callable[[], bool]`, optional, a polling function checked during the simulation loop. If it returns `True`, the simulation exits gracefully. Useful for integrating with external control systems (e.g., a GUI stop button, or a watchdog timeout).
-    - `pre_step` : `Callable[[int, StepContext], None]`, optional, a callback function called **before** each simulation tick. Receives the tick number and a [elodin.StepContext] for direct database access. Useful for injecting external data (e.g., from hardware-in-the-loop systems) before the physics step runs.
-    - `post_step` : `Callable[[int, StepContext], None]`, optional, a callback function called **after** each simulation tick. Receives the tick number and a [elodin.StepContext] for direct database access. Useful for reading simulation results and sending data to external systems (e.g., SITL flight controllers).
+    - `pre_step` : `Callable[[int, StepContext], None]`, optional, a callback function called **before** each telemetry frame. Receives the frame's first simulation tick number and a [elodin.StepContext] for direct database access. Useful for injecting external data (e.g., from hardware-in-the-loop systems) before the physics step runs.
+    - `post_step` : `Callable[[int, StepContext], None]`, optional, a callback function called **after** each telemetry frame. Receives the frame's last simulation tick number and a [elodin.StepContext] for direct database access. Useful for reading simulation results and sending data to external systems (e.g., SITL flight controllers).
     - `db_path` : `string`, optional, the path to the database directory. If not provided, a temporary database is created. When provided, Elodin records project-local Python source files to `{db_path}/simulation_source/` for analysis and provenance.
     - `interactive` : `bool`, optional, controls simulation behavior after reaching `max_ticks`, defaults to `True`. When `True`, the simulation pauses but remains running for continued interaction in the Elodin editor. When `False`, the simulation terminates completely after reaching `max_ticks`.
     - `start_timestamp` : `int`, optional, the starting timestamp for the simulation in microseconds. If `None` (default), uses the current system time (epoch-based). Set to `0` for zero-based timing where the simulation starts at `t=0`.
@@ -131,12 +122,14 @@ The Elodin simulation world.
     - `backend` : `str`, optional, execution backend. Defaults to `"cranelift"`. Supported values are `"cranelift"` (CPU), `"jax-cpu"`, and `"jax-gpu"`.
     - `on_receipt` : `Callable[[dict], None]`, optional, called with the run's [receipt](#run-receipts) when it stops.
     - `workers` : `int`, optional, threads the Cranelift backend runs independent calls on, the simulation thread included: entity chunks of `@el.map` systems and the per-entity calls of `@el.map_seq`. Defaults to `1`. Results do not depend on the count once it is above `1`; going from `1` to more can change the last bits of reductions. `to_jax(workers=...)` traces systems the same way.
-    - `pre_commit` : a callable `(tick, WorldStepContext)`, an [elodin.NativeStepHook], or a list of them run in order, called after each tick and before its DB commit. See [pre-commit hooks](#pre-commit-hooks).
+    - `pre_commit` : a callable `(tick, WorldStepContext)`, an [elodin.NativeStepHook], or a list of them run in order, called after each telemetry frame (with the frame's last tick number) and before its DB commit. See [pre-commit hooks](#pre-commit-hooks).
     - `timing` : [elodin.Timing], optional, what the receipt measures. Defaults to `Timing.summary()`.
     - `synchronous_commits` : `bool`, optional, has each commit in the DB, and `last_updated` past it, before the next cycle's `pre_commit` hooks run, so at most one commit is ever in flight. The writer thread still appends it, during the pacing and the next systems step, and the next cycle waits for it before its hooks; the receipt counts that wait in `commit`. The loop then also waits out DB write stalls, so keep the DB on storage that does not stall. Defaults to `False`.
     - `determinism_trace` : [elodin.DeterminismTrace], optional, records the run's [deterministic witness](#deterministic-witnesses).
 
     When neither `pre_step` nor `post_step` is given, no component sets `wait_for_write`, no history handle or timestamped writer was prepared, and `synchronous_commits` is `False`, a writer thread appends each commit to the DB, so DB stalls stay off the simulation thread. Clients then see a commit, and `last_updated` move past it, up to a few cycles later. The receipt's `sync.commits` says which way the run committed: `write_behind` or `synchronous`.
+
+    A repeat launch reuses work from the previous one; see [startup caching](#startup-caching).
 
 - `build(system, simulation_rate, generate_real_time, telemetry_rate, default_playback_speed, max_ticks, optimize, db_path, backend, start_timestamp, workers, timing)` -> `elodin.Exec`
 
@@ -182,6 +175,10 @@ The Elodin simulation world.
 
     The same for the message log `name` (e.g. `"drone.scene_cam"`), which may not exist yet when it is prepared.
 
+- `prepare_video_history(name, format="rgba")` -> `elodin.HistoryHandle`
+
+    The imported MP4 indexed by component `name`, for `WorldStepContext.read_at`. `format` is `"rgba"` or `"annexb"`, with the same meaning as `StepContext.read_video_at`. `exact` matches that frame's timestamp; `at_or_before` holds the previous frame.
+
 - `prepare_timestamped_writer(fields)` -> `elodin.TimestampedWriter`
 
     Resolve once the components that `WorldStepContext.defer_write` appends to: `fields` maps each value's key to an `entity.component` pair, which must be marked `external_control` so the simulation never writes it.
@@ -193,6 +190,37 @@ The Elodin simulation world.
 - `replay_pre_commit(trace, pre_commit, live=False)` -> `dict`
 
     Run `pre_commit`, the same list of hooks as the run that recorded the witness file `trace`, on the rows it kept exactly, without the systems, recipes or DB, and compare what each hook writes with the recording. Uses the witness last prepared on this world. Before each hook, the world holds the rows that hook saw in the run, and its external channels hold the recorded bytes unless `live`. Hooks whose stage the witness leaves out are not run. Stops at the first mismatch. Returns `ticks` replayed, `skipped_ticks` that kept only digests, `records` and `bytes` compared, and `first_mismatch` or `None`.
+
+### Sensor effect parameters
+
+`sensor_camera(effect_params=...)` must state every key of its effect, so each sensor module's characterization lives in the simulation. Keep one profile dict per module and splat it, as [examples/rc-jet/boson640p.py](https://github.com/elodin-sys/elodin/blob/main/examples/rc-jet/boson640p.py) (Boson+ 640) and the Falcon 9 `IR_CAM_EFFECT_PARAMS` do. `normal` and `depth` take no keys. `thermal` takes `palette`, `contrast` (`0..=100`) and `noise_sigma` (`0..=1`); `night_vision` takes `gain` (`0..=100`) and `noise_sigma` (`0..=1`).
+
+`lwir` also requires the camera's `ev100` (`-10..=30`). Temperatures are in °C within `-100..=3000`; DN are 8-bit output counts.
+
+| Key | Range | Meaning |
+|---|---|---|
+| `palette` | `white_hot`, `black_hot`, `ironbow` | Output palette |
+| `t_air_c`, `t_sky_zenith_c` | °C | Air and horizon-haze temperature; cold zenith sky |
+| `t_base_c`, `sun_gain` | °C, `0..=1000` | Surface temperature is `t_base_c + sun_gain * (2 * luminance - 1)` |
+| `transmission_km` | `0.001..=1000` | Atmospheric e-folding distance toward `t_air_c` |
+| `clutter_sigma_c` | `0..=50` | RMS of world-anchored terrain temperature detail; `0` disables it |
+| `clutter_scale_m`, `clutter_gain`, `clutter_octaves` | `0.01..=10000`, `0..=1`, integer `1..=8` | Coarsest clutter wavelength, amplitude ratio per halving, octave count. Octaves finer than the pixel footprint fade out |
+| `dde` | `0..=8` | Digital detail enhancement gain |
+| `mtf_blur_px` | `0..=1` | Optical blur, as a weight toward the 4-neighbour mean |
+| `vignette` | `0..=1` | Edge darkening |
+| `sky_offset_dn` | `0..=32` | Cosmetic black level on untagged sky |
+| `temporal_noise_sigma_dn`, `column_fpn_sigma_dn` | `0..=64` | Per-frame noise; fixed column pattern |
+| `dead_pixel_ppm` | `0..=1000000` | Stuck pixels per million |
+| `agc.mode` | `auto`, `manual` | `manual` holds `min_c`..`max_c` at `gamma`; `auto` starts there and adapts |
+| `agc.min_c`, `agc.max_c`, `agc.gamma` | °C, °C, `0.1..=10` | Display window and transfer gamma |
+| `agc.low`, `agc.high` | `0..=1` | Histogram percentiles mapped to the window edges |
+| `agc.target_median`, `agc.hot_tail_median` | `0.05..=0.95` | Output median target; target once the clipped hot tail fills the excluded percentile |
+| `agc.smoothing` | `0..=0.999` | Weight kept from the previous window at each update |
+| `agc.min_span_c`, `agc.max_span_c` | `0.001..=3100` | Window span limits |
+| `agc.gamma_range` | `[low, high]` within `0.1..=10` | Adaptive gamma limits |
+| `agc.min_ground_fraction` | `0..=1` | Below this non-sky fraction the window holds |
+| `agc.stats_range_c` | `[low, high]` °C | Range of the 8-bit statistics map; narrower gives finer bins |
+| `agc.update_hz` | `0.01..=1000` | Statistics readback rate |
 
 ### Backend Selection
 
@@ -210,6 +238,28 @@ If `ELODIN_BACKEND` is set, it takes precedence over the `backend=` argument pas
 # Force GPU backend regardless of backend= passed in Python
 ELODIN_BACKEND=jax-gpu python main.py
 ```
+
+### Startup caching
+
+`elodin run` and `elodin editor` reuse three kinds of work from the previous launch of the same script, so a repeat launch reaches its first tick sooner:
+
+| What is reused | Reused while | Turn it off |
+|---|---|---|
+| The launch plan: the simulation and its [s10 recipes](/reference/s10) | The script declares the same recipes | `ELODIN_PLAN_CACHE=0` |
+| XLA kernels JAX compiles for eager `jax.numpy` calls while the world is built | Always; JAX keys each kernel on its content | `JAX_ENABLE_COMPILATION_CACHE=false` |
+| The StableHLO that `run()` lowers the systems to, on the Cranelift backend | The inputs listed below are unchanged | `ELODIN_LOWER_CACHE=0` |
+
+The launch plan is checked as the simulation starts. If the script's recipes changed, it exits before compiling and the CLI relaunches it once with the new plan, so a recipe change costs one extra start of the script. Set `ELODIN_PLAN_CACHE=0` for a script that generates config files read by its sidecars before `world.run()`.
+
+The StableHLO is reused while all of these are unchanged:
+
+- the contents of the loaded Python modules outside `site-packages`, and the size and modification time of every other loaded module, so installing a different package version counts as a change;
+- the size and modification time of every file the script opened for reading after `import elodin` (excluding files created or truncated by the same process first), such as a weights file loaded with `np.load` or a table loaded with `json.load`;
+- the environment variables (excluding Elodin runtime/output variables and any comma-separated names listed in `ELODIN_LOWER_CACHE_IGNORE_ENV`), the command-line arguments, and the shapes and types of the world's components.
+
+A reuse prints `reusing the previous launch's StableHLO`. Values that change between launches without passing through those inputs are not noticed: files read before `import elodin` or by native code, and unseeded randomness or the wall clock baked into a system. Set `ELODIN_LOWER_CACHE=0` for a script that depends on them. `ELODIN_LOWER_CACHE=verify` lowers anyway and fails if the result differs from the saved StableHLO, which checks that a script is safe to reuse.
+
+`build()`, the `bench` command, Monte Carlo runs (`ELODIN_MONTE_CARLO_CONTEXT`), and any `run()` after the first in a process always lower unless `ELODIN_LOWER_CACHE` is set explicitly. Kernels and StableHLO live in the Elodin cache directory (`~/.cache/elodin-cli` on Linux). If `JAX_COMPILATION_CACHE_DIR` is set, JAX's own settings are left alone.
 
 ### _class_ `elodin.jaxsim.JaxSim`
 
@@ -288,7 +338,7 @@ Integer reference identifier for entities in Elodin.
 
 ### _class_ `elodin.StepContext`
 
-Context object passed to `pre_step` and `post_step` callbacks, providing direct database read/write access. This enables Software-In-The-Loop (SITL) and Hardware-In-The-Loop (HITL) workflows where external systems need to exchange data with the simulation at each tick.
+Context object passed to `pre_step` and `post_step` callbacks, providing direct database read/write access. This enables Software-In-The-Loop (SITL) and Hardware-In-The-Loop (HITL) workflows where external systems need to exchange data with the simulation on each telemetry frame (every tick when `telemetry_rate` equals `simulation_rate`).
 
 `StepContext` provides direct database access within the same process, avoiding the overhead of a separate TCP connection. This is essential for high-frequency lockstep synchronization with external flight controllers or sensor systems. [SITL & HITL](/reference/sitl-hitl) compares it with `pre_commit` hooks.
 
@@ -361,13 +411,15 @@ Context object passed to `pre_step` and `post_step` callbacks, providing direct 
     Use `timestamp=ctx.timestamp - latency_us` to read a sensor camera frame as it would have appeared `latency_us` µs ago. This is how you model camera latency in flight-software-in-the-loop simulations.
     {% end %}
 
-- `truncate()` -> None
+- `read_video_at(name, timestamp, format="rgba")` -> `tuple[int, numpy.ndarray] | None`
 
-    Truncate all component data and message logs in the database, resetting the tick counter to 0. This clears all stored time-series data while preserving component schemas and metadata.
+    Read one video frame at or before `timestamp`. The return is the same shape as `read_msg_at`: the selected frame's timestamp and a flat `uint8` array. A time before the first frame returns `None`.
 
-    Use this to control the freshness of the database and ensure reliable data from a known tick. Common use case: clearing warmup data before starting the actual simulation run.
+    An MP4 imported with `elodin-db import-video` is decoded from its frame index. The `-1` sample that ends the clip also returns `None`. A message log of the same name is returned as stored when `format` matches the payload.
 
-    After `truncate()`, any subsequent `write_component()` calls in the same callback will write at the start timestamp (tick 0), preventing `TimeTravel` errors on the next tick.
+    - `name` : `string`, the imported component name (e.g., `"archive.cam"`) or the message name (e.g., `"ball.cam"`).
+    - `timestamp` : `int`, microseconds since epoch.
+    - `format` : `"rgba"` (pixels, `height * width * 4` for an imported frame) or `"annexb"` (one H.264 access unit; imported keyframes start with SPS and PPS). A raw sensor-camera message is `"rgba"`. An H.264 message is `"annexb"`.
 
 - `stop_recipes()` -> None
 
@@ -464,7 +516,7 @@ def log_with_timestamps(tick: int, ctx: el.StepContext):
 
 ### Pre-commit hooks
 
-A `pre_commit` hook runs after each tick and before its DB commit, on world columns resolved once with `World.prepare_component` and `World.prepare_batch`. Unlike `post_step`, it does not go through the DB: what it reads is the tick's result, and what it writes reaches the world, the same commit, and the systems on the next tick. [SITL & HITL](/reference/sitl-hitl) explains when to use each.
+A `pre_commit` hook runs after each telemetry frame and before its DB commit, on world columns resolved once with `World.prepare_component` and `World.prepare_batch`. Unlike `post_step`, it does not go through the DB: what it reads is the frame's result, and what it writes reaches the world, the same commit, and the systems on the next frame. [SITL & HITL](/reference/sitl-hitl) explains when to use each.
 
 ```python
 exchange = world.prepare_batch({
@@ -624,7 +676,7 @@ A mismatch names the `tick`, the `stage`, the `hook`, the record by its `kind` (
 
 A file is the magic `ELWITNES`, the format version (`1`) and a JSON header with the schema, its digest and the labels; then one frame per tick, with the tick, its timestamp, a digest per hashed record and, when kept, every record's bytes; then a JSON trailer with the tick count, the root and the run's failure, if any. A version other than `1` is refused. Comparison never looks at the labels.
 
-Any program can write one; [many-agents-cpp](https://github.com/elodin-sys/elodin/blob/main/examples/many-agents-cpp/cpp/witness.cpp) does from C++. All integers are little-endian:
+Any program can write one; C and C++ programs can use `libelodin_model`'s [`elodin_witness.h`](https://github.com/elodin-sys/elodin/blob/main/libs/elodin-model/include/elodin_witness.h), as [many-agents-cpp](https://github.com/elodin-sys/elodin/tree/main/examples/many-agents-cpp) does. All integers are little-endian:
 
 ```text
 file    := "ELWITNES" version:u32 header_len:u32 header_json frame* trailer

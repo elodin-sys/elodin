@@ -29,7 +29,7 @@ remain available.
 
 | Mode | `terrain` | Display |
 | --- | --- | --- |
-| Legacy | `None` | The existing GLB or world mesh defined in your schematic. |
+| Legacy | `None` | The existing GLB defined in your schematic. |
 | Aerial | `el.Terrain.aerial()` | Streamed terrain with aerial images. |
 | Photo 3D | `el.Terrain()` | Streamed photogrammetry, including buildings where covered. |
 | Prepared assets | `el.Terrain.from_asset("terrain/Falcon9/tileset.json")` | Scenery served with the DB, in native and WASM editors. |
@@ -75,8 +75,8 @@ elodin editor --offline sim.py
 ```
 
 The first command runs without the editor; the second opens it. Recorded sensor
-cameras wait for initial terrain loading before emitting images; their frames remain
-asynchronous. Preparation does not add simulation lockstep.
+cameras emit asynchronously while terrain streams into the scene. Preparation does
+not add simulation lockstep.
 
 After validation, version the package with the simulation:
 
@@ -132,21 +132,23 @@ tag to the DB's HTTP base URL. Terrain assets come from the DB automatically;
 missing Photo 3D tiles stream as needed. Add `?offline=1` to disable
 terrain-provider requests while retaining access to the DB and its assets.
 
-Particles and atmosphere require WebGPU. See the
-[browser editor README](https://github.com/elodin-sys/elodin/tree/main/apps/elodin-web)
-for deployment and database URL configuration.
+Particles and atmosphere require WebGPU. On Linux, Chrome, Brave, and Firefox
+each need a browser setting before the status bar will show `WebGPU`. See
+[Particles on Linux](https://github.com/elodin-sys/elodin/tree/main/apps/elodin-web#particles-on-linux)
+in the browser editor README.
 
 ## Startup and outages
 
-When `elodin editor` launches a simulation with streamed terrain, the simulation
-stays at t=0 until the initial terrain is ready. Loading has no interactive
-deadline. If Cesium reports an error, the editor disables streamed terrain,
-restores the schematic's fallback scenery, and starts the simulation. Reload the
-schematic to retry.
-
-Live connections are never paused. Automated fixed-view captures remain strict:
-`ELODIN_CESIUM_CAPTURE_TIMEOUT` bounds terrain loading, and an error or timeout
-exits without writing a terrain screenshot.
+- No terrain loading screen. The editor stays interactive while tiles load.
+- Available tiles render after decoding and GPU upload; missing detail streams
+  in the background. Hybrid mode preserves prepared detail during provider outages.
+- Provider errors stay in the logs, without an error window. They do not remove available terrain or stop replay.
+  Reload the schematic to restart a failed source.
+- Simulations, replay, live connections, and normal sensor cameras never wait
+  for terrain. Early frames can contain coarse or missing scenery.
+- Automated fixed-view captures wait for complete terrain.
+  `ELODIN_CESIUM_CAPTURE_TIMEOUT` bounds the wait; errors and timeouts exit
+  without writing a terrain screenshot.
 
 ```python
 import elodin as el

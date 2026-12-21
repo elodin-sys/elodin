@@ -95,7 +95,8 @@ python3 libs/elodin-model/package.py build/model build/ElodinModel
 ```text
 ElodinModel/
   ElodinModelConfig.cmake
-  include/elodin_model.h, elodin_model.hpp, elodin_step_hook.h
+  include/elodin_model.h, elodin_model.hpp, elodin_step_hook.h,
+          elodin_witness.h, elodin_witness.hpp
   lib/libelodin_model.so   (libelodin_model.dylib on macOS)
   lib/libelodin_model.a
   schema.json, state.bin, step.o, step.stablehlo.mlir
@@ -310,13 +311,34 @@ first mismatch
 
 ### Writing a witness from C++
 
-A witness records the exact bytes of chosen fields and channels at each stage of each tick, and hashes them into a BLAKE3 tree whose root covers the run. The [Python API](/reference/python-api/#witness-files) gives the file format. many-agents-cpp's [`witness.cpp`](https://github.com/elodin-sys/elodin/blob/main/examples/many-agents-cpp/cpp/witness.cpp) is a writer in about 270 lines, with a portable BLAKE3 in [`blake3.cpp`](https://github.com/elodin-sys/elodin/blob/main/examples/many-agents-cpp/cpp/blake3.cpp). Record the Elodin baseline with `raw=True` first, and match its schema. Three parts are subtle:
+A witness records the exact bytes of chosen fields and channels at each stage of each tick, and hashes them into a BLAKE3 tree whose root covers the run. The [Python API](/reference/python-api/#witness-files) gives the file format. `libelodin_model` writes it: [`elodin_witness.h`](https://github.com/elodin-sys/elodin/blob/main/libs/elodin-model/include/elodin_witness.h) is the C interface, and [`elodin_witness.hpp`](https://github.com/elodin-sys/elodin/blob/main/libs/elodin-model/include/elodin_witness.hpp) wraps it as `elodin::WitnessWriter`. Record the Elodin baseline with `raw=True` first, and take its schema:
 
-- **The schema must be byte-identical.** Elodin hashes the compact JSON of the schema, fields in declaration order, and checks that digest when it opens the file. Write it exactly as Elodin does, and use the entity ids from `elodin_model_entity_id`.
+```sh
+elodin determinism inspect elodin.witness --schema witness-schema.json
+```
+
+Open a writer with that schema, then give it every record's bytes at every tick, in the schema's order:
+
+```cpp
+#include "elodin_witness.hpp"
+
+auto witness = elodin::WitnessWriter::from_schema_file("cpp.witness", "witness-schema.json", labels, /* raw */ true);
+for (uint64_t tick = 0; tick < ticks; ++tick) {
+    witness.begin(tick, static_cast<int64_t>(tick) * TICK_US);
+    witness.add(position.data(), position.size() * sizeof(double));
+    // ... one add for each of witness.records(), in order
+    witness.end();
+}
+const std::string root = witness.finish();
+```
+
+`records()` gives each record's stage, kind, name and bytes per row. The library hashes and writes the records as Elodin does, so `elodin determinism compare` checks them byte for byte. Three parts are still yours:
+
 - **The commit flags follow Elodin's database.** After each commit, a witness records whether each row was recorded, and Elodin records a row only when its bytes differ from the last value recorded for it. Keep the last recorded value of every row, starting from the initial state, and compare bytes.
-- **Label hooks with Elodin's names.** Labels are not hashed, but `elodin determinism replay-hook` finds a native hook by the name, batch and partitions in its label. Name the stand-in for the hook after the hook it replaces.
+- **Label hooks with Elodin's names.** Labels are not hashed, but `elodin determinism replay-hook` finds a native hook by the name, batch and partitions in its label. Name the stand-in for the hook after the hook it replaces, in the labels JSON the writer takes: `{"build": "my_program", "start_timestamp": 0, "hooks": [{"name": "many_agent_step", "batch": "exchange", "partitions": [[0, 24]]}]}`.
+- **Timestamps are relative to the run's start.** A tick's digest covers its timestamp minus the labels' `start_timestamp`, so use the same tick period and start as the baseline.
 
-An empty channel is 32 zero bytes, not the digest of no bytes, and external channels, such as whole replies with their service times, are kept for replay but never hashed.
+Add an empty record, `add(nullptr, 0)`, for a channel nothing filled that tick. External channels, such as whole replies with their service times, are kept for replay but never hashed.
 
 ### Keep the evidence
 
@@ -357,7 +379,8 @@ The step is the same compiled code in both, so it costs the same. Calling the fl
 | `elodin_model_read` or `elodin_model_write` returns nonzero | The size must equal `elodin_model_component_size` for that component. |
 | `elodin_model_set_workers` returns nonzero | Call it before the first `elodin_model_open`. |
 | Results differ from Elodin in the last bits | Check that the export's `workers` matches the Elodin run, that C++ is compiled with `-ffp-contract=off`, and that both ran on the same machine. The witness names the first byte that differs. |
-| `elodin determinism compare` reports different schemas | Entity ids or order, batch fields or channels differ from the baseline; the error names the first difference. |
+| `elodin determinism compare` reports different schemas | Write the witness with the baseline's schema, from `elodin determinism inspect --schema`, and export the model with the same entities. |
+| `WitnessWriter::end` fails with "witness tick has N records" | Add exactly one record per entry of `records()`, in order, including an empty one for each channel nothing filled. |
 | `replay-hook` says the witness has no native hook | The hook's label needs the hook's name, its batch and a non-empty partition list. |
 | The installed program cannot find the library | Give it a relative runpath and install the library with it; see [Build your program](#build-your-program). |
 | The Linux library fails on another machine with a glibc version error | Build it outside the Nix shell, on the oldest distribution you support. |
@@ -370,7 +393,7 @@ The step is the same compiled code in both, so it costs the same. Calling the fl
 | Example | Shows |
 |---|---|
 | [ball-cpp](https://github.com/elodin-sys/elodin/tree/main/examples/ball-cpp) | The whole path for one body: export, package with both backends and for a generic CPU, a CMake program, relocation, and a CSV that equals Elodin bit for bit |
-| [many-agents-cpp](https://github.com/elodin-sys/elodin/tree/main/examples/many-agents-cpp) | A 24-agent SITL in C++: flight software in-process or as processes, worker threads, pacing, a witness writer, and every check on this page |
+| [many-agents-cpp](https://github.com/elodin-sys/elodin/tree/main/examples/many-agents-cpp) | A 24-agent SITL in C++: flight software in-process or as processes, worker threads, pacing, a witness written with `elodin::WitnessWriter`, and every check on this page |
 
 ## Related docs
 

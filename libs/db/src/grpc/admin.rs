@@ -70,6 +70,9 @@ impl AdminService for AdminServiceImpl {
         &self,
         request: Request<SetDbConfigRequest>,
     ) -> Result<Response<SetDbConfigResponse>, Status> {
+        self.db
+            .ensure_writable()
+            .map_err(|_| Status::failed_precondition("database is read-only"))?;
         let request = request.into_inner();
         self.db
             .apply_set_db_config_from_client(DbSetDbConfig {
@@ -89,6 +92,9 @@ impl AdminService for AdminServiceImpl {
         &self,
         request: Request<SetComponentMetadataRequest>,
     ) -> Result<Response<SetComponentMetadataResponse>, Status> {
+        self.db
+            .ensure_writable()
+            .map_err(|_| Status::failed_precondition("database is read-only"))?;
         let metadata = request
             .into_inner()
             .metadata
@@ -118,6 +124,9 @@ impl AdminService for AdminServiceImpl {
         &self,
         request: Request<tonic::Streaming<PutAssetRequest>>,
     ) -> Result<Response<PutAssetResponse>, Status> {
+        self.db
+            .ensure_writable()
+            .map_err(|_| Status::failed_precondition("database is read-only"))?;
         let mut incoming = request.into_inner();
         let first = incoming
             .message()

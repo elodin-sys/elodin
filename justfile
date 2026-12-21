@@ -100,7 +100,7 @@ _install-bin crate dest:
   {{ if crate == "elodin" { "just prepare-cesium" } else { "true" } }}
   cargo build --release -p {{crate}}
   mkdir -p "{{dest}}"
-  install -m 755 "target/release/{{crate}}" "{{dest}}/"
+  install -m 755 "${CARGO_TARGET_DIR:-target}/release/{{crate}}" "{{dest}}/"
 
 [private]
 _install-py extra_maturin_args="":
@@ -150,6 +150,16 @@ install target="all":
     db)
       just _install-bin elodin-db "$ELODIN_SHELL_BIN"
       ;;
+    elodinsink)
+      cargo build --release -p gst-elodin-plugin
+      case "$(uname -s)" in
+        Darwin) ext=dylib ;;
+        *) ext=so ;;
+      esac
+      dest="$(dirname "$ELODIN_SHELL_BIN")/lib/gstreamer-1.0"
+      mkdir -p "$dest"
+      install -m 755 "${CARGO_TARGET_DIR:-target}/release/libgstelodin.$ext" "$dest/"
+      ;;
     tracy)
       if [ "$(uname -s)" = "Darwin" ]; then
         echo "error: Tracy profiling is only supported on Linux." >&2
@@ -164,8 +174,8 @@ install target="all":
       just _install-py "-F tracy"
       just prepare-cesium
       cargo build --release -p elodin -p elodin-db --features tracy
-      install -m 755 target/release/elodin "$ELODIN_SHELL_BIN/"
-      install -m 755 target/release/elodin-db "$ELODIN_SHELL_BIN/"
+      install -m 755 "${CARGO_TARGET_DIR:-target}/release/elodin" "$ELODIN_SHELL_BIN/"
+      install -m 755 "${CARGO_TARGET_DIR:-target}/release/elodin-db" "$ELODIN_SHELL_BIN/"
       ;;
     web)
       env -u NO_COLOR TRUNK_COLOR=never trunk build --config apps/elodin-web/Trunk.toml
@@ -174,18 +184,23 @@ install target="all":
       just install py
       just install editor
       just install db
+      just install elodinsink
       ;;
     *)
-      echo "usage: just install [py|editor|db|tracy|web|all]" >&2
+      echo "usage: just install [py|editor|db|elodinsink|tracy|web|all]" >&2
       exit 1;;
   esac
 
 # Serve the wasm editor locally (Trunk, wasm-dev). Requires `nix develop`.
-# Some agent shells set NO_COLOR=1; Trunk 0.21 treats that as --no-color=1 and exits.
+# Some agent shells set NO_COLOR=1; Trunk 0.21 treats that as --no-color=1 and exits, so drop it.
 # `db_url` is the asset server (`tcp_port + 1`), written into `<meta name="elodin-web-db">`.
 # An omitted argument keeps a pre-set `ELODIN_WEB_DB`.
 web db_url="":
-  if [ -n "{{db_url}}" ]; then export ELODIN_WEB_DB="{{db_url}}"; fi; TRUNK_COLOR=never trunk serve --config apps/elodin-web/Trunk.toml --cargo-profile wasm-dev
+  if [ -n "{{db_url}}" ]; then export ELODIN_WEB_DB="{{db_url}}"; fi; env -u NO_COLOR TRUNK_COLOR=never trunk serve --config apps/elodin-web/Trunk.toml --cargo-profile wasm-dev
+
+# Same as `web`, serving the screenshot button page.
+web-screenshot db_url="":
+  if [ -n "{{db_url}}" ]; then export ELODIN_WEB_DB="{{db_url}}"; fi; env -u NO_COLOR TRUNK_COLOR=never trunk serve screenshot.html --config apps/elodin-web/Trunk.toml --cargo-profile wasm-dev
 
 # Build the wasm editor into apps/elodin-web/dist. Same `db_url` as `just web`.
 web-release db_url="":

@@ -2,6 +2,7 @@
  * each step moves each room's temperature toward its ambient temperature by the time step. */
 #include "elodin_model.h"
 #include "elodin_step_hook.h"
+#include "elodin_witness.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -211,6 +212,18 @@ static void reports_failures(const ElodinModelProgram *program)
     elodin_model_destroy(run);
 }
 
+/* The witness writer refuses what it cannot write, before it creates a file. */
+static void refuses_bad_witnesses(void)
+{
+    CHECK(elodin_witness_open(NULL, "{}", 2, NULL, 0, 0) == NULL);
+    CHECK(strstr(elodin_model_error(), "path") != NULL);
+    CHECK(elodin_witness_open("unused.witness", "{", 1, NULL, 0, 0) == NULL);
+    CHECK(strstr(elodin_model_error(), "schema") != NULL);
+    CHECK(elodin_witness_begin_tick(NULL, 0, 0) != ELODIN_MODEL_OK);
+    CHECK(elodin_witness_record_count(NULL) == 0 && elodin_witness_stage_name(NULL, 0) == NULL);
+    elodin_witness_close(NULL);
+}
+
 int main(void)
 {
     describes_the_library();
@@ -225,6 +238,7 @@ int main(void)
     describes_the_model(program);
     steps_reads_and_writes(program);
     reports_failures(program);
+    refuses_bad_witnesses();
     elodin_model_close(program);
     elodin_model_close(NULL);
     CHECK(elodin_model_set_workers(0) == ELODIN_MODEL_OK);

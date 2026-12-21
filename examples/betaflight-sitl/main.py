@@ -350,6 +350,7 @@ class SITLState:
 
     tick: int = 0
     sim_time: float = 0.0
+    warmup_packets: int = 0
     motors: np.ndarray = None
     rc_latch: DelayedRcCommand | None = None
     selected_control: SemanticControl | None = None
@@ -564,6 +565,7 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
 
         warmup_count = 0
         warmup_packets = int(0.5 / config.dt)  # 500ms of warmup at PID rate
+        state[0].warmup_packets = warmup_packets
         for i in range(warmup_packets):
             try:
                 warmup_fdm.timestamp = i * config.dt
@@ -586,6 +588,8 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
     s.tick = tick
     s.sim_time = tick * config.dt
     t = s.sim_time
+    # The firmware rejects FDM packets older than the last warmup packet.
+    packet_time = (s.warmup_packets + tick) * config.dt
 
     # Read current state and due lower-rate samples in one DB transaction.
     # component_batch_operation already returns fresh NumPy arrays, so the
@@ -652,13 +656,13 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
             world_vel=world_vel,
             accel=accel,
             gyro=gyro,
-            timestamp=t,
+            timestamp=packet_time,
             copy=False,
         )
     except (RuntimeError, TypeError, ValueError, IndexError) as e:
         if tick > 5:
             print(f"[SITL] Warning: Could not read sensor data: {e}")
-        buf.timestamp = t
+        buf.timestamp = packet_time
 
     # Send the command retained on the previous tick. A command change resets
     # all sixteen channels, including the ten unused channels, to deterministic
@@ -668,7 +672,7 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
         command_sent.fill_channels(_rc_channels_buffer)
         _rc_channels_command[0] = command_sent
     fdm = buf.build_fdm()
-    _rc_packet.timestamp = t
+    _rc_packet.timestamp = packet_time
 
     s.lockstep_response = False
     s.motor_response = False

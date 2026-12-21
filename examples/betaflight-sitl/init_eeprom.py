@@ -27,12 +27,18 @@ CONFIGURE_COMMANDS = (
     # throttle channel is smoothed to zero. The SITL link is clean and
     # step-wise, so smoothing is unnecessary - disable it.
     "set rc_smoothing = off",
+    # failsafe_delay is in tenths of a second. This firmware's default is 15
+    # (1.5 s) of wall-clock time with no RC frames. A loaded CI host stalls for
+    # about a second between commits, so use the firmware maximum, 200 (20 s),
+    # and keep RX failsafe from holding the motors at zero through takeoff.
+    "set failsafe_delay = 200",
 )
 
 EXPECTED_SETTINGS = (
     ("get gyro_hardware_lpf", "gyro_hardware_lpf = NORMAL"),
     ("get pid_process_denom", "pid_process_denom = 1"),
     ("get rc_smoothing", "rc_smoothing = OFF"),
+    ("get failsafe_delay", "failsafe_delay = 200"),
     ("get trust_mag", "trust_mag = OFF"),
     ("aux", "aux 0 0 0 1700 2100 0 0"),
     ("aux", "aux 1 1 1 1700 2100 0 0"),

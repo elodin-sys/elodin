@@ -59,7 +59,7 @@ This example demonstrates streaming video into Elodin DB and displaying it in th
 
 ## Requirements
 
-- Nix shell (`nix develop` or `nix develop .#run`) — provides GStreamer, x264, SRT, and `elodinsink` on `GST_PLUGIN_PATH`
+- Nix shell (`nix develop` + `just install`, or `nix develop .#run`) — provides GStreamer, x264, SRT, and `elodinsink` on `GST_PLUGIN_PATH`
 - OBS Studio (optional, for the OBS Camera stream)
 
 ## Walkthrough
@@ -73,7 +73,7 @@ nix develop
 # or: nix develop .#run
 ```
 
-Both shells put GStreamer, x264, SRT, and `elodinsink` on `GST_PLUGIN_PATH`. Do not override that path with cargo `target/`.
+Both shells put GStreamer, x264, and SRT on `GST_PLUGIN_PATH`, and `nix develop .#run` also ships the pre-built `elodinsink` plugin. Do not override `GST_PLUGIN_PATH` with cargo `target/`.
 
 ### Step 2: Build the Elodin Tools
 
@@ -81,7 +81,7 @@ Both shells put GStreamer, x264, SRT, and `elodinsink` on `GST_PLUGIN_PATH`. Do 
 just install
 ```
 
-This builds the Elodin Editor, Elodin DB, and all supporting tools.
+This builds the Elodin Editor, Elodin DB, Python SDK, and the `elodinsink` GStreamer plugin into this shell (skip this step in `nix develop .#run`, or run `just install elodinsink` if you only need the plugin).
 
 ### Step 3: Run the Example
 
@@ -94,7 +94,7 @@ The editor opens with a 3D viewport (showing a rolling ball) and three video str
 - **OBS Camera**: Shows "Initializing..." until OBS connects
 - **RTSP Camera**: Shows "No video at this time" until an RTSP source feeds the `rtsp-camera` message (see [RTSP Camera](#rtsp-camera))
 
-The `elodinsink` GStreamer plugin comes from the Nix shell — no cargo plugin build.
+The `elodinsink` GStreamer plugin is staged into this shell's isolated `lib/gstreamer-1.0` directory by `just install` (or provided by `nix develop .#run`).
 
 ### Step 4: Connect OBS Studio (Optional)
 
@@ -219,7 +219,7 @@ If you install the [obs-gstreamer](https://github.com/fzwoch/obs-gstreamer) plug
 ### Setup
 
 1. Install `obs-gstreamer` following its [installation instructions](https://github.com/fzwoch/obs-gstreamer#installation)
-2. On the OBS machine, use a Nix shell (`nix develop` or `nix develop .#run`) so `elodinsink` is on `GST_PLUGIN_PATH`
+2. On the OBS machine, run inside `nix develop` (after `just install elodinsink`) or `nix develop .#run` so `elodinsink` is on `GST_PLUGIN_PATH`
 3. In OBS, go to **Settings** -> **Output** -> **Output Mode: Advanced**
 4. Under the **Streaming** tab, set **Encoder** to **GStreamer**
 5. Set the pipeline to:
@@ -297,7 +297,8 @@ This is normal - the video stream tile defers connection for about 0.5 seconds d
 
 ### `elodinsink` / `x264enc` / `srtsrc` not found
 
-- Re-enter `nix develop` or `nix develop .#run` — those shells set `GST_PLUGIN_PATH`
+- In `nix develop`, run `just install elodinsink` (or `just install`) to install `libgstelodin` into this shell's `lib/gstreamer-1.0` directory on `GST_PLUGIN_PATH`
+- Or run from `nix develop .#run`, which provides the packaged plugin on `GST_PLUGIN_PATH`
 - Confirm with `gst-inspect-1.0 elodinsink` (and `x264enc` / `srtsrc` as needed)
 - Do not set `GST_PLUGIN_PATH` to cargo `target/release` (it also contains `libelodin`, which breaks the GStreamer 1.26 plugin scanner)
 

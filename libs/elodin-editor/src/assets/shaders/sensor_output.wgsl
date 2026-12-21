@@ -12,18 +12,22 @@ struct SensorOutputSettings {
     viewport: vec4<f32>,
     // Bevy camera rotation quaternion, xyzw
     view_rotation: vec4<f32>,
-    // vertical FOV radians, aspect ratio, reserved, reserved
+    // vertical FOV radians, aspect ratio, AGC statistics-map min °C, max °C
     lens: vec4<f32>,
-    // legacy effect param_a, param_b, gamma, reserved
+    // legacy effect param_a, param_b, gamma, sky offset
     legacy: vec4<f32>,
     // air °C, sky zenith °C, terrain base °C, solar/luminance gain °C
     thermal: vec4<f32>,
-    // AGC min °C, max °C, smoothing, DDE strength
+    // AGC min °C, max °C, reserved, DDE strength
     agc: vec4<f32>,
     // MTF blur px, temporal noise DN, column FPN DN, vignette strength
     sensor: vec4<f32>,
-    // transmission km, dead-pixel ppm, low percentile, high percentile
+    // transmission km, dead-pixel ppm, reserved, reserved
     range: vec4<f32>,
+    // terrain clutter RMS °C (0 = off), coarsest wavelength m, octave gain, octaves
+    clutter: vec4<f32>,
+    // camera world position wrapped to the clutter period, reserved
+    clutter_origin: vec4<f32>,
 }
 @group(0) @binding(3) var<uniform> settings: SensorOutputSettings;
 @group(0) @binding(4) var palette_lut: texture_2d<f32>;
@@ -36,10 +40,12 @@ const EFFECT_DEPTH: u32 = 3u;
 const EFFECT_LWIR: u32 = 4u;
 const FLAG_THERMAL_MASK: u32 = 1u;
 const PI: f32 = 3.141592653589793;
-// Fixed physical range of the AGC temperature-map attachment. Must match
-// TEMP_MAP_MIN_C / TEMP_MAP_MAX_C in sensor_camera.rs.
-const TEMP_MAP_MIN_C: f32 = -60.0;
-const TEMP_MAP_MAX_C: f32 = 140.0;
+// Thermal-mask encoding range. Must match ThrusterThermal::{MIN,MAX}_TEMPERATURE_C.
+const THERMAL_MASK_MIN_C: f32 = -100.0;
+const THERMAL_MASK_MAX_C: f32 = 3000.0;
+// Base-octave lattice cells per clutter period. Must match CLUTTER_PERIOD_CELLS
+// in sensor_camera.rs, which wraps the camera position to this period.
+const CLUTTER_PERIOD_CELLS: i32 = 256;
 
 fn hash(value: vec2<f32>) -> f32 {
     var p3 = fract(vec3<f32>(value.xyx) * 0.1031);
@@ -48,7 +54,8 @@ fn hash(value: vec2<f32>) -> f32 {
 }
 
 fn frame_noise(pixel: vec2<f32>) -> f32 {
-    let seed = f32(settings.mode.w);
+    // Full 32-bit seeds swamp f32 precision, collapsing the hash into a grid.
+    let seed = f32(settings.mode.w & 0xffffu);
     let first = max(hash(pixel + vec2(seed * 0.013, seed * 0.037)), 1e-7);
     let second = hash(pixel.yx + vec2(seed * 0.071, seed * 0.019));
     return sqrt(-2.0 * log(first)) * cos(2.0 * PI * second);
@@ -84,6 +91,87 @@ fn world_view_ray(uv: vec2<f32>) -> vec3<f32> {
         -1.0,
     ));
     return normalize(rotate_by_quaternion(camera_ray, settings.view_rotation));
+}
+
+// Uniform in [-1, 1]. Hashing the wrapped cell keeps the noise seamless when
+// the CPU-side origin wraps. Period must be a power of two for the mask.
+fn lattice_value(cell: vec3<i32>, period: i32) -> f32 {
+    let wrapped = bitcast<vec3<u32>>(cell) & vec3(u32(period - 1));
+    var h = (wrapped.x * 73856093u) ^ (wrapped.y * 19349663u) ^ (wrapped.z * 83492791u);
+    h = h * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    return f32(h) / 4294967295.0 * 2.0 - 1.0;
+}
+
+fn value_noise(p: vec3<f32>, period: i32) -> f32 {
+    let base = floor(p);
+    let f = p - base;
+    let u = f * f * (3.0 - 2.0 * f);
+    let c = vec3<i32>(base);
+    let x00 = mix(lattice_value(c, period), lattice_value(c + vec3(1, 0, 0), period), u.x);
+    let x10 = mix(
+        lattice_value(c + vec3(0, 1, 0), period),
+        lattice_value(c + vec3(1, 1, 0), period),
+        u.x,
+    );
+    let x01 = mix(
+        lattice_value(c + vec3(0, 0, 1), period),
+        lattice_value(c + vec3(1, 0, 1), period),
+        u.x,
+    );
+    let x11 = mix(
+        lattice_value(c + vec3(0, 1, 1), period),
+        lattice_value(c + vec3(1, 1, 1), period),
+        u.x,
+    );
+    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
+}
+
+fn camera_offset(uv: vec2<f32>, distance: f32) -> vec3<f32> {
+    let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let tan_half_vertical_fov = tan(settings.lens.x * 0.5);
+    return vec3(
+        ndc.x * settings.lens.y * tan_half_vertical_fov,
+        ndc.y * tan_half_vertical_fov,
+        -1.0,
+    ) * distance;
+}
+
+fn neighbor_camera_offset(uv: vec2<f32>) -> vec3<f32> {
+    let clamped = clamp(uv, vec2(0.0), vec2(1.0));
+    return camera_offset(clamped, view_distance(raw_depth_at(clamped)));
+}
+
+// Zero-mean world-anchored temperature detail finer than the terrain texture.
+fn terrain_clutter(uv: vec2<f32>, distance: f32) -> f32 {
+    let center = camera_offset(uv, distance);
+    let world = settings.clutter_origin.xyz + rotate_by_quaternion(center, settings.view_rotation);
+    // Neighbor depths give the surface footprint, which grows at grazing angles.
+    let pixel = 1.0 / settings.viewport.xy;
+    let footprint = max(
+        length(neighbor_camera_offset(uv + vec2(pixel.x, 0.0)) - center),
+        length(neighbor_camera_offset(uv + vec2(0.0, pixel.y)) - center),
+    );
+
+    var sum = 0.0;
+    var norm = 0.0;
+    var amplitude = 1.0;
+    var wavelength = settings.clutter.y;
+    var period = CLUTTER_PERIOD_CELLS;
+    for (var octave = 0u; octave < u32(settings.clutter.w); octave += 1u) {
+        // Fade octaves below Nyquist so distant terrain does not shimmer.
+        let fade = smoothstep(footprint, 2.0 * footprint, wavelength);
+        if fade > 0.0 {
+            sum += amplitude * fade * value_noise(world / wavelength, period);
+        }
+        norm += amplitude * amplitude;
+        amplitude *= settings.clutter.z;
+        wavelength *= 0.5;
+        period *= 2;
+    }
+    // Lattice values have RMS 1/sqrt(3).
+    return settings.clutter.x * sqrt(3.0) * sum / sqrt(max(norm, 1e-6));
 }
 
 fn sky_temperature(uv: vec2<f32>) -> f32 {
@@ -133,54 +221,106 @@ fn apply_depth(uv: vec2<f32>) -> vec4<f32> {
     return vec4(vec3(1.0 - normalized), 1.0);
 }
 
-fn mask_temperature(uv: vec2<f32>) -> f32 {
+fn thermal_mask_texel(uv: vec2<f32>) -> vec4<f32> {
     let dimensions = vec2<i32>(textureDimensions(thermal_mask));
     let coord = clamp(
         vec2<i32>(uv * vec2<f32>(dimensions)),
         vec2<i32>(0),
         dimensions - vec2<i32>(1),
     );
-    let encoded = textureLoad(thermal_mask, coord, 0).r;
-    if encoded <= 0.0 {
-        return -10000.0;
+    return textureLoad(thermal_mask, coord, 0);
+}
+
+// Alpha-blended R = normalized temperature × emissivity × coverage and
+// G = emissivity × coverage, so G is the thermal weight and R/G the
+// emissivity-weighted temperature, even where particles overlap.
+fn thermal_mask_weight(uv: vec2<f32>) -> f32 {
+    if (settings.mode.z & FLAG_THERMAL_MASK) == 0u {
+        return 0.0;
     }
-    return encoded * 500.0 - 100.0;
+    return clamp(thermal_mask_texel(uv).g, 0.0, 1.0);
 }
 
 fn pseudo_temperature(uv: vec2<f32>) -> f32 {
     let raw_depth = raw_depth_at(uv);
+    var scene_temperature: f32;
     if raw_depth <= 1e-7 {
-        return sky_temperature(uv);
+        scene_temperature = sky_temperature(uv);
+    } else {
+        let color = textureSampleLevel(screen_texture, texture_sampler, uv, 0.0);
+        let lit_luminance = luminance(color.rgb);
+        let distance = view_distance(raw_depth);
+        var surface_temperature =
+            settings.thermal.z + settings.thermal.w * (lit_luminance - 0.5) * 2.0;
+        if settings.clutter.x > 0.0 {
+            surface_temperature += terrain_clutter(uv, distance);
+        }
+        let transmission_distance = max(settings.range.x * 1000.0, 1.0);
+        let transmission = exp(-distance / transmission_distance);
+        scene_temperature = mix(settings.thermal.x, surface_temperature, transmission);
     }
 
     if (settings.mode.z & FLAG_THERMAL_MASK) != 0u {
-        let tagged_temperature = mask_temperature(uv);
-        if tagged_temperature > -1000.0 {
-            return tagged_temperature;
+        let encoded = thermal_mask_texel(uv);
+        let weight = clamp(encoded.g, 0.0, 1.0);
+        if weight > 1e-6 {
+            let tagged_c = mix(
+                THERMAL_MASK_MIN_C,
+                THERMAL_MASK_MAX_C,
+                clamp(encoded.r / weight, 0.0, 1.0),
+            );
+            scene_temperature = mix(scene_temperature, tagged_c, weight);
         }
     }
-
-    let color = textureSampleLevel(screen_texture, texture_sampler, uv, 0.0);
-    let lit_luminance = luminance(color.rgb);
-    let surface_temperature =
-        settings.thermal.z + settings.thermal.w * (lit_luminance - 0.5) * 2.0;
-    let distance = view_distance(raw_depth);
-    let transmission_distance = max(settings.range.x * 1000.0, 1.0);
-    let transmission = exp(-distance / transmission_distance);
-    return mix(settings.thermal.x, surface_temperature, transmission);
+    return scene_temperature;
 }
 
-fn apply_lwir(uv: vec2<f32>) -> vec4<f32> {
-    let is_sky = raw_depth_at(uv) <= 1e-7;
+fn optically_softened_thermal_weight(uv: vec2<f32>) -> f32 {
     let pixel = 1.0 / settings.viewport.xy;
-    let center = pseudo_temperature(uv);
+    let center = thermal_mask_weight(uv);
+    let left = thermal_mask_weight(clamp(uv - vec2(pixel.x, 0.0), vec2(0.0), vec2(1.0)));
+    let right = thermal_mask_weight(clamp(uv + vec2(pixel.x, 0.0), vec2(0.0), vec2(1.0)));
+    let up = thermal_mask_weight(clamp(uv - vec2(0.0, pixel.y), vec2(0.0), vec2(1.0)));
+    let down = thermal_mask_weight(clamp(uv + vec2(0.0, pixel.y), vec2(0.0), vec2(1.0)));
+    let cross_average = (left + right + up + down) * 0.25;
+    return mix(center, cross_average, clamp(settings.sensor.x, 0.0, 1.0));
+}
+
+fn is_untagged_sky(uv: vec2<f32>) -> bool {
+    if raw_depth_at(uv) > 1e-7 {
+        return false;
+    }
+    // Optical MTF spreads a hot particle into adjacent detector pixels. Those
+    // pixels are part of the same pre-AGC thermal scene even when their own
+    // depth sample is sky, so the AGC sky mask must follow the softened
+    // effective thermal weight instead of alpha coverage alone. In particular,
+    // a fully covered zero-emissivity particle must remain sky to the AGC.
+    return optically_softened_thermal_weight(uv) <= 1e-6;
+}
+
+fn neighbor_cross_temperature(uv: vec2<f32>) -> f32 {
+    let pixel = 1.0 / settings.viewport.xy;
     let left = pseudo_temperature(clamp(uv - vec2(pixel.x, 0.0), vec2(0.0), vec2(1.0)));
     let right = pseudo_temperature(clamp(uv + vec2(pixel.x, 0.0), vec2(0.0), vec2(1.0)));
     let up = pseudo_temperature(clamp(uv - vec2(0.0, pixel.y), vec2(0.0), vec2(1.0)));
     let down = pseudo_temperature(clamp(uv + vec2(0.0, pixel.y), vec2(0.0), vec2(1.0)));
-    let cross_average = (left + right + up + down) * 0.25;
+    return (left + right + up + down) * 0.25;
+}
 
-    let optically_softened = mix(center, cross_average, clamp(settings.sensor.x, 0.0, 1.0));
+struct LwirOutput {
+    color: vec4<f32>,
+    temp: vec4<f32>,
+}
+
+fn apply_lwir(uv: vec2<f32>) -> LwirOutput {
+    let is_sky = is_untagged_sky(uv);
+    let center = pseudo_temperature(uv);
+    let cross_average = neighbor_cross_temperature(uv);
+    let optically_softened = mix(
+        center,
+        cross_average,
+        clamp(settings.sensor.x, 0.0, 1.0),
+    );
     let detailed = optically_softened + settings.agc.w * (center - cross_average);
     let span = max(settings.agc.y - settings.agc.x, 1e-3);
     var signal = clamp((detailed - settings.agc.x) / span, 0.0, 1.0);
@@ -208,13 +348,23 @@ fn apply_lwir(uv: vec2<f32>) -> vec4<f32> {
         signal = select(0.0, 1.0, dead_hash < dead_threshold * 0.25);
     }
 
-    return vec4(palette(signal), 1.0);
+    // AGC observes the same post-MTF field as the display, so a thin hot
+    // source isn't artificially sub-pixel in the histogram.
+    let temp_norm = clamp(
+        (optically_softened - settings.lens.z) / (settings.lens.w - settings.lens.z),
+        0.0,
+        1.0,
+    );
+    return LwirOutput(
+        vec4(palette(signal), 1.0),
+        vec4(temp_norm, select(0.0, 1.0, is_sky), 0.0, 1.0),
+    );
 }
 
 struct SensorFragmentOutput {
     @location(0) color: vec4<f32>,
     // AGC statistics side channel, read back on the CPU (never sent to the
-    // DB): R = temperature over [TEMP_MAP_MIN_C, TEMP_MAP_MAX_C], G = sky.
+    // DB): R = temperature over the lens.zw statistics range, G = sky.
     @location(1) temp: vec4<f32>,
 }
 
@@ -237,15 +387,9 @@ fn fragment(in: FullscreenVertexOutput) -> SensorFragmentOutput {
             out.color = apply_depth(in.uv);
         }
         case EFFECT_LWIR: {
-            out.color = apply_lwir(in.uv);
-            let is_sky = raw_depth_at(in.uv) <= 1e-7;
-            let temp_norm = clamp(
-                (pseudo_temperature(in.uv) - TEMP_MAP_MIN_C)
-                    / (TEMP_MAP_MAX_C - TEMP_MAP_MIN_C),
-                0.0,
-                1.0,
-            );
-            out.temp = vec4(temp_norm, select(0.0, 1.0, is_sky), 0.0, 1.0);
+            let lwir = apply_lwir(in.uv);
+            out.color = lwir.color;
+            out.temp = lwir.temp;
         }
         default: {
             out.color = color;

@@ -5,23 +5,25 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Write};
 use std::path::PathBuf;
 
 use glob::Pattern;
-use impeller::types::{PacketId, msg_id};
+use impeller::types::{PacketId, Timestamp, msg_id};
 use impeller_wkt::SensorCameraConfig;
 use muxide::api::{MuxerBuilder, VideoCodec};
 use muxide::codec::h264::is_h264_keyframe;
 use openh264::OpenH264API;
+use openh264::decoder::Decoder;
 use openh264::encoder::{
     BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, SpsPpsStrategy,
 };
-use openh264::formats::{RgbaSliceU8, YUVBuffer};
+use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
 use scuffle_h264::Sps;
+use serde::Serialize;
 
 use crate::msg_log::MsgLog;
-use crate::{DB, Error};
+use crate::{Component, DB, Error, State, copy_file_native};
 
 /// Annex B start code (4-byte).
 const START_CODE_4: &[u8] = &[0x00, 0x00, 0x00, 0x01];
@@ -29,6 +31,45 @@ const START_CODE_4: &[u8] = &[0x00, 0x00, 0x00, 0x01];
 const START_CODE_3: &[u8] = &[0x00, 0x00, 0x01];
 /// SPS NAL unit type.
 const NAL_TYPE_SPS: u8 = 7;
+const TIMESTAMP_MANIFEST_FILE: &str = "video-timestamps.json";
+const TIMESTAMP_MANIFEST_SCHEMA: &str = "ElodinVideoTimestampManifestV1";
+
+#[derive(Debug, Serialize)]
+struct VideoTimestampManifest {
+    schema: &'static str,
+    streams: Vec<VideoTimestampStream>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct VideoTimestampStream {
+    message_name: String,
+    output_file: String,
+    /// Database timestamp of each frame written to the MP4, in file order.
+    pub(crate) frame_timestamps_us: Vec<i64>,
+    source_frame_count: usize,
+    skipped_leading_frames: usize,
+    pub(crate) skipped_malformed_frames: usize,
+    pub(crate) skipped_missing_frames: usize,
+}
+
+fn write_timestamp_manifest(
+    output_path: &std::path::Path,
+    mut streams: Vec<VideoTimestampStream>,
+) -> Result<(), Error> {
+    streams.sort_by(|left, right| {
+        left.message_name
+            .cmp(&right.message_name)
+            .then_with(|| left.output_file.cmp(&right.output_file))
+    });
+    let report = VideoTimestampManifest {
+        schema: TIMESTAMP_MANIFEST_SCHEMA,
+        streams,
+    };
+    let mut json = serde_json::to_vec_pretty(&report).map_err(io::Error::other)?;
+    json.push(b'\n');
+    std::fs::write(output_path.join(TIMESTAMP_MANIFEST_FILE), json)?;
+    Ok(())
+}
 
 fn invalid_data(message: impl Into<String>) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidData, message.into()))
@@ -36,6 +77,10 @@ fn invalid_data(message: impl Into<String>) -> Error {
 
 fn safe_output_name(name: &str) -> String {
     name.replace([std::path::MAIN_SEPARATOR, '/'], "_")
+}
+
+pub(crate) fn starts_with_start_code(payload: &[u8]) -> bool {
+    payload.starts_with(START_CODE_4) || payload.starts_with(START_CODE_3)
 }
 
 /// Find the first SPS NAL unit in Annex B payload.
@@ -168,7 +213,7 @@ impl SensorEncoder {
         Ok(Self { encoder })
     }
 
-    pub(crate) fn encode_frame(&mut self, yuv: &YUVBuffer) -> Result<Vec<u8>, Error> {
+    pub(crate) fn encode_frame(&mut self, yuv: &impl YUVSource) -> Result<Vec<u8>, Error> {
         self.encoder
             .encode(yuv)
             .map(|bitstream| bitstream.to_vec())
@@ -184,17 +229,50 @@ pub(crate) fn sensor_camera_export_fps(cfg: &SensorCameraConfig, default_fps: u3
     }
 }
 
+pub(crate) struct FrameSelector {
+    fps: u32,
+    origin: Option<i64>,
+    bucket: i128,
+}
+
+impl FrameSelector {
+    pub(crate) fn new(fps: u32) -> Self {
+        Self {
+            fps,
+            origin: None,
+            bucket: 0,
+        }
+    }
+
+    pub(crate) fn select(&mut self, current: i64) -> bool {
+        let Some(origin) = self.origin else {
+            self.origin = Some(current);
+            return true;
+        };
+        // One-microsecond tolerance preserves exact-rate timestamps truncated to integer µs.
+        let bucket =
+            (i128::from(current) - i128::from(origin) + 1) * i128::from(self.fps) / 1_000_000;
+        if bucket <= self.bucket {
+            return false;
+        }
+        self.bucket = bucket;
+        true
+    }
+}
+
 /// Export a single H.264 Annex B message log to an MP4 file.
 fn export_one_h264(
     msg_log: &MsgLog,
     name: &str,
     output_path: &std::path::Path,
     default_fps: u32,
-) -> Result<bool, Error> {
+    max_fps: Option<u32>,
+    log: &mut dyn Write,
+) -> Result<Option<VideoTimestampStream>, Error> {
     let timestamps = msg_log.timestamps();
     if timestamps.is_empty() {
         eprintln!("  {}: no frames, skipping", name);
-        return Ok(false);
+        return Ok(None);
     }
 
     let mut sps_bytes: Option<Vec<u8>> = None;
@@ -210,7 +288,7 @@ fn export_one_h264(
         Some(b) => b,
         None => {
             eprintln!("  {}: no SPS NAL found, skipping", name);
-            return Ok(false);
+            return Ok(None);
         }
     };
 
@@ -223,9 +301,53 @@ fn export_one_h264(
     let width = sps.width() as u32;
     let height = sps.height() as u32;
     let fps = sps.frame_rate().unwrap_or(default_fps as f64);
+    if let Some(max_fps) = max_fps {
+        if let Some(timestamp) = timestamps
+            .iter()
+            .find(|&&timestamp| msg_log.get(timestamp).is_none())
+        {
+            return Err(invalid_data(format!(
+                "{name}: frame at {} is missing",
+                timestamp.0
+            )));
+        }
+        let first_idr = timestamps.iter().position(|&timestamp| {
+            msg_log
+                .get(timestamp)
+                .is_some_and(|payload| is_h264_keyframe(&payload))
+        });
+        if let Some(first_idr) = first_idr {
+            let mut selector = FrameSelector::new(max_fps);
+            let selected: Vec<_> = timestamps[first_idr..]
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, timestamp)| {
+                    if selector.select(timestamp.0) {
+                        Some(first_idr + offset)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if selected.len() < timestamps.len() - first_idr {
+                return export_one_h264_capped(
+                    msg_log,
+                    name,
+                    output_path,
+                    width,
+                    height,
+                    max_fps,
+                    first_idr,
+                    &selected,
+                    log,
+                );
+            }
+        }
+    }
 
     let safe_name = safe_output_name(name);
-    let mp4_path = output_path.join(format!("{}.mp4", safe_name));
+    let output_file = format!("{}.mp4", safe_name);
+    let mp4_path = output_path.join(&output_file);
     let file = File::create(&mp4_path)?;
     let mut muxer = MuxerBuilder::new(file)
         .video(VideoCodec::H264, width, height, fps)
@@ -244,14 +366,21 @@ fn export_one_h264(
 
     let mut start_ts = None;
     let mut written = 0usize;
+    let mut skipped_leading_frames = 0usize;
+    let mut skipped_missing_frames = 0usize;
+    let mut encoded_timestamps = Vec::with_capacity(timestamps.len());
     for &ts in timestamps {
         let payload = match msg_log.get(ts) {
             Some(p) => p,
-            None => continue,
+            None => {
+                skipped_missing_frames += 1;
+                continue;
+            }
         };
         let keyframe = is_h264_keyframe(&payload);
         if start_ts.is_none() {
             if !keyframe {
+                skipped_leading_frames += 1;
                 continue;
             }
             start_ts = Some(ts);
@@ -264,13 +393,14 @@ fn export_one_h264(
             return Err(invalid_data(format!("muxide write_video: {}", e)));
         }
         written += 1;
+        encoded_timestamps.push(ts.0);
     }
 
     if written == 0 {
         eprintln!("  {}: no IDR after leading P-frames, skipping", name);
         drop(muxer);
         remove_partial(&mp4_path);
-        return Ok(false);
+        return Ok(None);
     }
 
     if let Err(e) = muxer.finish_with_stats() {
@@ -282,21 +412,130 @@ fn export_one_h264(
     let last_ts = timestamps[timestamps.len() - 1];
     let duration_secs = (last_ts.0 - first_ts.0) as f64 / 1_000_000.0;
     let skipped = timestamps.len().saturating_sub(written);
-    println!("  {}: {} frames, {:.1}s", name, written, duration_secs);
+    writeln!(log, "  {}: {} frames, {:.1}s", name, written, duration_secs)?;
     if skipped > 0 {
-        println!("    Skipped {skipped} leading non-IDR frame(s) (e.g. after trim)");
+        writeln!(
+            log,
+            "    Skipped {skipped} leading non-IDR frame(s) (e.g. after trim)"
+        )?;
     }
-    println!(
+    writeln!(
+        log,
         "    Detected resolution: {}x{} from SPS (frame rate: {} fps)",
         width, height, fps
-    );
-    println!(
+    )?;
+    writeln!(
+        log,
         "    Exported {} ({} frames, {} fps, fast-start)",
         mp4_path.display(),
         written,
         fps
-    );
-    Ok(true)
+    )?;
+    Ok(Some(VideoTimestampStream {
+        message_name: name.to_string(),
+        output_file,
+        frame_timestamps_us: encoded_timestamps,
+        source_frame_count: timestamps.len(),
+        skipped_leading_frames,
+        skipped_malformed_frames: 0,
+        skipped_missing_frames,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_one_h264_capped(
+    msg_log: &MsgLog,
+    name: &str,
+    output_path: &std::path::Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    first_idr: usize,
+    selected: &[usize],
+    log: &mut dyn Write,
+) -> Result<Option<VideoTimestampStream>, Error> {
+    let timestamps = msg_log.timestamps();
+    let safe_name = safe_output_name(name);
+    let output_file = format!("{safe_name}.mp4");
+    let mp4_path = output_path.join(&output_file);
+    let result = (|| {
+        let file = File::create(&mp4_path)?;
+        let mut decoder =
+            Decoder::new().map_err(|e| invalid_data(format!("openh264 decoder init: {e}")))?;
+        let mut encoder = SensorEncoder::new(width, height, fps as f32)?;
+        let mut muxer = MuxerBuilder::new(file)
+            .video(VideoCodec::H264, width, height, f64::from(fps))
+            .with_fast_start(true)
+            .build()
+            .map_err(|e| invalid_data(format!("muxide: {e}")))?;
+        let first_timestamp = timestamps[selected[0]].0;
+        let mut selected = selected.iter().copied().peekable();
+        let mut encoded_timestamps = Vec::new();
+        for (index, &timestamp) in timestamps.iter().enumerate().skip(first_idr) {
+            let payload = msg_log.get(timestamp).ok_or_else(|| {
+                invalid_data(format!("{name}: frame at {} is missing", timestamp.0))
+            })?;
+            let decoded = decoder
+                .decode(&payload)
+                .map_err(|e| invalid_data(format!("{name}: frame at {}: {e}", timestamp.0)))?
+                .ok_or_else(|| {
+                    invalid_data(format!("{name}: frame at {} did not decode", timestamp.0))
+                })?;
+            if decoded.dimensions() != (width as usize, height as usize) {
+                return Err(invalid_data(format!(
+                    "{name}: frame at {} changed resolution",
+                    timestamp.0
+                )));
+            }
+            if selected.peek().copied() != Some(index) {
+                continue;
+            }
+            selected.next();
+            let annexb = encoder.encode_frame(&decoded)?;
+            if annexb.is_empty() {
+                return Err(invalid_data(format!(
+                    "{name}: frame at {} did not encode",
+                    timestamp.0
+                )));
+            }
+            let pts_secs =
+                (i128::from(timestamp.0) - i128::from(first_timestamp)) as f64 / 1_000_000.0;
+            muxer
+                .write_video(pts_secs, &annexb, is_h264_keyframe(&annexb))
+                .map_err(|e| invalid_data(format!("muxide write_video: {e}")))?;
+            encoded_timestamps.push(timestamp.0);
+        }
+        let delayed = decoder
+            .flush_remaining()
+            .map_err(|e| invalid_data(format!("{name}: decoder flush: {e}")))?;
+        if selected.next().is_some() || !delayed.is_empty() {
+            return Err(invalid_data(format!(
+                "{name}: frames are missing or stored out of display order"
+            )));
+        }
+        muxer
+            .finish_with_stats()
+            .map_err(|e| invalid_data(format!("muxide finish: {e}")))?;
+        writeln!(
+            log,
+            "  {name}: {} of {} frames (capped at {fps} fps)",
+            encoded_timestamps.len(),
+            timestamps.len() - first_idr
+        )?;
+        Ok(Some(VideoTimestampStream {
+            message_name: name.to_string(),
+            output_file,
+            frame_timestamps_us: encoded_timestamps,
+            source_frame_count: timestamps.len(),
+            skipped_leading_frames: first_idr,
+            skipped_malformed_frames: 0,
+            skipped_missing_frames: 0,
+        }))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(mp4_path);
+    }
+    result
 }
 
 /// Export a raw RGBA sensor-camera message log by encoding it to H.264 first.
@@ -306,18 +545,32 @@ fn export_one_sensor(
     output_path: &std::path::Path,
     cfg: &SensorCameraConfig,
     default_fps: u32,
-) -> Result<bool, Error> {
+    max_fps: Option<u32>,
+    log: &mut dyn Write,
+) -> Result<Option<VideoTimestampStream>, Error> {
+    if let Some(max_fps) = max_fps {
+        return export_one_sensor_capped(
+            msg_log,
+            name,
+            output_path,
+            cfg,
+            default_fps,
+            max_fps,
+            log,
+        );
+    }
     let timestamps = msg_log.timestamps();
     if timestamps.is_empty() {
         eprintln!("  {}: no frames, skipping", name);
-        return Ok(false);
+        return Ok(None);
     }
 
     let width = cfg.width;
     let height = cfg.height;
     let fps = sensor_camera_export_fps(cfg, default_fps);
     let safe_name = safe_output_name(name);
-    let mp4_path = output_path.join(format!("{}.mp4", safe_name));
+    let output_file = format!("{}.mp4", safe_name);
+    let mp4_path = output_path.join(&output_file);
     let file = File::create(&mp4_path)?;
     let mut encoder = SensorEncoder::new(width, height, fps)?;
     let mut muxer = MuxerBuilder::new(file)
@@ -329,8 +582,11 @@ fn export_one_sensor(
     let first_ts = timestamps[0];
     let mut encoded_count = 0usize;
     let mut skipped_count = 0usize;
+    let mut skipped_missing_frames = 0usize;
+    let mut encoded_timestamps = Vec::with_capacity(timestamps.len());
     for &ts in timestamps {
         let Some(payload) = msg_log.get(ts) else {
+            skipped_missing_frames += 1;
             continue;
         };
         let yuv = match if cfg.format == "gray8" {
@@ -355,13 +611,14 @@ fn export_one_sensor(
             .write_video(pts_secs, &annexb, keyframe)
             .map_err(|e| invalid_data(format!("muxide write_video: {}", e)))?;
         encoded_count += 1;
+        encoded_timestamps.push(ts.0);
     }
 
     if encoded_count == 0 {
         eprintln!("  {}: no valid sensor_camera frames, skipping", name);
         drop(muxer);
         let _ = std::fs::remove_file(&mp4_path);
-        return Ok(false);
+        return Ok(None);
     }
 
     let _stats = muxer
@@ -374,42 +631,242 @@ fn export_one_sensor(
     } else {
         0.0
     };
-    println!(
+    writeln!(
+        log,
         "  {}: {} frames, {:.1}s, {}x{} (sensor_camera, encoded)",
         name, encoded_count, duration_secs, width, height
-    );
+    )?;
     if skipped_count > 0 {
-        println!("    Skipped {} malformed frame(s)", skipped_count);
+        writeln!(log, "    Skipped {} malformed frame(s)", skipped_count)?;
     }
-    println!(
+    writeln!(
+        log,
         "    Exported {} ({} frames, {} fps, fast-start)",
         mp4_path.display(),
         encoded_count,
         f64::from(fps)
-    );
-    Ok(true)
+    )?;
+    Ok(Some(VideoTimestampStream {
+        message_name: name.to_string(),
+        output_file,
+        frame_timestamps_us: encoded_timestamps,
+        source_frame_count: timestamps.len(),
+        skipped_leading_frames: 0,
+        skipped_malformed_frames: skipped_count,
+        skipped_missing_frames,
+    }))
 }
 
-fn export_one(
+fn export_one_sensor_capped(
+    msg_log: &MsgLog,
+    name: &str,
+    output_path: &std::path::Path,
+    cfg: &SensorCameraConfig,
+    default_fps: u32,
+    max_fps: u32,
+    log: &mut dyn Write,
+) -> Result<Option<VideoTimestampStream>, Error> {
+    let timestamps = msg_log.timestamps();
+    if timestamps.is_empty() {
+        return Ok(None);
+    }
+    let width = cfg.width as usize;
+    let height = cfg.height as usize;
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(invalid_data(format!(
+            "sensor camera dimensions must be even for I420: {width}x{height}"
+        )));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| invalid_data("sensor camera frame dimensions overflow"))?;
+    let expected_bytes = if cfg.format == "gray8" {
+        pixels
+    } else {
+        pixels
+            .checked_mul(4)
+            .ok_or_else(|| invalid_data("sensor camera frame dimensions overflow"))?
+    };
+    let fps = sensor_camera_export_fps(cfg, default_fps).min(max_fps as f32);
+    let safe_name = safe_output_name(name);
+    let output_file = format!("{safe_name}.mp4");
+    let mp4_path = output_path.join(&output_file);
+    let result = (|| {
+        let file = File::create(&mp4_path)?;
+        let mut encoder = SensorEncoder::new(cfg.width, cfg.height, fps)?;
+        let mut muxer = MuxerBuilder::new(file)
+            .video(VideoCodec::H264, cfg.width, cfg.height, f64::from(fps))
+            .with_fast_start(true)
+            .build()
+            .map_err(|e| invalid_data(format!("muxide: {e}")))?;
+        let mut selector = FrameSelector::new(max_fps);
+        let mut encoded_timestamps = Vec::new();
+        for &timestamp in timestamps {
+            let payload = msg_log.get(timestamp).ok_or_else(|| {
+                invalid_data(format!("{name}: frame at {} is missing", timestamp.0))
+            })?;
+            if payload.len() != expected_bytes {
+                return Err(invalid_data(format!(
+                    "unexpected sensor camera frame size {} (expected {})",
+                    payload.len(),
+                    expected_bytes
+                )));
+            }
+            if !selector.select(timestamp.0) {
+                continue;
+            }
+            let yuv = if cfg.format == "gray8" {
+                gray8_to_i420(&payload, width, height)?
+            } else {
+                rgba_to_i420(&payload, width, height)?
+            };
+            let annexb = encoder.encode_frame(&yuv)?;
+            if annexb.is_empty() {
+                return Err(invalid_data(format!(
+                    "{name}: frame at {} did not encode",
+                    timestamp.0
+                )));
+            }
+            let pts_secs =
+                (i128::from(timestamp.0) - i128::from(timestamps[0].0)) as f64 / 1_000_000.0;
+            muxer
+                .write_video(pts_secs, &annexb, is_h264_keyframe(&annexb))
+                .map_err(|e| invalid_data(format!("muxide write_video: {e}")))?;
+            encoded_timestamps.push(timestamp.0);
+        }
+        muxer
+            .finish_with_stats()
+            .map_err(|e| invalid_data(format!("muxide finish: {e}")))?;
+        writeln!(
+            log,
+            "  {name}: {} of {} frames (capped at {max_fps} fps)",
+            encoded_timestamps.len(),
+            timestamps.len()
+        )?;
+        Ok(Some(VideoTimestampStream {
+            message_name: name.to_string(),
+            output_file,
+            frame_timestamps_us: encoded_timestamps,
+            source_frame_count: timestamps.len(),
+            skipped_leading_frames: 0,
+            skipped_malformed_frames: 0,
+            skipped_missing_frames: 0,
+        }))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(mp4_path);
+    }
+    result
+}
+
+/// Write `<name>.mp4` under `output_path`. Progress goes to `log`, skip reasons to stderr.
+pub(crate) fn export_one(
     msg_log: &MsgLog,
     name: &str,
     output_path: &std::path::Path,
     default_fps: u32,
     sensor_cfg: Option<&SensorCameraConfig>,
-) -> Result<bool, Error> {
+    log: &mut dyn Write,
+) -> Result<Option<VideoTimestampStream>, Error> {
+    export_one_inner(
+        msg_log,
+        name,
+        output_path,
+        default_fps,
+        sensor_cfg,
+        None,
+        log,
+    )
+}
+
+pub(crate) fn export_one_capped(
+    msg_log: &MsgLog,
+    name: &str,
+    output_path: &std::path::Path,
+    default_fps: u32,
+    sensor_cfg: Option<&SensorCameraConfig>,
+    max_fps: u32,
+    log: &mut dyn Write,
+) -> Result<Option<VideoTimestampStream>, Error> {
+    export_one_inner(
+        msg_log,
+        name,
+        output_path,
+        default_fps,
+        sensor_cfg,
+        Some(max_fps),
+        log,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_one_inner(
+    msg_log: &MsgLog,
+    name: &str,
+    output_path: &std::path::Path,
+    default_fps: u32,
+    sensor_cfg: Option<&SensorCameraConfig>,
+    max_fps: Option<u32>,
+    log: &mut dyn Write,
+) -> Result<Option<VideoTimestampStream>, Error> {
     match sensor_cfg {
         Some(cfg) if cfg.format == "h264" => {
             let fps = sensor_camera_export_fps(cfg, default_fps).round().max(1.0) as u32;
-            export_one_h264(msg_log, name, output_path, fps)
+            export_one_h264(msg_log, name, output_path, fps, max_fps, log)
         }
-        Some(cfg) => export_one_sensor(msg_log, name, output_path, cfg, default_fps),
-        None => export_one_h264(msg_log, name, output_path, default_fps),
+        Some(cfg) => export_one_sensor(msg_log, name, output_path, cfg, default_fps, max_fps, log),
+        None => export_one_h264(msg_log, name, output_path, default_fps, max_fps, log),
     }
+}
+
+/// Sensor cameras keyed by the message log their frames are recorded to.
+pub(crate) fn sensor_cameras(state: &State) -> HashMap<PacketId, SensorCameraConfig> {
+    let Some(json) = state.db_config.metadata.get("sensor_cameras") else {
+        return HashMap::new();
+    };
+    match serde_json::from_str::<Vec<SensorCameraConfig>>(json) {
+        Ok(cameras) => cameras
+            .into_iter()
+            .map(|camera| (msg_id(&camera.camera_name), camera))
+            .collect(),
+        Err(e) => {
+            eprintln!("Warning: failed to parse sensor_cameras metadata: {}", e);
+            HashMap::new()
+        }
+    }
+}
+
+/// Every message log with its name, sorted by name: the log's metadata name,
+/// else its sensor camera, else a schematic `video_stream` for it, else `msg-<id>`.
+pub(crate) fn named_logs<'a>(
+    state: &'a State,
+    cameras: &HashMap<PacketId, SensorCameraConfig>,
+    schematic_names: &HashMap<PacketId, String>,
+) -> Vec<(PacketId, String, &'a MsgLog)> {
+    let mut logs: Vec<_> = state
+        .msg_logs
+        .iter()
+        .map(|(packet_id, msg_log)| {
+            let name = msg_log
+                .metadata()
+                .map(|m| m.name.clone())
+                .or_else(|| {
+                    cameras
+                        .get(packet_id)
+                        .map(|camera| camera.camera_name.clone())
+                })
+                .or_else(|| schematic_names.get(packet_id).cloned())
+                .unwrap_or_else(|| format!("msg-{}", u16::from_le_bytes(*packet_id)));
+            (*packet_id, name, msg_log)
+        })
+        .collect();
+    logs.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+    logs
 }
 
 /// Build a mapping from msg PacketId to friendly name by scanning the
 /// schematic KDL for `video_stream "name"` entries and computing `msg_id(name)`.
-fn video_name_map_from_schematic(schematic: &str) -> HashMap<PacketId, String> {
+pub(crate) fn video_name_map_from_schematic(schematic: &str) -> HashMap<PacketId, String> {
     let mut map = HashMap::new();
     // Parse KDL entries like:  video_stream "test-video" name="Test Pattern"
     // The first string argument after the node name is the msg_name.
@@ -479,61 +936,111 @@ pub fn run(
         .map(|content| video_name_map_from_schematic(&content))
         .unwrap_or_default();
 
+    let db_path = db.path.clone();
     let exported = db.with_state(|state| {
-        let sensor_cameras: Vec<SensorCameraConfig> =
-            match state.db_config.metadata.get("sensor_cameras") {
-                Some(json) => match serde_json::from_str(json) {
-                    Ok(cameras) => cameras,
-                    Err(e) => {
-                        eprintln!("Warning: failed to parse sensor_cameras metadata: {}", e);
-                        Vec::new()
-                    }
-                },
-                None => Vec::new(),
-            };
-        let sensor_by_msg_id: HashMap<PacketId, SensorCameraConfig> = sensor_cameras
-            .into_iter()
-            .map(|camera| (msg_id(&camera.camera_name), camera))
-            .collect();
-
-        let mut video_logs: Vec<(PacketId, String, &MsgLog)> = Vec::new();
-        for (packet_id, msg_log) in state.msg_logs.iter() {
-            let name: String = msg_log
-                .metadata()
-                .map(|m| m.name.clone())
-                .or_else(|| {
-                    sensor_by_msg_id
-                        .get(packet_id)
-                        .map(|camera| camera.camera_name.clone())
-                })
-                .or_else(|| schematic_names.get(packet_id).cloned())
-                .unwrap_or_else(|| format!("msg-{}", u16::from_le_bytes(*packet_id)));
-            if let Some(ref pat) = glob_pattern
-                && !pat.matches(&name)
-            {
-                continue;
-            }
-            video_logs.push((*packet_id, name, msg_log));
+        let sensor_by_msg_id = sensor_cameras(state);
+        let mut video_logs = named_logs(state, &sensor_by_msg_id, &schematic_names);
+        if let Some(ref pat) = glob_pattern {
+            video_logs.retain(|(_, name, _)| pat.matches(name));
         }
-        println!("Found {} video stream(s)", video_logs.len());
-        let mut count = 0;
+        video_logs.retain(|(_, name, _)| {
+            // Both would be written to <name>.mp4, and a video_stream panel plays the asset.
+            let shadowed = state
+                .component_metadata
+                .values()
+                .any(|metadata| metadata.video_asset().is_some() && metadata.name == *name);
+            if shadowed {
+                println!("  {name}: exporting the imported asset instead of the message log");
+            }
+            !shadowed
+        });
+        let asset_count = state
+            .component_metadata
+            .values()
+            .filter(|metadata| {
+                metadata.video_asset().is_some()
+                    && glob_pattern
+                        .as_ref()
+                        .is_none_or(|pattern| pattern.matches(&metadata.name))
+            })
+            .count();
+        println!("Found {} video stream(s)", video_logs.len() + asset_count);
+        let mut streams = Vec::new();
         for (packet_id, name, msg_log) in video_logs {
             let sensor_cfg = sensor_by_msg_id.get(&packet_id);
-            match export_one(msg_log, &name, &output_path, fps, sensor_cfg) {
-                Ok(true) => {
-                    count += 1;
-                }
-                Ok(false) => {}
+            match export_one(
+                msg_log,
+                &name,
+                &output_path,
+                fps,
+                sensor_cfg,
+                &mut io::stdout(),
+            ) {
+                Ok(Some(stream)) => streams.push(stream),
+                Ok(None) => {}
                 Err(e) => {
                     eprintln!("  {}: error: {}", name, e);
                 }
             }
         }
-        count
+        for metadata in state.component_metadata.values() {
+            let Some(key) = metadata.video_asset() else {
+                continue;
+            };
+            if let Some(ref pat) = glob_pattern
+                && !pat.matches(&metadata.name)
+            {
+                continue;
+            }
+            let timestamps = state
+                .get_component(metadata.component_id)
+                .map(frame_index_timestamps)
+                .unwrap_or_default();
+            let file_name = format!("{}.mp4", safe_output_name(&metadata.name));
+            let destination = output_path.join(&file_name);
+            let source = db_path.join("assets").join(key);
+            match copy_file_native(&source, &destination) {
+                Ok(()) => streams.push(VideoTimestampStream {
+                    message_name: metadata.name.clone(),
+                    output_file: file_name,
+                    source_frame_count: timestamps.len(),
+                    frame_timestamps_us: timestamps,
+                    skipped_leading_frames: 0,
+                    skipped_malformed_frames: 0,
+                    skipped_missing_frames: 0,
+                }),
+                Err(err) => eprintln!("  {}: error: {}", metadata.name, err),
+            }
+        }
+        streams
     });
+    let exported_count = exported.len();
+    write_timestamp_manifest(&output_path, exported)?;
     println!();
-    println!("Export complete: {} video(s) exported", exported);
+    println!("Export complete: {} video(s) exported", exported_count);
+    println!(
+        "Timestamp manifest: {}",
+        output_path.join(TIMESTAMP_MANIFEST_FILE).display()
+    );
     Ok(())
+}
+
+fn frame_index_timestamps(component: &Component) -> Vec<i64> {
+    let Some((timestamps, data)) = component
+        .time_series
+        .get_range(&(Timestamp(i64::MIN)..Timestamp(i64::MAX)))
+    else {
+        return Vec::new();
+    };
+    let (samples, _) = data.as_chunks::<8>();
+    timestamps
+        .iter()
+        .zip(samples)
+        .filter_map(|(timestamp, bytes)| {
+            let index = i64::from_le_bytes(*bytes);
+            (index >= 0).then_some(timestamp.0)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -582,6 +1089,23 @@ mod tests {
         assert_eq!(
             sensor_camera_export_fps(&sensor_camera_config(f32::NAN), 30),
             30.0
+        );
+    }
+
+    #[test]
+    fn frame_cap_uses_rational_buckets_and_keeps_truncated_timestamps() {
+        let mut selector = FrameSelector::new(24);
+        let selected: Vec<_> = [0, 16_667, 33_334, 50_000, 66_667, 83_333]
+            .into_iter()
+            .filter(|timestamp| selector.select(*timestamp))
+            .collect();
+        assert_eq!(selected, [0, 50_000, 83_333]);
+
+        let mut selector = FrameSelector::new(24);
+        assert!(
+            [0, 41_666, 83_333]
+                .into_iter()
+                .all(|timestamp| selector.select(timestamp))
         );
     }
 

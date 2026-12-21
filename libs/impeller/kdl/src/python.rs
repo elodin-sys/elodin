@@ -247,7 +247,6 @@ fn schematic_elem_expr(elem: &SchematicElem) -> PyExpr {
         SchematicElem::Line3d(line) => line_expr(line),
         SchematicElem::PointTrails(trails) => point_trails_expr(trails),
         SchematicElem::VectorArrow(arrow) => vector_arrow_expr(arrow),
-        SchematicElem::WorldMesh(mesh) => world_mesh_expr(mesh),
         SchematicElem::Window(window) => window_expr(window),
         SchematicElem::Theme(theme) => theme_expr(theme),
         SchematicElem::Timeline(timeline) => timeline_expr(timeline),
@@ -370,10 +369,6 @@ fn panel_expr(panel: &Panel, share: Option<f32>) -> PyExpr {
         Panel::VideoStream(stream) => PyExpr::call("video_stream")
             .arg(py_str(&stream.msg_name))
             .kw_opt("name", stream.name.as_deref().map(py_str))
-            .kw_opt("share", share.map(py_f32)),
-        Panel::SensorView(view) => PyExpr::call("sensor_view")
-            .arg(py_str(&view.msg_name))
-            .kw_opt("name", view.name.as_deref().map(py_str))
             .kw_opt("share", share.map(py_f32)),
         Panel::LogStream(stream) => PyExpr::call("log_stream")
             .arg(py_str(&stream.msg_name))
@@ -603,6 +598,11 @@ fn object_expr(object: &Object3D) -> PyExpr {
                         PyExpr::call("joint")
                             .arg(py_str(&animation.joint_name))
                             .arg(py_str(&animation.eql_expr))
+                            .kw_opt(
+                                "interpolation",
+                                (animation.interpolation == JointInterpolation::Step)
+                                    .then(|| py_str("step")),
+                            )
                     })
                     .collect(),
             ),
@@ -716,7 +716,11 @@ fn thruster_expr(thruster: &Thruster) -> PyExpr {
         .kw_opt("emission_rate", thruster.emission_rate.map(py_f32))
         .kw("cutoff", py_f32(thruster.cutoff))
         .kw("scale", py_f32(thruster.scale))
-        .kw_opt("light", thruster.light.as_ref().map(thruster_light_expr));
+        .kw_opt("light", thruster.light.as_ref().map(thruster_light_expr))
+        .kw_opt(
+            "thermal",
+            thruster.thermal.as_ref().map(thruster_thermal_expr),
+        );
     if !thruster.extra_effects.is_empty() {
         call = call.kw(
             "extra_effects",
@@ -730,6 +734,13 @@ fn thruster_expr(thruster: &Thruster) -> PyExpr {
         );
     }
     call
+}
+
+fn thruster_thermal_expr(thermal: &ThrusterThermal) -> PyExpr {
+    PyExpr::call("thruster_thermal")
+        .kw("temperature_c", py_f32(thermal.temperature_c))
+        .kw("end_temperature_c", py_f32(thermal.end_temperature_c))
+        .kw("emissivity", py_f32(thermal.emissivity))
 }
 
 fn thruster_light_expr(light: &ThrusterLight) -> PyExpr {
@@ -798,18 +809,6 @@ fn vector_arrow_expr(arrow: &VectorArrow3d) -> PyExpr {
             "frame",
             arrow.frame.map(|frame| py_str(<&str>::from(frame))),
         )
-}
-
-fn world_mesh_expr(mesh: &WorldMesh) -> PyExpr {
-    PyExpr::call("world_mesh")
-        .arg(py_str(&mesh.region))
-        .kw_opt(
-            "lod_count",
-            mesh.lod_count.map(|value| PyExpr::atom(value.to_string())),
-        )
-        .kw_opt("translate", mesh.translate.map(py_vec3_f64))
-        .kw_opt("frame", mesh.frame.map(|frame| py_str(<&str>::from(frame))))
-        .kw("visible", py_bool(mesh.visible))
 }
 
 fn window_expr(window: &WindowSchematic) -> PyExpr {
@@ -920,6 +919,24 @@ mod tests {
                 .unwrap()
                 .contains("frustums_up_marker")
         );
+    }
+
+    #[test]
+    fn generates_thruster_thermal_builder() {
+        let python = schematic_to_python(
+            r#"object_3d rocket.world_pos {
+                sphere radius=0.1
+                thruster position="(-0.5, 0, 0)" direction="(-1, 0, 0)" intensity="rocket.thrust" {
+                    thermal temperature_c=1800.0 end_temperature_c=1200.0 emissivity=0.95
+                }
+            }"#,
+            None,
+        )
+        .unwrap();
+        assert!(python.contains("thermal=ui.thruster_thermal("));
+        assert!(python.contains("temperature_c=1800.0"));
+        assert!(python.contains("end_temperature_c=1200.0"));
+        assert!(python.contains("emissivity=0.95"));
     }
 
     #[test]

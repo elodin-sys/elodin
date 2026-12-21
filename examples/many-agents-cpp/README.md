@@ -2,9 +2,9 @@
 
 The [many-agents](../many-agents) SITL as one standalone C++ program. Each agent's flight
 software is C++, the simulation step is exported from Elodin and runs on worker threads, and a
-small C++ host recreates the parts of Elodin's tick loop the SITL needs. The host writes Elodin's
-deterministic witness format, so Elodin's own tools prove that it reproduces the Elodin run
-byte for byte, every tick, and that it repeats exactly.
+small C++ host recreates the parts of Elodin's tick loop the SITL needs. The host records
+Elodin's deterministic witness through `libelodin_model`, so Elodin's own tools prove that it
+reproduces the Elodin run byte for byte, every tick, and that it repeats exactly.
 
 The [Custom C++ Runtimes](https://docs.elodin.systems/reference/cpp-runtime/) reference covers
 the workflow in general, with [ball-cpp](../ball-cpp) as the smallest case.
@@ -44,7 +44,7 @@ That builds everything and runs every check below. Generated files go to
 | The native `pre_commit` hook that exchanges UDP packets | [`exchange.cpp`](cpp/exchange.cpp) |
 | The tick loop, real-time pacing and run receipt | [`main.cpp`](cpp/main.cpp) and [`pacing.hpp`](cpp/pacing.hpp) |
 | Process recipes: start, wait, SIGTERM then SIGKILL | `ProcessExchange` in [`exchange.cpp`](cpp/exchange.cpp) |
-| Deterministic witness | [`witness.cpp`](cpp/witness.cpp) and a portable [`blake3.cpp`](cpp/blake3.cpp) |
+| Deterministic witness | `elodin::WitnessWriter` from [`elodin_witness.hpp`](../../libs/elodin-model/include/elodin_witness.hpp), under the schema of Elodin's witness |
 
 The C++ host has no Elodin DB, editor, telemetry or camera history. It runs what the `lockstep`
 mode runs: the simulation step, then every agent's flight software, then the commands it
@@ -112,8 +112,13 @@ commands through the `agents` interface.
 
 ```sh
 examples/many-agents-cpp/build/cpp/many_agents_cpp --ticks 20000 --receipt receipt.json
-examples/many-agents-cpp/build/cpp/many_agents_cpp --fsw processes --witness run.witness
+elodin determinism inspect examples/many-agents-cpp/build/verify/elodin.witness --schema witness-schema.json
+examples/many-agents-cpp/build/cpp/many_agents_cpp --fsw processes --witness run.witness \
+  --witness-schema witness-schema.json
 ```
+
+The schema comes from a witness of the Elodin run with the same agent count; `verify.py` writes
+one to `build/verify/elodin.witness`.
 
 Each tick runs in Elodin's order:
 
@@ -153,9 +158,9 @@ runs with the same root did the same thing to the last bit; when roots differ,
 `elodin determinism compare` reads the files and reports the first tick, stage, record, entity
 and byte that differ.
 
-[`witness.cpp`](cpp/witness.cpp) writes the format of
-[`libs/nox-py/src/witness`](../../libs/nox-py/src/witness) for the batches the Elodin example
-witnesses, four stages a tick:
+The host opens an `elodin::WitnessWriter` with the schema of Elodin's witness and, at every
+tick, adds each record's bytes in the schema's order. The library hashes and writes them exactly
+as Elodin does. The schema has four stages a tick:
 
 - **after the systems:** each agent's state and the object it follows;
 - **after the exchange:** the state packets, the replies' values, the commands, and the
@@ -167,9 +172,10 @@ The commit flags are the subtle part. Elodin's DB records a row only when its by
 the last value recorded for it, so the host keeps the last recorded value of every row and
 compares each tick.
 
-The schema in the header must be byte for byte what Elodin's serde writes, because Elodin checks
-its digest when it opens the file. The hooks are labeled with the Elodin hook names, so
-`elodin determinism replay-hook` can replay the original native hook from a C++ witness.
+Taking the schema from Elodin's witness, rather than rebuilding it, keeps the two in step: the
+comparison refuses witnesses whose schemas differ. The host labels its hooks with the Elodin
+hook names, so `elodin determinism replay-hook` can replay the original native hook from a C++
+witness.
 
 ```sh
 cd examples/many-agents-cpp/build/verify

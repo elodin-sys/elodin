@@ -44,13 +44,16 @@ enum Commands {
     Compact(CompactArgs),
     #[command(about = "Trim a database to a time range, removing data outside the window")]
     Trim(TrimArgs),
-    #[command(about = "Clear all data from a database, preserving schemas")]
-    Truncate(TruncateArgs),
     #[command(
         name = "time-align",
         about = "Align component timestamps to a target timestamp"
     )]
     TimeAlign(TimeAlignArgs),
+    #[command(
+        name = "time-shift",
+        about = "Add one timestamp offset to every selected component"
+    )]
+    TimeShift(TimeShiftArgs),
     #[command(about = "Drop (delete) components from a database")]
     Drop(DropArgs),
     #[command(about = "Display information about a database")]
@@ -70,6 +73,11 @@ enum Commands {
         about = "Export video message logs to MP4 files"
     )]
     ExportVideos(ExportVideosArgs),
+    #[command(
+        name = "import-video",
+        about = "Import an H.264 MP4 as an asset and a frame-index time series"
+    )]
+    ImportVideo(ImportVideoArgs),
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -85,8 +93,16 @@ struct RunArgs {
         help = "Log level (error, warn, info, debug, trace)"
     )]
     log_level: LogLevel,
-    #[clap(long, help = "Start timestamp in microseconds")]
-    start_timestamp: Option<i64>,
+    #[clap(
+        long,
+        value_name = "TIMESTAMP",
+        value_parser = clap::value_parser!(elodin_db::query::RowDescription),
+        allow_negative_numbers = true,
+        allow_hyphen_values = true,
+        conflicts_with = "read_only",
+        help = "Absolute timestamp since the Unix epoch, e.g. 1764547200s or 1764547200000000us (a bare number is microseconds)"
+    )]
+    start_timestamp: Option<elodin_db::query::RowDescription>,
     #[clap(long, help = "Path to the configuration file")]
     pub config: Option<PathBuf>,
     #[cfg(feature = "axum")]
@@ -106,14 +122,18 @@ struct RunArgs {
         help = "Don't start the gRPC server or bind its port"
     )]
     no_grpc: bool,
-    #[clap(long, hide = true)]
+    #[clap(long, hide = true, conflicts_with = "read_only")]
     reset: bool,
     #[clap(
         long,
         help = "Source assets/ tree to ingest into the DB on creation (overrides ELODIN_ASSETS)"
     )]
     assets: Option<PathBuf>,
-    #[clap(long, help = "Follow another elodin-db instance, replicating all data")]
+    #[clap(
+        long,
+        conflicts_with = "read_only",
+        help = "Follow another elodin-db instance, replicating all data"
+    )]
     follows: Option<SocketAddr>,
     #[clap(
         long,
@@ -121,6 +141,12 @@ struct RunArgs {
         help = "Target packet size in bytes for follow streaming (data is buffered to this size before sending)"
     )]
     follow_packet_size: usize,
+    #[clap(
+        long,
+        conflicts_with_all = ["follows", "reset", "start_timestamp"],
+        help = "Open an existing database read-only and reject client writes"
+    )]
+    read_only: bool,
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -181,16 +207,6 @@ struct TrimArgs {
 }
 
 #[derive(clap::Args, Clone, Debug)]
-struct TruncateArgs {
-    #[clap(help = "Path to the database directory")]
-    path: PathBuf,
-    #[clap(long, help = "Show what would be truncated without modifying")]
-    dry_run: bool,
-    #[clap(long, short, help = "Skip confirmation prompt")]
-    yes: bool,
-}
-
-#[derive(clap::Args, Clone, Debug)]
 struct TimeAlignArgs {
     #[clap(help = "Path to the database directory")]
     path: PathBuf,
@@ -200,6 +216,34 @@ struct TimeAlignArgs {
     all: bool,
     #[clap(long, help = "Specific component name to align")]
     component: Option<String>,
+    #[clap(long, help = "Show what would be changed without modifying")]
+    dry_run: bool,
+    #[clap(long, short, help = "Skip confirmation prompt")]
+    yes: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+struct TimeShiftArgs {
+    #[clap(help = "Path to the database directory. Stop the database first")]
+    path: PathBuf,
+    #[clap(
+        long,
+        value_name = "DURATION",
+        value_parser = clap::value_parser!(elodin_db::query::RowDescription),
+        allow_negative_numbers = true,
+        allow_hyphen_values = true,
+        help = "Offset added to every selected timestamp, e.g. -310454165us, -5s, 1500ms (a bare number is microseconds)"
+    )]
+    offset: elodin_db::query::RowDescription,
+    #[clap(
+        long,
+        help = "Glob pattern (* and ?) matched against component names (e.g., 'vehicle_19.*')"
+    )]
+    pattern: Option<String>,
+    #[clap(long, help = "Exact component name to shift")]
+    component: Option<String>,
+    #[clap(long, help = "Shift every component that has samples")]
+    all: bool,
     #[clap(long, help = "Show what would be changed without modifying")]
     dry_run: bool,
     #[clap(long, short, help = "Skip confirmation prompt")]
@@ -361,6 +405,60 @@ struct ExportVideosArgs {
     fps: u32,
 }
 
+#[derive(clap::Args, Clone, Debug)]
+struct ImportVideoArgs {
+    #[clap(help = "Path to the database directory")]
+    path: PathBuf,
+    #[clap(help = "MP4 or MOV file with an H.264 video track")]
+    video: PathBuf,
+    #[clap(
+        long,
+        value_name = "FPS",
+        value_parser = parse_fps,
+        help = "Re-encode the video at this frame rate before importing"
+    )]
+    fps: Option<f64>,
+    #[clap(
+        long,
+        help = "Re-encode as importable H.264 without changing the frame rate"
+    )]
+    reencode: bool,
+    #[clap(
+        long,
+        help = "Component name for the video (defaults to the file stem)"
+    )]
+    name: Option<String>,
+    #[clap(
+        long,
+        value_name = "DURATION",
+        value_parser = clap::value_parser!(elodin_db::query::RowDescription),
+        allow_negative_numbers = true,
+        allow_hyphen_values = true,
+        help = "Time from the database's playback start to the first frame, e.g. 5s, 1500ms, 5000000us (a bare number is microseconds)"
+    )]
+    offset: Option<elodin_db::query::RowDescription>,
+    #[clap(
+        long,
+        value_name = "TIMESTAMP",
+        value_parser = clap::value_parser!(elodin_db::query::RowDescription),
+        allow_negative_numbers = true,
+        allow_hyphen_values = true,
+        conflicts_with = "offset",
+        help = "Absolute timestamp of the first frame since the Unix epoch, e.g. 1764547200s or 1764547200000000us (a bare number is microseconds)"
+    )]
+    start_timestamp: Option<elodin_db::query::RowDescription>,
+}
+
+fn parse_fps(value: &str) -> Result<f64, String> {
+    let fps = value
+        .parse::<f64>()
+        .map_err(|_| "FPS must be a number".to_string())?;
+    if !fps.is_finite() || fps <= 0.0 {
+        return Err("FPS must be a positive finite number".to_string());
+    }
+    Ok(fps)
+}
+
 #[derive(ValueEnum, Clone, Copy, Debug)]
 enum LogLevel {
     Error,
@@ -450,6 +548,7 @@ async fn main() -> miette::Result<()> {
             start_timestamp,
             follows,
             follow_packet_size,
+            read_only,
             ..
         }) => {
             let path = path.unwrap_or_else(|| {
@@ -473,8 +572,12 @@ async fn main() -> miette::Result<()> {
                     tracing::warn!("failed to remove existing data directory");
                 });
             }
-            info!(?path, "starting db");
-            let server = Server::new(&path, addr).into_diagnostic()?;
+            info!(?path, read_only, "starting db");
+            let server = if read_only {
+                Server::new_read_only(&path, addr).into_diagnostic()?
+            } else {
+                Server::new(&path, addr).into_diagnostic()?
+            };
             let follow_config = follows.map(|source_addr| elodin_db::follow::FollowConfig {
                 source_addr,
                 target_packet_size: follow_packet_size,
@@ -487,7 +590,7 @@ async fn main() -> miette::Result<()> {
                     .into_diagnostic()?;
             }
             #[cfg(feature = "axum")]
-            if follow_config.is_none() {
+            if follow_config.is_none() && !read_only {
                 let sources = assets.clone().map_or_else(
                     || elodin_db::assets::resolve_assets_roots(None),
                     |assets| vec![assets],
@@ -537,7 +640,7 @@ async fn main() -> miette::Result<()> {
             elodin_db::assets_http::spawn_assets_http(
                 &path,
                 addr,
-                follows.is_none(),
+                follows.is_none() && !read_only,
                 Some(server.db.clone()),
             )
             .into_diagnostic()?;
@@ -553,7 +656,9 @@ async fn main() -> miette::Result<()> {
             if let Some(start_timestamp) = start_timestamp {
                 server
                     .db
-                    .set_earliest_timestamp(impeller::types::Timestamp(start_timestamp))
+                    .set_earliest_timestamp(impeller::types::Timestamp(
+                        elodin_db::utils::timestamp_micros(&start_timestamp),
+                    ))
                     .into_diagnostic()?;
             }
             #[cfg(feature = "axum")]
@@ -714,9 +819,6 @@ async fn main() -> miette::Result<()> {
         }) => {
             elodin_db::trim::run(path, from_start, from_end, output, dry_run, yes).into_diagnostic()
         }
-        Commands::Truncate(TruncateArgs { path, dry_run, yes }) => {
-            elodin_db::truncate::run(path, dry_run, yes).into_diagnostic()
-        }
         Commands::TimeAlign(TimeAlignArgs {
             path,
             timestamp,
@@ -726,6 +828,35 @@ async fn main() -> miette::Result<()> {
             yes,
         }) => elodin_db::time_align::run(path, timestamp, all, component, dry_run, yes)
             .into_diagnostic(),
+        Commands::TimeShift(TimeShiftArgs {
+            path,
+            offset,
+            pattern,
+            component,
+            all,
+            dry_run,
+            yes,
+        }) => {
+            let mode_count = [pattern.is_some(), component.is_some(), all]
+                .into_iter()
+                .filter(|set| *set)
+                .count();
+            if mode_count != 1 {
+                return Err(miette::miette!(
+                    "Must specify exactly one of --pattern, --component, or --all"
+                ));
+            }
+            elodin_db::time_shift::run(
+                path,
+                elodin_db::utils::offset_micros(&offset),
+                pattern,
+                component,
+                all,
+                dry_run,
+                yes,
+            )
+            .into_diagnostic()
+        }
         Commands::Drop(DropArgs {
             path,
             component,
@@ -833,6 +964,21 @@ async fn main() -> miette::Result<()> {
         Commands::ExportVideos(args) => {
             elodin_db::export_videos::run(args.path, args.output, args.pattern, args.fps)
                 .into_diagnostic()
+        }
+        Commands::ImportVideo(args) => {
+            let reencode_options = (args.reencode || args.fps.is_some())
+                .then_some(elodin_db::import_video::ReencodeOptions { fps: args.fps });
+            elodin_db::import_video::run(
+                args.path,
+                args.video,
+                args.name,
+                args.offset.as_ref().map(elodin_db::utils::offset_micros),
+                args.start_timestamp
+                    .as_ref()
+                    .map(elodin_db::utils::timestamp_micros),
+                reencode_options,
+            )
+            .into_diagnostic()
         }
     }
 }
@@ -1081,6 +1227,152 @@ void send_log(SocketT& sock, const std::string_view log_name, LogLevel level, co
         id0 = set_msg_meta_id[0],
         id1 = set_msg_meta_id[1],
     ))
+}
+
+#[cfg(test)]
+mod read_only_cli_tests {
+    use super::*;
+
+    #[test]
+    fn read_only_opens_an_existing_database() {
+        let cli = Cli::try_parse_from([
+            "elodin-db",
+            "run",
+            "127.0.0.1:2240",
+            "/tmp/elodin-db-ro",
+            "--read-only",
+        ])
+        .unwrap();
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        assert!(args.read_only);
+    }
+
+    #[test]
+    fn read_only_conflicts_with_writers() {
+        assert!(
+            Cli::try_parse_from([
+                "elodin-db",
+                "run",
+                "127.0.0.1:2240",
+                "/tmp/elodin-db-ro",
+                "--read-only",
+                "--reset",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "elodin-db",
+                "run",
+                "127.0.0.1:2240",
+                "/tmp/elodin-db-ro",
+                "--read-only",
+                "--follows",
+                "127.0.0.1:2230",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "elodin-db",
+                "run",
+                "127.0.0.1:2240",
+                "/tmp/elodin-db-ro",
+                "--read-only",
+                "--start-timestamp",
+                "1",
+            ])
+            .is_err()
+        );
+    }
+
+    fn parsed_run_timestamp(value: &str) -> i64 {
+        let cli = Cli::try_parse_from([
+            "elodin-db",
+            "run",
+            "127.0.0.1:2240",
+            "/tmp/elodin-db-ts",
+            "--start-timestamp",
+            value,
+        ])
+        .unwrap();
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        elodin_db::utils::timestamp_micros(args.start_timestamp.as_ref().unwrap())
+    }
+
+    fn parsed_import_timestamp(value: &str) -> i64 {
+        let cli = Cli::try_parse_from([
+            "elodin-db",
+            "import-video",
+            "/tmp/elodin-db-ts",
+            "clip.mp4",
+            "--start-timestamp",
+            value,
+        ])
+        .unwrap();
+        let Commands::ImportVideo(args) = cli.command else {
+            panic!("expected import-video command");
+        };
+        elodin_db::utils::timestamp_micros(args.start_timestamp.as_ref().unwrap())
+    }
+
+    #[test]
+    fn start_timestamp_parses_bare_and_suffixed() {
+        assert_eq!(
+            parsed_run_timestamp("1764547200000000"),
+            1_764_547_200_000_000
+        );
+        assert_eq!(parsed_run_timestamp("1764547200s"), 1_764_547_200_000_000);
+        assert_eq!(
+            parsed_import_timestamp("1764547200000000"),
+            1_764_547_200_000_000
+        );
+        assert_eq!(
+            parsed_import_timestamp("1764547200s"),
+            1_764_547_200_000_000
+        );
+    }
+
+    #[test]
+    fn import_video_reencode_options_parse() {
+        let cli = Cli::try_parse_from([
+            "elodin-db",
+            "import-video",
+            "/tmp/elodin-db-ts",
+            "clip.mp4",
+            "--fps",
+            "16",
+            "--reencode",
+        ])
+        .unwrap();
+        let Commands::ImportVideo(args) = cli.command else {
+            panic!("expected import-video command");
+        };
+        assert_eq!(args.fps, Some(16.0));
+        assert!(args.reencode);
+    }
+
+    #[test]
+    fn import_video_rejects_invalid_fps() {
+        for fps in ["0", "-1", "NaN", "inf"] {
+            assert!(
+                Cli::try_parse_from([
+                    "elodin-db",
+                    "import-video",
+                    "/tmp/elodin-db-ts",
+                    "clip.mp4",
+                    "--fps",
+                    fps,
+                ])
+                .is_err(),
+                "{fps}"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, feature = "grpc"))]

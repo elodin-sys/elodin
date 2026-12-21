@@ -19,7 +19,7 @@ You fly it now, from a radio (or the keyboard), in a rotating WGS84 world
 anchored on the Mojave RC field (35.350664 N, 117.809027 W). Chase and the
 onboard views sit on the real DEM; the sibling render-server draws
 cinematic FPV (globe, atmosphere, daylight) and a Boson+ 640-style LWIR
-camera as `sensor_view` frames. The physics pad and the mesh meet at the
+camera as `video_stream` frames. The physics pad and the mesh meet at the
 same dirt.
 
 Today the model is **analysis-correlated**, not flight-validated. That is
@@ -59,18 +59,21 @@ The simulation runs in a **rotating ECEF frame** (WGS84): gravity is
 point-mass gravitation plus centrifugal and Coriolis terms, the atmosphere
 and ground contact key off geodetic altitude, and the aircraft spawns at a
 real location — the Mojave RC field (35.350664 N, 117.809027 W, field
-elevation 589.274 m), the center of the `mojave_rc_field` terrain region.
+elevation 589.274 m).
 
 The Python schematic (`bdx_schematic.py`) keeps editor 3D panes as normal viewports
 (aircraft + static Mojave terrain, drone-like lighting). Cinematic Earth — globe,
 atmosphere, and the 100 klx sun — is owned by `world.sensor_camera(...,
 cinematic=True)` and rendered only in the sibling render-server. The
-`sensor_view` tile displays those DB frames; it does not load Earth in
+`video_stream` tile displays those DB frames; it does not load Earth in
 the editor.
 
 `bdx.ir_cam` emulates the customer's Boson+ 640 `22640A018-6IARX`: 640×512
 at 60 Hz with an 18° horizontal f/1.0 lens, white-hot AGC, DDE, optical
-softening, and detector noise. It uses a final render-server sensor-output
+softening, detector noise, and world-anchored terrain clutter for ground
+detail finer than the terrain texture. Every value lives in `boson640p.py`
+(`BOSON_640P`), shared by `main.py`, `visual_check.py` and the maneuver sim;
+Elodin hard-codes none of it. It uses a final render-server sensor-output
 pass over the normal terrain camera. The target drone is tagged at 18 °C,
 so its mask renders as the cold dark silhouette seen in the reference
 flight recording. `bdx.fpv_cam` remains the independent cinematic RGB
@@ -86,18 +89,7 @@ The package GLB is already Elodin body (X forward, Y left, Z up), so
 identity maps those axes straight onto ECEF. The Y-up drone GLB next to it
 does carry `rotate="(90, 0, 0)"`. The hashed package GLB is not rewritten.
 
-For the higher-detail planar `world_mesh`, generate the terrain atlas and opt
-in with `ELODIN_RC_JET_TERRAIN=atlas`:
-
-```bash
-./scripts/prepare_editor_terrain_region.sh mojave_rc_field
-ELODIN_RC_JET_TERRAIN=atlas elodin editor examples/rc-jet/main.py
-```
-
-The same variable selects the atlas for `run_visual_check.sh`. The generated
-mesh is shifted by 528 m in local ENU so its 621.5 m orthometric surface meets
-the 589.274 m ellipsoid pad. Cinematic Earth for FPV remains embedded in the
-render-server.
+Cinematic Earth for FPV remains embedded in the render-server.
 
 This example ships binary geometry under `assets/` and
 `model/elodin_package/` via Git LFS — run `git lfs pull` if geometry is missing
@@ -143,6 +135,32 @@ The second command expects one raw 640×512 RGBA frame exported from
 `bdx.ir_cam`. The same acceptance ranges run in pytest when
 `ELODIN_LWIR_FRAME` points to that file.
 
+### Tuning the LWIR profile
+
+Edit `boson640p.py`, then record and replay. The maneuver sim flies a fixed
+level, sky, loop and straight-down sequence over the atlas terrain (generate
+it first, as above) and writes
+native frames, `report.json` metrics and `montage.png`. Its 300 m
+straight-down `loop_down` frame is the view to compare with
+`tests/data/boson_reference_metrics.json`:
+
+```bash
+D=/tmp/lwir-tune
+ELODIN_LWIR_MANEUVER_OUT=$D ELODIN_DB_PATH=$D/db \
+  elodin run scripts/boson_ref/lwir_maneuver_sim.py
+```
+
+Judge the look by replaying either recording in the editor, holding the
+playhead for a screenshot. Delete the PNG first; the capture waits for it to
+appear. The maneuver layout has an `LWIR` tab; for `main.py` record with
+`ELODIN_NON_INTERACTIVE=1 ELODIN_MAX_TICKS=7500 ELODIN_DB_PATH=...` and use
+the Main View's LWIR pane.
+
+```bash
+ELODIN_SCREENSHOT=$D/loop_down.png ELODIN_SCREENSHOT_TIME=16 \
+ELODIN_SCREENSHOT_DELAY=12 ELODIN_SCREENSHOT_EXIT=1 elodin editor $D/db
+```
+
 ### Control mapping (Mode 2)
 
 | Gamepad | Keyboard | Control |
@@ -161,7 +179,7 @@ Selected via `ELODIN_RC_JET_SCENARIO` (default `demo`):
 | | `validation` | `demo` |
 |---|---|---|
 | Purpose | Regression anchors; CI | Interactive flying |
-| Site | Death Valley floor (−60 m) so the package cruise row stays above ground | Mojave RC field (589.274 m), the `mojave_rc_field` mesh center |
+| Site | Death Valley floor (−60 m) so the package cruise row stays above ground | Mojave RC field (589.274 m), the static terrain mesh center |
 | Condition | Package cruise trim row verbatim: 300 m MSL, 37.83 m/s, α 2.67°, throttle 0.2125 | ~300 m AGL over the pad (889 m MSL) at the same TAS; `ELODIN_RC_JET_ALTITUDE_M` / `ELODIN_RC_JET_SPEED_MPS` re-solve the equilibrium |
 
 Both scenarios start from a **solved trim** — there is no hand-tuned
@@ -197,8 +215,9 @@ mass updates as it burns, and an empty tank is a flameout. Thrust acts
 ```
 examples/rc-jet/
 ├── main.py              # scenario select, ECEF world, builds the Python schematic
+├── boson640p.py         # Boson+ 640 LWIR sensor-camera profile
 ├── bdx_schematic.py     # editor layout (terrain + GLB + sensor views)
-├── terrain_schematic.py # static default / generated-atlas terrain selector
+├── terrain_schematic.py # static Mojave terrain mesh
 ├── visual_check_schematic.py # layout for the RGBA/gray8 LWIR parity check
 ├── bdx.kdl              # retained migration reference and Rust parser fixture
 ├── visual_check.kdl     # retained migration reference for the LWIR check

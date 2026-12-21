@@ -78,6 +78,68 @@ where
 }
 
 #[cfg(feature = "tokio")]
+fn shared_tokio_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("stellarator-tokio")
+            .build()
+            .expect("failed to build shared tokio runtime")
+    })
+}
+
+#[cfg(feature = "tokio")]
+pub struct TokioTask<T> {
+    handle: tokio::task::JoinHandle<()>,
+    cancel_token: CancelToken,
+    rx: Option<OneshotRx<T>>,
+}
+
+#[cfg(feature = "tokio")]
+impl<T> Drop for TokioTask<T> {
+    fn drop(&mut self) {
+        self.cancel_token.cancel();
+        self.handle.abort();
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl<T: Send + Sync> Joinable<T> for TokioTask<T> {
+    async fn join(mut self) -> Result<T, Error> {
+        let rx = self.rx.take().expect("TokioTask joined once");
+        rx.wait().await.ok_or(Error::JoinFailed)
+    }
+
+    async fn cancel(self) -> Result<(), Error> {
+        self.cancel_token.cancel();
+        self.handle.abort();
+        Ok(())
+    }
+}
+
+#[cfg(feature = "tokio")]
+pub fn tokio_spawn<T, F, Fut>(f: F) -> TokioTask<T>
+where
+    T: Send + 'static,
+    F: FnOnce(CancelToken) -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+{
+    let cancel_token = CancelToken::new();
+    let (tx, rx) = oneshot();
+    let task_cancel = cancel_token.clone();
+    let handle = shared_tokio_runtime().spawn(async move {
+        let out = f(task_cancel).await;
+        tx.send(out);
+    });
+    TokioTask {
+        handle,
+        cancel_token,
+        rx: Some(rx),
+    }
+}
+
+#[cfg(feature = "tokio")]
 pub fn tokio<T, F, Fut>(f: F) -> Thread<T>
 where
     T: Send + 'static,

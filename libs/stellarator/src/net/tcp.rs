@@ -48,6 +48,10 @@ impl TcpStream {
             .map(|addr| addr.as_socket().unwrap())
     }
 
+    pub fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        self.socket.shutdown(how)
+    }
+
     fn as_handle(&self) -> BorrowedHandle<'_> {
         BorrowedHandle::Socket(&self.socket)
     }

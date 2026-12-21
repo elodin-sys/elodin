@@ -114,7 +114,7 @@ pub enum RowDescription {
 
 impl RowDescription {
     /// Converts a duration variant to microseconds for time-column comparison. Returns None for Count.
-    fn to_microseconds(&self) -> Option<f64> {
+    pub fn to_microseconds(&self) -> Option<f64> {
         match self {
             RowDescription::Count(_) => None,
             RowDescription::Second(s) => Some(s * 1_000_000.0),
@@ -277,7 +277,7 @@ pub async fn run(args: QueryArgs) -> miette::Result<()> {
         ));
     }
 
-    let db = DB::open(dbfile.clone()).into_diagnostic()?;
+    let db = Arc::new(DB::open(dbfile.clone()).into_diagnostic()?);
     let earliest = db.earliest_timestamp.latest();
     let last_ts = db.last_updated.latest();
 

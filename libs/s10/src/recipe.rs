@@ -1,3 +1,4 @@
+use crate::CancellationToken;
 use cargo_metadata::camino::Utf8PathBuf;
 use core::iter;
 use futures::{
@@ -16,7 +17,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use stellarator::util::CancelToken;
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
@@ -51,7 +51,7 @@ pub enum Recipe {
 /// must be cancelled (Monte Carlo, `elodin run`). Successful Process/Cargo
 /// exits must not cancel the group — optional sidecars (e.g. video-stream's
 /// rtsp-receiver when `RTSP_URL` is unset) may exit 0 without killing the sim.
-/// Any `Err` still cancels (fail-fast). Parent `CancelToken` cancellation
+/// Any `Err` still cancels (fail-fast). Parent `CancellationToken` cancellation
 /// (editor close, Ctrl-C, MC timeout) is independent of this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecipeRole {
@@ -126,7 +126,7 @@ impl Recipe {
         self,
         name: String,
         release: bool,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> BoxFuture<'static, Result<(), Error>> {
         match self {
@@ -142,7 +142,7 @@ impl Recipe {
         self,
         name: String,
         release: bool,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> BoxFuture<'static, Result<(), Error>> {
         match self {
@@ -167,7 +167,7 @@ impl GroupRecipe {
     async fn run(
         self,
         release: bool,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), Error> {
         // One readiness channel per recipe. Receivers don't keep a channel open,
@@ -219,7 +219,7 @@ impl GroupRecipe {
     async fn watch(
         self,
         release: bool,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), Error> {
         // One readiness channel per recipe. Receivers don't keep a channel open,
@@ -275,7 +275,7 @@ impl GroupRecipe {
 /// - **Sim** exit or any **Err** cancels the shared token and drains the rest.
 async fn await_group_members(
     mut recipes: JoinSet<(RecipeRole, Result<(), Error>)>,
-    cancel_token: CancelToken,
+    cancel_token: CancellationToken,
 ) -> Result<(), Error> {
     let mut result = Ok(());
     while let Some(joined) = recipes.join_next().await {
@@ -302,7 +302,7 @@ async fn run_with_readiness(
     name: String,
     recipe: Recipe,
     release: bool,
-    cancel_token: CancelToken,
+    cancel_token: CancellationToken,
     cgroup: Option<Arc<CgroupScope>>,
     dependencies: Vec<(String, sync_watch::Receiver<bool>)>,
     ready_tx: sync_watch::Sender<bool>,
@@ -334,7 +334,7 @@ async fn run_with_readiness(
 async fn prebuild(
     recipe: Recipe,
     release: bool,
-    cancel_token: &CancelToken,
+    cancel_token: &CancellationToken,
 ) -> Result<Recipe, Error> {
     match recipe {
         Recipe::Cargo(mut cargo) => {
@@ -353,7 +353,7 @@ async fn watch_with_readiness(
     name: String,
     mut recipe: Recipe,
     release: bool,
-    cancel_token: CancelToken,
+    cancel_token: CancellationToken,
     cgroup: Option<Arc<CgroupScope>>,
     dependencies: Vec<(String, sync_watch::Receiver<bool>)>,
     ready_tx: sync_watch::Sender<bool>,
@@ -445,7 +445,7 @@ impl ProcessRecipe {
     pub async fn run(
         self,
         name: String,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), Error> {
         self.process_args
@@ -457,7 +457,7 @@ impl ProcessRecipe {
     pub async fn watch(
         self,
         name: String,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), Error> {
         if self.no_watch {
@@ -531,7 +531,7 @@ impl ProcessArgs {
         self,
         name: String,
         cmd: String,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), ProcessError> {
         // Resolve `${VAR:-default}` placeholders in args/cwd from the recipe env
@@ -606,7 +606,7 @@ impl ProcessArgs {
                 });
             }
             tokio::select! {
-                _ = cancel_token.wait() => {
+                _ = cancel_token.cancelled() => {
                     // Graceful shutdown: send SIGTERM, wait up to 2 seconds, then force kill
                     #[cfg(unix)]
                     {
@@ -809,7 +809,7 @@ impl CargoRecipe {
     pub async fn build(
         &mut self,
         release: bool,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
     ) -> Result<Utf8PathBuf, Error> {
         let mut cmd = Command::new(cargo_path());
         let manifest_path = if self.path.is_dir() {
@@ -843,7 +843,7 @@ impl CargoRecipe {
         }
         let mut child = cmd.spawn()?;
         let status = tokio::select! {
-             _ = cancel_token.wait() => {
+             _ = cancel_token.cancelled() => {
                 child.kill().await?;
                 return Err(Error::PackageBuild(package_name.to_string()));
             }
@@ -867,7 +867,7 @@ impl CargoRecipe {
         mut self,
         name: String,
         release: bool,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), Error> {
         let path = self.build(release, cancel_token.clone()).await?;
@@ -881,7 +881,7 @@ impl CargoRecipe {
         self,
         name: String,
         release: bool,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), Error> {
         let dirs = self.watch_dirs();
@@ -974,7 +974,7 @@ mod tests {
             no_watch: false,
         });
         recipe
-            .run("pg-test".to_string(), false, CancelToken::new(), None)
+            .run("pg-test".to_string(), false, CancellationToken::new(), None)
             .await
             .expect("recipe run");
         // The backgrounded sleeper was in the leader's process group and must
@@ -1020,7 +1020,7 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            group.run(false, CancelToken::new(), None),
+            group.run(false, CancellationToken::new(), None),
         )
         .await
         .expect("group hung waiting on a dependency that exited before becoming ready");
@@ -1055,7 +1055,7 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            group.run(false, CancelToken::new(), None),
+            group.run(false, CancellationToken::new(), None),
         )
         .await
         .expect("group hung");
@@ -1087,7 +1087,7 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            group.run(false, CancelToken::new(), None),
+            group.run(false, CancellationToken::new(), None),
         )
         .await;
         assert!(
@@ -1114,7 +1114,7 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            group.run(false, CancelToken::new(), None),
+            group.run(false, CancellationToken::new(), None),
         )
         .await
         .expect("group hung after a failing sidecar");
@@ -1129,15 +1129,15 @@ mod tests {
     /// a real Python sim binary in unit tests.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sim_ok_exit_cancels_siblings() {
-        let cancel_token = CancelToken::new();
-        let child = cancel_token.child();
+        let cancel_token = CancellationToken::new();
+        let child = cancel_token.child_token();
         let mut set = JoinSet::new();
         set.spawn(async {
             tokio::time::sleep(Duration::from_millis(50)).await;
             (RecipeRole::Sim, Ok(()))
         });
         set.spawn(async move {
-            child.wait().await;
+            child.cancelled().await;
             (RecipeRole::Sidecar, Ok(()))
         });
         let result = tokio::time::timeout(
@@ -1152,13 +1152,13 @@ mod tests {
     /// Successful sidecar-only finishes leave the group waiting (no cancel).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn await_group_members_ignores_sidecar_ok() {
-        let cancel_token = CancelToken::new();
-        let child = cancel_token.child();
+        let cancel_token = CancellationToken::new();
+        let child = cancel_token.child_token();
         let mut set = JoinSet::new();
         set.spawn(async { (RecipeRole::Sidecar, Ok(())) });
         set.spawn(async move {
             tokio::select! {
-                _ = child.wait() => (RecipeRole::Sidecar, Ok(())),
+                _ = child.cancelled() => (RecipeRole::Sidecar, Ok(())),
                 _ = tokio::time::sleep(Duration::from_secs(30)) => (RecipeRole::Sidecar, Ok(())),
             }
         });

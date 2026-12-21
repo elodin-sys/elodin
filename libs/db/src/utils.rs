@@ -5,6 +5,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::MetadataExt;
+use crate::query::RowDescription;
 use impeller::types::PrimType;
 use impeller_wkt::{ComponentMetadata, DbConfig};
 
@@ -332,6 +333,29 @@ pub(crate) fn read_msg_timestamp_range(
     Ok(Some((first_ts, last_ts)))
 }
 
+/// `--offset` as microseconds. A bare number is microseconds and prints a warning.
+pub fn offset_micros(offset: &RowDescription) -> i64 {
+    if let RowDescription::Count(us) = offset {
+        eprintln!(
+            "Warning: --offset {us} has no unit; assuming microseconds. \
+             Add a suffix: s, ms, us (or µs), or ns, e.g. 5s."
+        );
+    }
+    micros(offset)
+}
+
+/// `--start-timestamp` as microseconds since the Unix epoch. A bare number is microseconds.
+pub fn timestamp_micros(timestamp: &RowDescription) -> i64 {
+    micros(timestamp)
+}
+
+fn micros(value: &RowDescription) -> i64 {
+    match value {
+        RowDescription::Count(us) => *us,
+        other => other.to_microseconds().map_or(0, |us| us.round() as i64),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,5 +469,33 @@ mod tests {
 
         let result = resolve_playback_start(db_path).unwrap();
         assert!(result.is_none());
+    }
+
+    fn offset(text: &str) -> i64 {
+        offset_micros(&text.parse().unwrap())
+    }
+
+    #[test]
+    fn offset_micros_parses_suffixes() {
+        assert_eq!(offset("5s"), 5_000_000);
+        assert_eq!(offset("1500ms"), 1_500_000);
+        assert_eq!(offset("5000000us"), 5_000_000);
+        assert_eq!(offset("5000000µs"), 5_000_000);
+        assert_eq!(offset("2000ns"), 2);
+        assert_eq!(offset("-2s"), -2_000_000);
+        assert_eq!(offset("5000000"), 5_000_000);
+    }
+
+    fn timestamp(text: &str) -> i64 {
+        timestamp_micros(&text.parse().unwrap())
+    }
+
+    #[test]
+    fn timestamp_micros_parses_suffixes() {
+        assert_eq!(timestamp("1000000000000000"), 1_000_000_000_000_000);
+        assert_eq!(timestamp("1000000000000000us"), 1_000_000_000_000_000);
+        assert_eq!(timestamp("1000000000000000µs"), 1_000_000_000_000_000);
+        assert_eq!(timestamp("1000000000s"), 1_000_000_000_000_000);
+        assert_eq!(timestamp("1000000000000000000ns"), 1_000_000_000_000_000);
     }
 }

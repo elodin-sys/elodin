@@ -385,10 +385,9 @@ pub fn pkt_handler(
     mut lines: ResMut<Assets<Line>>,
     earliest_timestamp: Res<EarliestTimestamp>,
     curve_compress: Res<CurveCompressSettings>,
-    selected_range: Res<SelectedTimeRange>,
 ) {
-    if let OwnedPacket::Table(table) = packet {
-        if let Err(err) = table.sink(
+    if let OwnedPacket::Table(table) = packet
+        && let Err(err) = table.sink(
             registry,
             &mut |component_id, view: ComponentView<'_>, timestamp: Option<Timestamp>| {
                 let Some(plot_data) = collected_graph_data.get_component_mut(&component_id) else {
@@ -404,18 +403,29 @@ pub fn pkt_handler(
                     );
                 }
             },
-        ) {
-            warn_once!(?err, "graph sink failed");
-        }
-        // Short windows draw every sample — do not rewrite the CPU LineTree via HC.
-        if !crate::is_short_accuracy_window(&selected_range.0) {
-            maybe_compress_all_graph_lines(
-                &mut collected_graph_data,
-                &mut lines,
-                earliest_timestamp.0,
-                &curve_compress,
-            );
-        }
+        )
+    {
+        warn_once!(?err, "graph sink failed");
+    }
+}
+
+/// Runs curve compression at most once per frame after live packet ingest rather
+/// than once per incoming table packet.
+pub fn compress_graph_lines(
+    mut collected_graph_data: ResMut<CollectedGraphData>,
+    mut lines: ResMut<Assets<Line>>,
+    earliest_timestamp: Res<EarliestTimestamp>,
+    curve_compress: Res<CurveCompressSettings>,
+    selected_range: Res<SelectedTimeRange>,
+) {
+    // Short windows draw every sample — do not rewrite the CPU LineTree via HC.
+    if !crate::is_short_accuracy_window(&selected_range.0) {
+        maybe_compress_all_graph_lines(
+            &mut collected_graph_data,
+            &mut lines,
+            earliest_timestamp.0,
+            &curve_compress,
+        );
     }
 }
 
@@ -614,7 +624,7 @@ pub fn queue_timestamp_read(
     behavior: Res<crate::TimeRangeBehavior>,
     mut graph_data: ResMut<CollectedGraphData>,
     mut lines: ResMut<Assets<Line>>,
-    earliest_timestamp: Res<EarliestTimestamp>,
+    (earliest_timestamp, last_updated): (Res<EarliestTimestamp>, Res<impeller_wkt::LastUpdated>),
     graph_states: Query<&GraphState>,
     line_3ds: Query<&Line3d>,
     point_trails: Query<&PointTrails>,
@@ -642,20 +652,25 @@ pub fn queue_timestamp_read(
     );
 
     // Fill the visible window ASAP for enabled plots while full begin→end
-    // backfill continues in the background.
-    prefetch_visible_window(
-        &sync_range,
-        range_key,
-        &fetch_ids,
-        &series_store,
-        &schema_reg,
-        &mut prefetch,
-        &mut commands,
-    );
+    // backfill continues in the background, without prefetching future time
+    // past the selected/recorded tip.
+    let prefetch_range = visible_prefetch_range(&sync_range, &selected_range, last_updated.0);
+    if let Some(prefetch_range) = prefetch_range.as_ref() {
+        prefetch_visible_window(
+            prefetch_range,
+            range_key,
+            &fetch_ids,
+            &series_store,
+            &schema_reg,
+            &mut prefetch,
+            &mut commands,
+        );
+    }
 
     sync_plot_lines_from_series_store(
         range_key,
         &sync_range,
+        prefetch_range.as_ref(),
         &mut graph_data,
         &mut lines,
         earliest_timestamp.0,
@@ -663,6 +678,18 @@ pub fn queue_timestamp_read(
         &series_store,
         &mut sync_state,
     );
+}
+
+fn visible_prefetch_range(
+    sync_range: &Range<Timestamp>,
+    selected_range: &SelectedTimeRange,
+    last_updated: Timestamp,
+) -> Option<Range<Timestamp>> {
+    if last_updated == Timestamp(i64::MIN) {
+        return None;
+    }
+    let end = sync_range.end.min(selected_range.0.end).min(last_updated);
+    (sync_range.start < end).then_some(sync_range.start..end)
 }
 
 fn visible_sync_range(
@@ -743,6 +770,7 @@ fn refresh_line_layout(
 pub fn sync_plot_lines_from_series_store(
     range_key: (i64, i64),
     sync_range: &Range<Timestamp>,
+    coverage_range: Option<&Range<Timestamp>>,
     graph_data: &mut CollectedGraphData,
     lines: &mut Assets<Line>,
     earliest: Timestamp,
@@ -791,11 +819,13 @@ pub fn sync_plot_lines_from_series_store(
             let force_full =
                 max_points.is_some() || new_layout.contains(&(component_id, element_index));
             if !has_state_in_window {
+                let covered = coverage_range
+                    .is_some_and(|range| series_store.is_covered(&component_id, range));
                 if should_clear_line_on_empty_store(
                     line.data.projected_span(),
                     sync_range,
                     range_changed,
-                    series_store.is_covered(&component_id, sync_range),
+                    covered,
                     force_full,
                 ) {
                     line.data.clear();
@@ -1300,12 +1330,16 @@ pub fn update_series_fetch_priority(
     vector_arrows: Query<&VectorArrow3d>,
     eql_ctx: Res<EqlContext>,
     // Grouped to stay within Bevy's 16-parameter system limit.
-    (path_reg, adapters, mut eql_ids): (
+    (path_reg, adapters, mut eql_ids, video_assets): (
         Res<ComponentPathRegistry>,
         Res<ComponentAdapters>,
         Local<EqlComponentIds>,
+        Query<&crate::ui::video_asset::VideoAsset>,
     ),
-    sensor_cameras: Res<SensorCameraConfigs>,
+    (sensor_cameras, headless): (
+        Res<SensorCameraConfigs>,
+        Option<Res<crate::sensor_camera::HeadlessMode>>,
+    ),
     inspected: InspectedComponents,
     mut priority: ResMut<SeriesFetchPriority>,
     mut cache: ResMut<TelemetryCache>,
@@ -1317,7 +1351,11 @@ pub fn update_series_fetch_priority(
     let adapter_leaves: HashSet<ComponentId> = adapters.keys().copied().collect();
     let mut extras = viewport_adapter_component_ids(&path_reg, &adapter_leaves);
     extras.extend(sensor_camera_world_pos_ids(&sensor_cameras));
+    if headless.is_some() {
+        extras.insert(crate::sensor_camera::SIM_TICK_ID);
+    }
     extras.extend(inspected.component_ids());
+    extras.extend(video_assets.iter().map(|asset| asset.component_id));
     let next = build_series_store_allowlist(
         enabled_fetch_component_ids(
             &graph_states,
@@ -1883,33 +1921,20 @@ impl<D: Immutable + IntoBytes + BoundOrd + Clone + Debug> Chunk<D> {
             gpu: Default::default(),
             gpu_dirty: Arc::new(AtomicBool::new(true)),
         };
-        let (min, max) = data
-            .cpu()
-            .iter()
-            .fold((None::<D>, None::<D>), |(min_acc, max_acc), x| {
-                let min_acc = Some(match min_acc {
-                    Some(m) => m.min(x.clone()),
-                    None => x.clone(),
-                });
-                let max_acc = Some(match max_acc {
-                    Some(m) => m.max(x.clone()),
-                    None => x.clone(),
-                });
-                (min_acc, max_acc)
-            });
-
-        let summary = ChunkSummary {
+        let mut summary = ChunkSummary {
             len: timestamps.len(),
             start_timestamp: *timestamps.first()?,
             end_timestamp: *timestamps.last()?,
-            min,
-            max,
+            ..Default::default()
         };
+        for value in data.cpu() {
+            summary.include_value(value);
+        }
         let timestamps_float = SharedBuffer {
             cpu: Vec::from_iter(
                 timestamps
                     .iter()
-                    .map(|&x| (x.0 - earliest_timestamp.0) as f32),
+                    .map(|&x| x.0.saturating_sub(earliest_timestamp.0) as f32),
             ),
             gpu: Default::default(),
             gpu_dirty: Arc::new(AtomicBool::new(true)),
@@ -1937,8 +1962,7 @@ impl<D: Immutable + IntoBytes + BoundOrd + Clone + Debug> Chunk<D> {
                 len: 0,
                 start_timestamp: timestamp,
                 end_timestamp: timestamp,
-                min: Some(value.clone()),
-                max: Some(value.clone()),
+                ..Default::default()
             },
         };
         chunk.push(timestamp, earliest_timestamp, value);
@@ -1964,15 +1988,12 @@ impl<D: Immutable + IntoBytes + BoundOrd + Clone + Debug> Chunk<D> {
     ) -> Option<()> {
         self.timestamps.push(timestamp);
         self.timestamps_float
-            .push((timestamp.0 - earliest_timestamp.0) as f32)?;
+            .push(timestamp.0.saturating_sub(earliest_timestamp.0) as f32)?;
         self.data.push(value.clone())?;
         self.summary.len += 1;
         self.summary.start_timestamp = self.summary.start_timestamp.min(timestamp);
         self.summary.end_timestamp = self.summary.end_timestamp.max(timestamp);
-        let min = self.summary.min.get_or_insert_with(|| value.clone());
-        *min = min.clone().min(value.clone());
-        let max = self.summary.max.get_or_insert_with(|| value.clone());
-        *max = max.clone().max(value.clone());
+        self.summary.include_value(&value);
 
         Some(())
     }
@@ -2006,6 +2027,19 @@ impl<D: Clone + BoundOrd> ChunkSummary<D> {
 }
 
 impl<D: Clone + BoundOrd> ChunkSummary<D> {
+    fn include_value(&mut self, value: &D) {
+        if value.is_finite() {
+            self.min = Some(match self.min.take() {
+                Some(min) => min.min(value.clone()),
+                None => value.clone(),
+            });
+            self.max = Some(match self.max.take() {
+                Some(max) => max.max(value.clone()),
+                None => value.clone(),
+            });
+        }
+    }
+
     fn add_summary(&mut self, summary: &Self) {
         self.start_timestamp = self.start_timestamp.min(summary.start_timestamp);
         self.end_timestamp = self.end_timestamp.max(summary.end_timestamp);
@@ -2229,14 +2263,7 @@ impl<D: Clone + BoundOrd + Immutable + IntoBytes + Debug> LineTree<D> {
                     clipped.len += 1;
                     clipped.start_timestamp = clipped.start_timestamp.min(*timestamp);
                     clipped.end_timestamp = clipped.end_timestamp.max(*timestamp);
-                    clipped.min = Some(match clipped.min {
-                        Some(min) => min.min(value.clone()),
-                        None => value.clone(),
-                    });
-                    clipped.max = Some(match clipped.max {
-                        Some(max) => max.max(value.clone()),
-                        None => value.clone(),
-                    });
+                    clipped.include_value(value);
                 }
                 summary.add_summary(&clipped);
                 summary
@@ -2285,7 +2312,7 @@ impl<D: Clone + BoundOrd + Immutable + IntoBytes + Debug> LineTree<D> {
         for slice in slices {
             while next < base + slice.len() {
                 let v = slice[next - base];
-                if value_is_finite(&v) {
+                if v.is_finite() {
                     values.push(v);
                 }
                 next += step;
@@ -2867,7 +2894,7 @@ impl LineTree<f32> {
             let mut push = |index: u32| {
                 let i = start_offset + index as usize;
                 if let (Some(&ts), Some(&v)) = (times.get(i), values.get(i)) {
-                    strip.push(((ts.0 - earliest.0) as f32, v));
+                    strip.push((ts.0.saturating_sub(earliest.0) as f32, v));
                 }
             };
             let mut last_written = None;
@@ -3170,7 +3197,10 @@ impl LineTree<f32> {
             let recent_v = &v_all[split..];
             let budget = settings.compress_to_points.saturating_sub(keep).max(2);
             let target_old = budget.min(split).max(2);
-            let t_rel: Vec<f32> = old_ts.iter().map(|t| (t.0 - earliest.0) as f32).collect();
+            let t_rel: Vec<f32> = old_ts
+                .iter()
+                .map(|t| t.0.saturating_sub(earliest.0) as f32)
+                .collect();
             let idx = select_time_value_indices(&t_rel, old_v, target_old);
             if idx.len() < 2 {
                 return;
@@ -3191,7 +3221,10 @@ impl LineTree<f32> {
         }
 
         let target = settings.compress_to_points.max(2).min(n);
-        let t_rel: Vec<f32> = ts_all.iter().map(|t| (t.0 - earliest.0) as f32).collect();
+        let t_rel: Vec<f32> = ts_all
+            .iter()
+            .map(|t| t.0.saturating_sub(earliest.0) as f32)
+            .collect();
         let idx = select_time_value_indices(&t_rel, &v_all, target);
         if idx.len() < 2 {
             return;
@@ -3219,15 +3252,6 @@ pub(crate) fn chunk_visible_offsets(
     let start_offset = timestamps.partition_point(|&t| t < range.start);
     let end_offset = timestamps.partition_point(|&t| t <= range.end);
     (end_offset > start_offset).then_some((start_offset, end_offset))
-}
-
-fn value_is_finite<D: Copy>(v: &D) -> bool {
-    if std::mem::size_of::<D>() == 4 {
-        let v_f32: f32 = unsafe { std::mem::transmute_copy(v) };
-        v_f32.is_finite()
-    } else {
-        true
-    }
 }
 
 /// Stride that fits a visible strip of `index_count` indices, spread over
@@ -3262,6 +3286,53 @@ pub const MAX_INDEX_STEP_DOUBLINGS: usize = 26;
 mod tests {
     use super::*;
     use impeller_wkt::ComponentValue;
+
+    #[test]
+    fn plot_bounds_ignore_non_finite_values_in_stored_live_and_clipped_chunks() {
+        let mut tree = LineTree::<f32>::default();
+        let timestamps = [0, 1, 2, 3, 4].map(Timestamp);
+        let values = [f32::NEG_INFINITY, 8.0, f32::INFINITY, 3.0, f32::NAN];
+        tree.insert(Chunk::from_iter(&timestamps, Timestamp(0), values.into_iter()).unwrap());
+        let mut live = Chunk::from_initial_value(Timestamp(5), Timestamp(0), f32::INFINITY);
+        live.push(Timestamp(6), Timestamp(0), -2.0).unwrap();
+        tree.insert(live);
+
+        for (start, end, len, bounds) in [
+            (0, 6, 7, (Some(-2.0), Some(8.0))),
+            (2, 4, 3, (Some(3.0), Some(3.0))),
+            (4, 5, 2, (None, None)),
+        ] {
+            let summary = tree.range_summary(Timestamp(start)..Timestamp(end));
+            assert_eq!(summary.len, len);
+            assert_eq!((summary.min, summary.max), bounds);
+        }
+    }
+
+    #[test]
+    fn negative_timestamps_with_uninitialized_earliest_do_not_overflow() {
+        let mut tree = LineTree::<f32>::default();
+        let timestamps = [
+            Timestamp(-14_182_914_827_687),
+            Timestamp(-14_182_914_827_600),
+        ];
+        let chunk = Chunk::from_iter(&timestamps, Timestamp(i64::MAX), [1.0_f32, 2.0].into_iter())
+            .expect("chunk should build");
+        tree.insert(chunk);
+        let mut live =
+            Chunk::from_initial_value(Timestamp(-14_182_914_827_500), Timestamp(i64::MAX), 3.0_f32);
+        live.push(Timestamp(-14_182_914_827_400), Timestamp(i64::MAX), 4.0_f32)
+            .expect("push should succeed");
+        tree.insert(live);
+
+        let strips = tree.visible_plot_strips(
+            Timestamp(-14_182_914_827_700)..Timestamp(-14_182_914_827_300),
+            Timestamp(i64::MAX),
+            false,
+        );
+        assert_eq!(strips.len(), 2);
+        assert_eq!(strips[0].len(), 2);
+        assert_eq!(strips[1].len(), 2);
+    }
 
     #[test]
     fn next_timestamp_advances_by_one_microsecond() {
@@ -3630,12 +3701,14 @@ mod tests {
             rotate: (0.0, 0.0, 0.0),
             animations: vec![
                 JointAnimation {
+                    interpolation: Default::default(),
                     joint_name: "Root.Fin_3".into(),
                     eql_expr:
                         "(0, CANOPENMOTORMESSAGE3.ACTUAL_POSITION.cast(f32)/1000.0 - 22.0, 0)"
                             .into(),
                 },
                 JointAnimation {
+                    interpolation: Default::default(),
                     joint_name: "FinGhost_0".into(),
                     eql_expr: "(0, CONTROLMESSAGE.FIN_DEFLECTION_DEG[0], 0)".into(),
                 },
@@ -3832,7 +3905,8 @@ mod tests {
         let id = ComponentId::new("test.constant");
         insert_f64(&mut cache, id, 0, 4.0);
         let range = Timestamp(10)..Timestamp(20);
-        cache.mark_covered(id, range.start, range.end);
+        // A later window alone leaves a gap, so the sample is not a confirmed hold.
+        cache.mark_covered(id, Timestamp(0), range.end);
         assert_eq!(
             hold_anchor_decision(id, range.start, &cache, &VisiblePrefetchState::default()),
             HoldAnchorDecision::Satisfied
@@ -4044,6 +4118,26 @@ mod tests {
         assert_eq!(
             hold_anchor_decision(id, start, &cache, &prefetch),
             HoldAnchorDecision::Satisfied
+        );
+    }
+
+    #[test]
+    fn visible_prefetch_range_never_extends_past_selected_or_recorded_tip() {
+        let selected = SelectedTimeRange(Timestamp(0)..Timestamp(10_000));
+        let (_, sync_range) = visible_sync_range(&selected, &crate::TimeRangeBehavior::LAST_5S)
+            .expect("valid trailing range");
+        assert!(sync_range.end > selected.0.end);
+        assert_eq!(
+            visible_prefetch_range(&sync_range, &selected, Timestamp(10_000)),
+            Some(Timestamp(0)..Timestamp(10_000))
+        );
+        assert_eq!(
+            visible_prefetch_range(&sync_range, &selected, Timestamp(5_000)),
+            Some(Timestamp(0)..Timestamp(5_000))
+        );
+        assert_eq!(
+            visible_prefetch_range(&sync_range, &selected, Timestamp(i64::MIN)),
+            None
         );
     }
 
@@ -6066,11 +6160,18 @@ fn for_each_strip_index(
 }
 
 pub trait BoundOrd {
+    fn is_finite(&self) -> bool {
+        true
+    }
     fn min(self, val: Self) -> Self;
     fn max(self, val: Self) -> Self;
 }
 
 impl BoundOrd for f32 {
+    fn is_finite(&self) -> bool {
+        f32::is_finite(*self)
+    }
+
     fn min(self, val: f32) -> Self {
         self.min(val)
     }

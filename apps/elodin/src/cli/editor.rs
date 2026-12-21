@@ -9,8 +9,6 @@ use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread::JoinHandle;
-#[cfg(not(target_os = "windows"))]
-use std::time::Duration;
 use stellarator::util::CancelToken;
 use tokio::runtime::Runtime;
 
@@ -42,6 +40,11 @@ pub struct Args {
     #[clap(long, default_value = "[::]:2240")]
     addr: SocketAddr,
 
+    /// Open an existing database directory read-only and reject client writes.
+    /// Time-series files are mapped read-only. Asset ingest and HTTP asset uploads are disabled.
+    #[clap(long)]
+    pub read_only: bool,
+
     /// Open this schematic after connecting. Accepts a `.kdl` file or a Python
     /// script that defines `build() -> elodin.ui.Schematic`. Relative paths are
     /// resolved from the current directory, then from a database directory when
@@ -66,10 +69,6 @@ pub struct Args {
     /// Compatibility with earlier terrain previews. Cache-first streaming is the default.
     #[arg(long, hide = true, conflicts_with = "offline")]
     pub terrain_mode: Option<elodin_editor::plugins::terrain_playback::TerrainMode>,
-
-    /// Override the automatic global background with a georeferenced GLB (path relative to DB assets).
-    #[arg(long, hide = true)]
-    pub terrain_basemap: Option<String>,
 }
 
 #[derive(clap::Args, Clone)]
@@ -95,12 +94,12 @@ impl Default for Args {
         Self {
             sim: DEFAULT_SIM,
             addr: default_sim_addr(),
+            read_only: false,
             schematic: None,
             kdl: None,
             replay: false,
             offline: false,
             terrain_mode: None,
-            terrain_basemap: None,
         }
     }
 }
@@ -367,6 +366,24 @@ impl std::str::FromStr for Simulator {
     }
 }
 
+fn embedded_database(
+    args: &Args,
+    cancel_token: CancelToken,
+) -> miette::Result<Option<super::db::DbServer>> {
+    if args.read_only && !matches!(args.sim, Simulator::Db(_)) {
+        return Err(miette!("--read-only requires an Elodin database directory"));
+    }
+    match &args.sim {
+        Simulator::Db(path) => Ok(Some(super::db::serve(
+            path.clone(),
+            args.addr,
+            args.read_only,
+            cancel_token,
+        )?)),
+        _ => Ok(None),
+    }
+}
+
 impl Cli {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn run_sim(
@@ -375,7 +392,7 @@ impl Cli {
         rt: Runtime,
         cancel_token: CancelToken,
         execution: elodin_editor::run::RecipeExecution,
-        hold_for_editor: bool,
+        interactive: bool,
     ) -> miette::Result<JoinHandle<miette::Result<()>>> {
         let sim = args.sim.clone();
         let sim_addr = args.addr;
@@ -386,19 +403,15 @@ impl Cli {
         let cache_dir = dirs.cache_dir().to_owned();
         let thread = std::thread::spawn(move || {
             rt.block_on(async move {
-                let cancel_on_ctrl_c = {
-                    let cancel_token = cancel_token.clone();
-                    async move {
-                        match tokio::signal::ctrl_c().await {
-                            Ok(()) => {
-                                info!("Received Ctrl-C, shutting down");
-                                cancel_token.cancel();
-                                tokio::time::sleep(Duration::from_millis(2000)).await;
-                                std::process::exit(130);
-                            }
-                            Err(err) => {
-                                warn!(?err, "failed to listen for Ctrl-C");
-                            }
+                let stop = async {
+                    match stop_signal().await {
+                        Ok((name, code)) => {
+                            info!("Received {name}, shutting down");
+                            Some(code)
+                        }
+                        Err(err) => {
+                            warn!(?err, "failed to listen for stop signals");
+                            None
                         }
                     }
                 };
@@ -413,14 +426,24 @@ impl Cli {
                                 cancel_token.clone(),
                                 sim_addr,
                                 execution,
-                                hold_for_editor,
+                                interactive,
                                 terrain_offline,
                             ));
+                        let mut interrupted = None;
                         tokio::select! {
                             r = &mut recipe_fut => res = Some(r),
-                            _ = cancel_on_ctrl_c => {
-                                cancel_token.cancel();
+                            code = stop => {
+                                interrupted = code;
+                                if code.is_some() {
+                                    cancel_token.cancel();
+                                }
                             }
+                        }
+                        // The recipe future is what sends SIGTERM. Exit only after it runs.
+                        if let Some(code) = interrupted {
+                            let _ = recipe_fut.await;
+                            cancel_token.cancel();
+                            std::process::exit(code);
                         }
                         if res.is_none() {
                             res = Some(recipe_fut.await);
@@ -430,7 +453,12 @@ impl Cli {
                     }
                     _ => {
                         tokio::select! {
-                            _ = cancel_on_ctrl_c => Ok(()),
+                            code = stop => {
+                                if let Some(code) = code {
+                                    std::process::exit(code);
+                                }
+                                Ok(())
+                            }
                             _ = cancel_token.wait() => Ok(()),
                         }
                     }
@@ -447,7 +475,7 @@ impl Cli {
         rt: Runtime,
         cancel_token: CancelToken,
         _execution: elodin_editor::run::RecipeExecution,
-        _hold_for_editor: bool,
+        _interactive: bool,
     ) -> miette::Result<JoinHandle<miette::Result<()>>> {
         Ok(std::thread::spawn(move || {
             rt.block_on(async move {
@@ -459,28 +487,18 @@ impl Cli {
 
     #[cfg_attr(target_os = "windows", allow(unused_mut))]
     pub fn editor(self, mut args: Args, rt: Runtime) -> miette::Result<()> {
-        let mut policy = elodin_editor::plugins::terrain_playback::TerrainPlayback::parse(
-            None,
-            args.terrain_basemap.as_deref(),
-        )
-        .into_diagnostic()?;
-        policy.mode = if args.offline {
-            Some(elodin_editor::plugins::terrain_playback::TerrainMode::Offline)
-        } else {
-            args.terrain_mode
+        let policy = elodin_editor::plugins::terrain_playback::TerrainPlayback {
+            mode: if args.offline {
+                Some(elodin_editor::plugins::terrain_playback::TerrainMode::Offline)
+            } else {
+                args.terrain_mode
+            },
         };
         #[cfg(not(target_os = "windows"))]
         use_plan_addr(&mut args)?;
 
         let cancel_token = CancelToken::new();
-        let db_server = match &args.sim {
-            Simulator::Db(path) => Some(super::db::serve(
-                path.clone(),
-                args.addr,
-                cancel_token.clone(),
-            )?),
-            _ => None,
-        };
+        let db_server = embedded_database(&args, cancel_token.clone())?;
         let thread = self.run_sim(
             &args,
             rt,
@@ -549,14 +567,7 @@ impl Cli {
         use_plan_addr(&mut args)?;
 
         let cancel_token = CancelToken::new();
-        let db_server = match &args.sim {
-            Simulator::Db(path) => Some(super::db::serve(
-                path.clone(),
-                args.addr,
-                cancel_token.clone(),
-            )?),
-            _ => None,
-        };
+        let db_server = embedded_database(&args, cancel_token.clone())?;
         let thread = self.run_sim(
             &args,
             rt,
@@ -581,6 +592,18 @@ impl Cli {
     /// s10-managed child process — not called directly by users.
     #[cfg(not(target_os = "windows"))]
     pub fn render_server(self, args: RenderServerArgs) -> miette::Result<()> {
+        // The supervisor can die without stopping us (SIGKILL, crash); leave when it is gone.
+        // Its PID comes from the launcher, since our parent may already be init by the time we read it.
+        let supervisor = std::env::var(elodin_editor::run::RENDER_SERVER_SUPERVISOR_ENV)
+            .ok()
+            .and_then(|pid| pid.parse().ok())
+            .unwrap_or_else(std::os::unix::process::parent_id);
+        std::thread::spawn(move || {
+            while std::os::unix::process::parent_id() == supervisor {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            std::process::exit(0);
+        });
         let mut app = App::new();
         app.add_plugins(elodin_editor::headless::HeadlessEditorPlugin);
         app.add_plugins(
@@ -631,6 +654,19 @@ impl Cli {
             .into_diagnostic()
             .context("failed to open window state file")
     }
+}
+
+/// Waits for Ctrl-C, SIGTERM, or SIGHUP and returns its name and the matching 128 + signal exit code.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn stop_signal() -> std::io::Result<(&'static str, i32)> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    Ok(tokio::select! {
+        result = tokio::signal::ctrl_c() => result.map(|()| ("Ctrl-C", 130))?,
+        _ = term.recv() => ("SIGTERM", 143),
+        _ = hup.recv() => ("SIGHUP", 129),
+    })
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -754,6 +790,36 @@ mod tests {
             Simulator::from_str(dir.path().to_str().unwrap()).unwrap(),
             Simulator::Db(dir.path().to_path_buf())
         );
+    }
+
+    #[test]
+    fn parses_read_only_with_a_database_directory() {
+        #[derive(clap::Parser)]
+        struct EditorArgs {
+            #[command(flatten)]
+            args: Args,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("db_state"), []).unwrap();
+        let parsed =
+            EditorArgs::try_parse_from(["elodin", "--read-only", dir.path().to_str().unwrap()])
+                .unwrap();
+        assert!(parsed.args.read_only);
+        assert_eq!(parsed.args.sim, Simulator::Db(dir.path().to_path_buf()));
+    }
+
+    #[test]
+    fn read_only_rejects_a_simulation_file() {
+        let args = Args {
+            sim: Simulator::File(PathBuf::from("main.py")),
+            read_only: true,
+            ..Args::default()
+        };
+        match embedded_database(&args, CancelToken::new()) {
+            Err(error) => assert!(error.to_string().contains("database directory")),
+            Ok(_) => panic!("expected --read-only to reject a simulation file"),
+        }
     }
 
     #[test]

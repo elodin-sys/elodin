@@ -128,7 +128,7 @@ fn tabs_parent_for_panels(tile_state: &TileState, panel_count: usize) -> Option<
 /// default when absent so reloads are deterministic.
 ///
 /// Shared with the headless loader ([`crate::headless`]), which spawns the
-/// same `object_3d`/`world_mesh` entities and so needs the same ellipsoid for
+/// same `object_3d` entities and so needs the same ellipsoid for
 /// its ECEF/LLA conversions.
 pub(crate) fn schematic_geo_origin(schematic: &Schematic) -> bevy_geo_frames::GeoOrigin {
     schematic
@@ -275,9 +275,6 @@ pub struct LoadSchematicParams<'w, 's> {
     pub document_assets: Res<'w, Assets<SchematicDocumentAsset>>,
     pub meshes: ResMut<'w, Assets<Mesh>>,
     pub materials: ResMut<'w, Assets<StandardMaterial>>,
-    /// Optional: absent on wasm (world-mesh plugin is native-only).
-    pub world_mesh_materials:
-        Option<ResMut<'w, Assets<bevy_world_mesh::prelude::WorldMeshMaterial>>>,
     pub mat3_materials: ResMut<'w, Assets<Mat3Material>>,
     pub images: ResMut<'w, Assets<Image>>,
     pub icon_cache: ResMut<'w, IconTextureCache>,
@@ -578,13 +575,6 @@ impl LoadSchematicParams<'_, '_> {
                         arrow.frame = fallback_frame;
                     }
                     self.spawn_vector_arrow(arrow, None);
-                }
-                impeller_wkt::SchematicElem::WorldMesh(world_mesh) => {
-                    let mut wm = world_mesh.clone();
-                    if wm.frame.is_none() {
-                        wm.frame = fallback_frame;
-                    }
-                    self.spawn_world_mesh(wm);
                 }
                 impeller_wkt::SchematicElem::Window(_) => {}
                 impeller_wkt::SchematicElem::Theme(_) => {}
@@ -1172,23 +1162,6 @@ impl LoadSchematicParams<'_, '_> {
         }
     }
 
-    pub fn spawn_world_mesh(&mut self, world_mesh: impeller_wkt::WorldMesh) {
-        let Some(world_mesh_materials) = self.world_mesh_materials.as_mut() else {
-            warn!("skipping world_mesh: WorldMeshMaterial assets are unavailable");
-            return;
-        };
-        let entity = crate::plugins::world_mesh::spawn_world_mesh_terrain(
-            &mut self.commands,
-            &mut self.meshes,
-            &mut self.materials,
-            world_mesh_materials,
-            &world_mesh,
-        );
-        let mut e = self.commands.entity(entity);
-        e.insert((SchematicSpawned, world_mesh));
-        crate::spatial::parent_under_big_space(&mut e, self.big_space_root.as_deref());
-    }
-
     fn spawn_panel(
         &mut self,
         tile_state: &mut TileState,
@@ -1572,66 +1545,6 @@ impl LoadSchematicParams<'_, '_> {
                     name: label,
                 };
                 tile_state.insert_tile(Tile::Pane(Pane::VideoStream(pane)), parent_id, false)
-            }
-            Panel::SensorView(sensor_view) => {
-                let msg_id = impeller::types::msg_id(&sensor_view.msg_name);
-                let label = sensor_view
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| format!("Sensor View {}", sensor_view.msg_name));
-
-                let sensor_config = self
-                    .sensor_camera_configs
-                    .0
-                    .iter()
-                    .find(|c| c.camera_name == sensor_view.msg_name);
-                let raw_dims = sensor_config.and_then(|config| match config.format.as_str() {
-                    "h264" => None,
-                    "gray8" => Some((
-                        config.width,
-                        config.height,
-                        crate::ui::video_stream::RawPixelFormat::Gray8,
-                    )),
-                    _ => Some((
-                        config.width,
-                        config.height,
-                        crate::ui::video_stream::RawPixelFormat::Rgba8,
-                    )),
-                });
-                let frame_cache = if sensor_config.is_some_and(|config| config.format != "h264") {
-                    crate::ui::video_stream::VideoFrameCache::for_raw()
-                } else {
-                    crate::ui::video_stream::VideoFrameCache::default()
-                };
-
-                let entity = self
-                    .commands
-                    .spawn((
-                        crate::ui::video_stream::VideoStream {
-                            msg_id,
-                            msg_name: sensor_view.msg_name.clone(),
-                            render_local: sensor_config.is_some_and(|config| config.render_local),
-                            raw_dims,
-                            ..Default::default()
-                        },
-                        bevy::ui::Node {
-                            position_type: bevy::ui::PositionType::Absolute,
-                            ..Default::default()
-                        },
-                        bevy::prelude::ImageNode {
-                            image_mode: bevy::ui::widget::NodeImageMode::Stretch,
-                            ..Default::default()
-                        },
-                        crate::ui::video_stream::VideoDecoderHandle::default(),
-                        frame_cache,
-                    ))
-                    .id();
-
-                let pane = crate::ui::video_stream::VideoStreamPane {
-                    entity,
-                    name: label,
-                };
-                tile_state.insert_tile(Tile::Pane(Pane::SensorView(pane)), parent_id, false)
             }
             Panel::LogStream(log_stream) => {
                 let msg_id = impeller::types::msg_id(&log_stream.msg_name);
@@ -2124,7 +2037,6 @@ mod tests {
             .init_asset::<StandardMaterial>()
             .init_asset::<Image>()
             .init_asset::<Mat3Material>()
-            .init_asset::<bevy_world_mesh::prelude::WorldMeshMaterial>()
             .init_asset::<SchematicDocumentAsset>();
         app.add_plugins(GeoFramePlugin {
             apply_transforms: false,
@@ -2222,9 +2134,6 @@ mod tests {
     #[test_case("line_3d \"(0,0,0)\""; "line_3d")]
     #[test_case("vector_arrow \"(0,0,1)\"" ; "vector_arrow")]
     #[test_case("object_3d \"(0,0,0,1, 0,0,0)\" { sphere radius=1.0 { color 0 0 0 } }" ; "object_3d")]
-    #[test_case("world_mesh \"death_valley\"" ; "world_mesh")]
-    #[test_case("world_mesh \"globe\"" ; "world_mesh_globe")]
-    #[test_case("world_mesh \"no_such_region\"" ; "world_mesh_unknown_region")]
     fn scene_roots_clear_cleanly(content: &str) {
         let mut app = test_app();
         let baseline = entity_count(&mut app);
@@ -2339,6 +2248,104 @@ mod tests {
             .unwrap();
         assert!(stream.raw_dims.is_none());
         assert!(cache.is_h264);
+    }
+
+    #[test]
+    fn video_stream_named_after_a_sensor_camera_shows_raw_frames() {
+        let mut app = test_app();
+        app.world_mut()
+            .resource_mut::<SensorCameraConfigs>()
+            .0
+            .push(impeller_wkt::SensorCameraConfig {
+                camera_name: "ball.cam".into(),
+                width: 64,
+                height: 48,
+                ..Default::default()
+            });
+        let schematic = Schematic::from_kdl(r#"tabs { video_stream "ball.cam" }"#).unwrap();
+        load_schematic(&mut app, &schematic);
+        app.world_mut()
+            .run_system_cached(crate::sensor_camera::patch_sensor_view_dims)
+            .unwrap();
+
+        let mut query = app.world_mut().query::<(
+            &crate::ui::video_stream::VideoStream,
+            &crate::ui::video_stream::VideoFrameCache,
+        )>();
+        let (stream, cache) = query.single(app.world()).unwrap();
+        assert_eq!(
+            stream.raw_dims,
+            Some((64, 48, crate::ui::video_stream::RawPixelFormat::Rgba8))
+        );
+        assert!(!cache.is_h264);
+    }
+
+    #[test]
+    fn video_stream_named_after_a_video_asset_becomes_asset_backed() {
+        use std::collections::HashMap;
+
+        bevy::tasks::IoTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        // A camera that records H.264 plays the asset; raw or local rendering keeps the camera.
+        for (camera, attached) in [
+            (None, true),
+            (Some(("h264", false)), true),
+            (Some(("rgba", false)), false),
+            (Some(("h264", true)), false),
+        ] {
+            let mut app = test_app();
+            if let Some((format, render_local)) = camera {
+                app.world_mut()
+                    .resource_mut::<SensorCameraConfigs>()
+                    .0
+                    .push(impeller_wkt::SensorCameraConfig {
+                        camera_name: "ball.cam".into(),
+                        format: format.into(),
+                        render_local,
+                        ..Default::default()
+                    });
+            }
+            let component_id = impeller::types::ComponentId::new("ball.cam");
+            app.world_mut()
+                .insert_resource(impeller_bevy::ComponentMetadataRegistry(HashMap::from([(
+                    component_id,
+                    impeller_wkt::ComponentMetadata {
+                        component_id,
+                        name: "ball.cam".into(),
+                        metadata: HashMap::from([(
+                            impeller_wkt::VIDEO_ASSET_METADATA_KEY.to_string(),
+                            "videos/ball.cam.mp4".to_string(),
+                        )]),
+                    },
+                )])));
+            load_schematic(
+                &mut app,
+                &Schematic::from_kdl(r#"tabs { video_stream "ball.cam" }"#).unwrap(),
+            );
+            app.world_mut()
+                .run_system_cached(crate::ui::video_asset::attach_video_assets)
+                .unwrap();
+
+            let mut query = app
+                .world_mut()
+                .query::<&crate::ui::video_asset::VideoAsset>();
+            let asset = query.iter(app.world()).next();
+            assert_eq!(asset.is_some(), attached, "{camera:?}");
+            if let Some(asset) = asset {
+                assert_eq!(asset.component_id, component_id);
+                assert!(asset.url().contains("/assets/videos/ball.cam.mp4"));
+            }
+        }
+    }
+
+    #[test]
+    fn sensor_view_saves_as_video_stream() {
+        let mut app = test_app();
+        let schematic =
+            Schematic::from_kdl(r#"tabs { sensor_view "ball.cam" name="Ball camera" }"#).unwrap();
+        load_schematic(&mut app, &schematic);
+
+        let saved = impeller_kdl::serialize_schematic(&save_schematic(&mut app));
+        assert!(saved.contains(r#"video_stream ball.cam name="Ball camera""#));
     }
 
     #[test]
@@ -2780,30 +2787,6 @@ mod tests {
         assert_eq!(data.source, None);
         assert_eq!(data.effective_source(Some(GeoFrame::NED)), GeoFrame::NED);
         assert_eq!(data.reference_kdl(), None);
-    }
-
-    #[test]
-    fn world_mesh_inherits_coordinate_frame_and_translate() {
-        let mut app = test_app();
-        let schematic = Schematic::from_kdl(
-            r#"
-            coordinate frame="NED"
-            world_mesh "no_such_region" translate="(1, 2, 3)"
-            "#,
-        )
-        .expect("parse test schematic");
-
-        load_schematic(&mut app, &schematic);
-
-        let mut query = app.world_mut().query_filtered::<
-            (&GeoPosition, &GeoRotation),
-            With<crate::plugins::world_mesh::WorldMeshTerrain>,
-        >();
-        let (geo_pos, geo_rot) = query.iter(app.world()).next().expect("world_mesh terrain");
-
-        assert_eq!(geo_pos.0, GeoFrame::NED);
-        assert_eq!(geo_pos.1, DVec3::new(1.0, 2.0, 3.0));
-        assert_eq!(geo_rot.0, GeoFrame::NED);
     }
 
     #[test]

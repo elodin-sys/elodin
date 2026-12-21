@@ -648,22 +648,37 @@ fn parse_constant_op(
     }))
 }
 
-enum ParsedDenseValue {
+enum ParsedDenseValue<'a> {
     Scalar(ScalarValue),
     Array(Vec<ScalarValue>),
-    RawHex(Vec<u8>),
+    RawHexSlice(&'a str),
+    CachedRef { hash: &'a str, byte_len: usize },
 }
 
-impl ParsedDenseValue {
+impl ParsedDenseValue<'_> {
     fn into_constant(self, ty: &TensorType) -> Result<ConstantValue, String> {
         match self {
             ParsedDenseValue::Scalar(sv) => Ok(ConstantValue::DenseScalar(sv)),
             ParsedDenseValue::Array(values) => Ok(ConstantValue::DenseArray(values)),
-            ParsedDenseValue::RawHex(bytes) => {
-                let data = crate::const_cache::intern_bytes(ty.element_type, &bytes)?;
+            ParsedDenseValue::RawHexSlice(hex_data) => {
+                let data = crate::const_cache::intern_hex(ty.element_type, hex_data)?;
                 Ok(ConstantValue::DenseExternal {
                     elem_type: ty.element_type,
-                    byte_len: bytes.len(),
+                    byte_len: hex_data.len() / 2,
+                    data,
+                })
+            }
+            ParsedDenseValue::CachedRef { hash, byte_len } => {
+                if byte_len != ty.byte_size() {
+                    return Err(format!(
+                        "cached constant size mismatch: ref has {byte_len} bytes, tensor type requires {}",
+                        ty.byte_size()
+                    ));
+                }
+                let data = crate::const_cache::open_cached(ty.element_type, hash, byte_len)?;
+                Ok(ConstantValue::DenseExternal {
+                    elem_type: ty.element_type,
+                    byte_len,
                     data,
                 })
             }
@@ -671,31 +686,28 @@ impl ParsedDenseValue {
     }
 }
 
-fn parse_dense_value(input: &mut Stream<'_>) -> PResult<ParsedDenseValue> {
+fn parse_dense_value<'a>(input: &mut Stream<'a>) -> PResult<ParsedDenseValue<'a>> {
     if input.starts_with('"') {
-        // Hex blob: dense<"0xDEADBEEF...">
+        // Hex blob `dense<"0xDEADBEEF...">` or externalized ref `dense<"elodin-const:<hash>:<len>">`.
         let _ = '"'.parse_next(input)?;
-        let hex_str: &str = take_till(0.., '"').parse_next(input)?;
+        let raw_str: &'a str = take_till(0.., '"').parse_next(input)?;
         let _ = '"'.parse_next(input)?;
-        let hex_data = hex_str.strip_prefix("0x").unwrap_or(hex_str);
+        if let Some((hash, byte_len)) = crate::const_cache::parse_cached_ref(raw_str) {
+            return Ok(ParsedDenseValue::CachedRef { hash, byte_len });
+        }
+        let hex_data = raw_str.strip_prefix("0x").unwrap_or(raw_str);
         // Hex blobs must be whole bytes; an odd length means the data is
         // malformed and silently truncating it would corrupt the constant.
         if !hex_data.len().is_multiple_of(2) {
             return Err(winnow::error::ContextError::new());
         }
-        let mut bytes = Vec::with_capacity(hex_data.len() / 2);
-        let mut i = 0;
-        while i + 1 < hex_data.len() {
-            // Fail loudly on invalid hex pairs rather than dropping them, which
-            // would otherwise truncate large interned constants.
-            let b = u8::from_str_radix(&hex_data[i..i + 2], 16)
-                .map_err(|_| winnow::error::ContextError::new())?;
-            bytes.push(b);
-            i += 2;
+        let byte_len = hex_data.len() / 2;
+        if byte_len > crate::const_cache::EXTERNAL_CONST_MIN_BYTES {
+            return Ok(ParsedDenseValue::RawHexSlice(hex_data));
         }
-        if bytes.len() > 1_000_000 {
-            return Ok(ParsedDenseValue::RawHex(bytes));
-        }
+        let mut bytes = vec![0u8; byte_len];
+        crate::const_cache::decode_hex_into(hex_data.as_bytes(), &mut bytes)
+            .map_err(|_| winnow::error::ContextError::new())?;
         let mut values = Vec::new();
         let mut j = 0;
         while j + 7 < bytes.len() {
@@ -718,7 +730,7 @@ fn parse_dense_value(input: &mut Stream<'_>) -> PResult<ParsedDenseValue> {
                 match inner {
                     ParsedDenseValue::Array(arr) => vals.extend(arr),
                     ParsedDenseValue::Scalar(s) => vals.push(s),
-                    ParsedDenseValue::RawHex(_) => {}
+                    ParsedDenseValue::RawHexSlice(_) | ParsedDenseValue::CachedRef { .. } => {}
                 }
             } else {
                 let sv = parse_scalar_value(input)?;
@@ -733,6 +745,88 @@ fn parse_dense_value(input: &mut Stream<'_>) -> PResult<ParsedDenseValue> {
         let sv = parse_scalar_value(input)?;
         Ok(ParsedDenseValue::Scalar(sv))
     }
+}
+
+fn parse_const_tail_type(input: &mut Stream<'_>) -> PResult<TensorType> {
+    let _ = '>'.parse_next(input)?;
+    ws(input)?;
+    let _ = ':'.parse_next(input)?;
+    ws(input)?;
+    tensor_type(input)
+}
+
+/// Replaces `> 1 MB` inline hex literals in `stablehlo.constant` ops with
+/// `elodin-const:<blake3>:<byte_len>` references backed by [`crate::const_cache`].
+/// Line structure is preserved 1-to-1 so `attach_source_lines` stays exact.
+pub fn externalize_large_constants(mlir: &str) -> Result<String, String> {
+    use std::fmt::Write;
+
+    let needle = "dense<\"";
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let mut scan = 0usize;
+
+    while let Some(rel) = mlir[scan..].find(needle) {
+        let match_start = scan + rel;
+        let hex_start = match_start + needle.len();
+        let Some(end_rel) = mlir[hex_start..].find('"') else {
+            break;
+        };
+        let quote_end = hex_start + end_rel;
+        let line_start = mlir[..match_start].rfind('\n').map_or(0, |idx| idx + 1);
+        let raw_str = &mlir[hex_start..quote_end];
+
+        if mlir[line_start..match_start].contains("stablehlo.constant")
+            && let Some(hex_data) = raw_str.strip_prefix("0x")
+            && hex_data.len().is_multiple_of(2)
+            && hex_data.len() / 2 > crate::const_cache::EXTERNAL_CONST_MIN_BYTES
+        {
+            let mut tail = &mlir[quote_end + 1..];
+            if let Ok(ty) = parse_const_tail_type(&mut tail)
+                && hex_data.len() / 2 == ty.byte_size()
+            {
+                let cached = crate::const_cache::intern_hex(ty.element_type, hex_data)?;
+                out.push_str(&mlir[copied..hex_start]);
+                let _ = write!(
+                    &mut out,
+                    "{}{}:{}",
+                    crate::const_cache::CACHED_CONST_PREFIX,
+                    cached.hash,
+                    cached.byte_len
+                );
+                copied = quote_end;
+            }
+        }
+        scan = quote_end + 1;
+    }
+
+    if copied == 0 {
+        return Ok(mlir.to_string());
+    }
+    out.push_str(&mlir[copied..]);
+    Ok(out)
+}
+
+/// Returns `true` if every `dense<"elodin-const:...">` reference in `mlir` is
+/// present with its expected byte length in [`crate::const_cache`].
+pub fn cached_constants_available(mlir: &str) -> bool {
+    let needle = "dense<\"elodin-const:";
+    let mut scan = 0usize;
+    while let Some(rel) = mlir[scan..].find(needle) {
+        let ref_start = scan + rel + "dense<\"".len();
+        let Some(end_rel) = mlir[ref_start..].find('"') else {
+            return false;
+        };
+        let ref_str = &mlir[ref_start..ref_start + end_rel];
+        let Some((hash, byte_len)) = crate::const_cache::parse_cached_ref(ref_str) else {
+            return false;
+        };
+        if !crate::const_cache::has_cached(hash, byte_len) {
+            return false;
+        }
+        scan = ref_start + end_rel + 1;
+    }
+    true
 }
 
 fn parse_scalar_value(input: &mut Stream<'_>) -> PResult<ScalarValue> {
@@ -3614,5 +3708,76 @@ module @test {
             }
             other => panic!("expected DenseScalar(F64(1.0)), got {:?}", other),
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_externalize_large_constants_roundtrip_and_line_numbers() {
+        let count = (crate::const_cache::EXTERNAL_CONST_MIN_BYTES / 8) + 16;
+        let salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let mut raw_bytes = Vec::with_capacity(count * 8);
+        for i in 0..count {
+            let v = f64::from_bits(
+                (i as u64)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(salt ^ (std::process::id() as u64)),
+            );
+            raw_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut hex = String::with_capacity(raw_bytes.len() * 2);
+        for b in &raw_bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02X}");
+        }
+
+        let mlir = format!(
+            "module @test {{\n  func.func public @main() -> tensor<{count}xf64> {{\n    %cst = stablehlo.constant dense<\"0x{hex}\"> : tensor<{count}xf64>\n    return %cst : tensor<{count}xf64>\n  }}\n  func.func private @helper() -> tensor<f64> {{\n    %0 = stablehlo.constant dense<1.000000e+00> : tensor<f64>\n    return %0 : tensor<f64>\n  }}\n}}\n"
+        );
+
+        let raw_parsed = parse_module(&mlir).unwrap();
+        let externalized = externalize_large_constants(&mlir).unwrap();
+        assert!(externalized.len() < 1024);
+        assert!(externalized.contains("dense<\"elodin-const:"));
+        assert!(!externalized.contains(&hex[..64]));
+        assert!(cached_constants_available(&externalized));
+
+        let ext_parsed = parse_module(&externalized).unwrap();
+        assert_eq!(
+            raw_parsed.get_func("main").unwrap().source_line,
+            ext_parsed.get_func("main").unwrap().source_line
+        );
+        assert_eq!(
+            raw_parsed.get_func("helper").unwrap().source_line,
+            ext_parsed.get_func("helper").unwrap().source_line
+        );
+
+        let cached = match &ext_parsed.get_func("main").unwrap().body[0].instr {
+            Instruction::Constant {
+                value:
+                    ConstantValue::DenseExternal {
+                        elem_type,
+                        byte_len,
+                        data,
+                    },
+            } => {
+                assert_eq!(*elem_type, ElementType::F64);
+                assert_eq!(*byte_len, raw_bytes.len());
+                assert_eq!(data.as_bytes(), raw_bytes.as_slice());
+                data.clone()
+            }
+            other => panic!("expected DenseExternal, got {:?}", other),
+        };
+
+        // Removing the backing const-cache file invalidates availability and parse.
+        let path = cached.path.clone();
+        drop(raw_parsed);
+        drop(ext_parsed);
+        drop(cached);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!cached_constants_available(&externalized));
+        assert!(parse_module(&externalized).is_err());
     }
 }

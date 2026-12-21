@@ -23,7 +23,7 @@ def build(agent_count: int, object_count: int, camera: bool) -> ui.Schematic:
         show_frustums=True,
     )
     return ui.schematic(
-        ui.hsplit(scene, ui.sensor_view(CAMERA, name="Overhead camera")) if camera else scene,
+        ui.hsplit(scene, ui.video_stream(CAMERA, name="Overhead camera")) if camera else scene,
         *(
             ui.object_3d(
                 at(f"agent_{index:03d}.position"),

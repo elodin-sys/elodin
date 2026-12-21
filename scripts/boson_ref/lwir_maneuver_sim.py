@@ -22,9 +22,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(REPO_ROOT / "examples" / "rc-jet"))
 
 import elodin as el  # noqa: E402
+import elodin.ui as ui  # noqa: E402
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
+from boson640p import BOSON_640P  # noqa: E402
+from terrain_schematic import terrain  # noqa: E402
 from extract_frames import write_grayscale_png  # noqa: E402
 from frames import (  # noqa: E402
     geodetic_to_ecef,
@@ -137,32 +140,28 @@ rig = world.spawn(ManeuverRig(), name="cam")
 world.sensor_camera(
     entity=rig,
     name="ir_cam",
-    camera_model="boson640p",
-    lens_hfov=18.0,
-    effect="lwir",
     near=0.1,
     far=100_000.0,
     pos_offset=[0.0, 0.0, 0.0],
     rot_offset=[0.0, 0.0, 0.0],
     create_frustum=False,
+    **BOSON_640P,
 )
 
-# Terrain + ECEF anchor only; panels are irrelevant to the render-server.
+# The LWIR pane is for replaying the recording in the editor.
 world.schematic(
-    f"""
-coordinate frame="ECEF" lat={SITE_LAT_DEG} lon={SITE_LON_DEG} alt={SITE_ALT_M}
-world_mesh "mojave_rc_field" frame="ENU" translate="(0.000, 0.000, 528.000)"
-""",
+    ui.schematic(
+        terrain(),
+        ui.tabs(ui.sensor_view(CAMERA_MSG, name="LWIR")),
+        coordinate=ui.coordinate(
+            frame="ECEF",
+            lat=SITE_LAT_DEG,
+            lon=SITE_LON_DEG,
+            alt=SITE_ALT_M,
+        ),
+    ),
     "lwir-maneuver.kdl",
 )
-
-terrain_atlas = REPO_ROOT / "assets" / "terrains" / "planar" / "mojave_rc_field"
-if not terrain_atlas.exists():
-    print(
-        "[MANEUVER] WARNING: terrain atlas missing at "
-        f"{terrain_atlas}; frames will show the fallback grid and metrics "
-        "will not be meaningful"
-    )
 
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 captures: list[dict] = []

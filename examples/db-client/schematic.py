@@ -7,7 +7,7 @@ Typed elodin.ui translation of schematic.kdl.
 # All components below are written by a plain-Python elodin.db process.
 # Trajectory trail (last 3 of the 7 world_pos values are XYZ).
 
-import elodin.ui as ui
+from elodin import ui
 
 
 def build() -> ui.Schematic:
@@ -97,18 +97,22 @@ def build() -> ui.Schematic:
                 ui.joint(
                     "Root.Propeller_0",
                     "(0, drone.propeller_angle[0], 0)",
+                    interpolation="step",  # Recorded angles wrap at +/-180 degrees.
                 ),
                 ui.joint(
                     "Root.Propeller_1",
                     "(0, drone.propeller_angle[1], 0)",
+                    interpolation="step",  # Recorded angles wrap at +/-180 degrees.
                 ),
                 ui.joint(
                     "Root.Propeller_2",
                     "(0, drone.propeller_angle[2], 0)",
+                    interpolation="step",  # Recorded angles wrap at +/-180 degrees.
                 ),
                 ui.joint(
                     "Root.Propeller_3",
                     "(0, drone.propeller_angle[3], 0)",
+                    interpolation="step",  # Recorded angles wrap at +/-180 degrees.
                 ),
             ],
         ),

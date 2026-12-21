@@ -18,7 +18,7 @@ target_link_libraries(many_agents_fsw PRIVATE flight_software)
 
 find_package(ElodinModel CONFIG REQUIRED)
 find_package(Threads REQUIRED)
-add_executable(many_agents_cpp main.cpp exchange.cpp witness.cpp blake3.cpp)
+add_executable(many_agents_cpp main.cpp exchange.cpp)
 target_link_libraries(many_agents_cpp PRIVATE flight_software ElodinModel::shared Threads::Threads)
 
 include(GNUInstallDirs)

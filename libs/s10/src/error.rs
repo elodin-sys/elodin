@@ -25,6 +25,8 @@ pub enum Error {
     Readiness(String),
     #[error("failed to build sim {0:?}")]
     SimBuildFailed(Option<i32>),
+    #[error("the sim's recipes differ from the plan it was launched under")]
+    Replan,
     #[error("join error")]
     JoinError,
     #[error(transparent)]

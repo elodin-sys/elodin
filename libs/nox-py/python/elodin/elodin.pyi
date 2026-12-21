@@ -266,18 +266,6 @@ class StepContext:
             with a timestamp less than the last write will raise an error (TimeTravel).
         """
         ...
-    def truncate(self) -> None:
-        """Truncate all component data and message logs in the database, resetting tick to 0.
-
-        This clears all stored time-series data while preserving component schemas and metadata.
-        The simulation tick will be reset to 0, effectively starting fresh.
-
-        After truncate(), any subsequent write_component() calls in the same callback will write
-        at the start timestamp (tick 0), preventing TimeTravel errors on the next tick.
-
-        Use this to control the freshness of the database and ensure reliable data from a known tick.
-        """
-        ...
     def read_msg(
         self,
         msg_name: str,
@@ -312,6 +300,22 @@ class StepContext:
         ...
     def read_msg_latest(self, msg_name: str) -> Optional[Tuple[int, Any]]:
         """Return the latest message timestamp and NumPy ``uint8`` payload."""
+        ...
+    def read_video_at(
+        self,
+        name: str,
+        timestamp: int,
+        format: Literal["rgba", "annexb"] = "rgba",
+    ) -> Optional[Tuple[int, Any]]:
+        """The video frame at or before ``timestamp``, and that frame's timestamp.
+
+        An imported MP4 is decoded from its frame index. ``format="rgba"`` is
+        pixels (``height * width * 4``) and ``format="annexb"`` is one H.264
+        access unit. A message log of the same name is returned as stored when
+        ``format`` matches: raw pixels are ``"rgba"``, an Annex-B access unit is
+        ``"annexb"``. Returns ``None`` before the first sample and at the ``-1``
+        sample that ends an imported clip.
+        """
         ...
     def stop_recipes(self) -> None:
         """Gracefully terminate all s10-managed recipes (external processes).
@@ -350,8 +354,8 @@ class WorldBuilder:
         self,
         entity: EntityId,
         name: str,
-        width: Optional[int] = None,
-        height: Optional[int] = None,
+        width: int,
+        height: int,
         fov: Optional[float] = None,
         near: float = 0.01,
         far: float = 1000.0,
@@ -360,7 +364,6 @@ class WorldBuilder:
         format: str = "rgba",
         effect: str = "normal",
         effect_params: Optional[dict[str, object]] = None,
-        camera_model: Optional[str] = None,
         lens_hfov: Optional[float] = None,
         create_frustum: bool = False,
         show_ellipsoids: bool = False,
@@ -369,7 +372,7 @@ class WorldBuilder:
         frustums_thickness: float = 0.006,
         frustums_up_marker: str = "none",
         frustums_up_marker_overlay: bool = True,
-        fps: Optional[float] = None,
+        fps: float = 30.0,
         cinematic: bool = False,
         ev100: Optional[float] = None,
         bloom: Optional[dict[str, object]] = None,
@@ -384,7 +387,7 @@ class WorldBuilder:
         ``StepContext.read_msg("entity.camera_name", timestamp=...)``.
 
         ``render_local=True`` instead renders the current replayed scene in a
-        ``ui.sensor_view``, including in WebGL browsers. It includes scene
+        ``ui.video_stream``, including in WebGL browsers. It includes scene
         particles on desktop and WebGPU, shares the schematic environment, and
         does not record video in the DB.
         ``fps`` caps this preview's wall-clock refresh rate.
@@ -408,24 +411,28 @@ class WorldBuilder:
         ``cinematic=True`` enables the cinematic Earth stack in the render
         server (same meaning as KDL ``viewport cinematic=#true``). ``ev100``,
         ``bloom``, and ``environment`` match the schematic and require
-        ``cinematic=True``. Omitted ``environment`` uses the house look
+        ``cinematic=True``, except that ``effect="lwir"`` requires ``ev100``
+        for its scene pass. Omitted ``environment`` uses the house look
         (Earth, 100 klx sun, ambient 0.05). At most one cinematic owner is
         allowed: a cinematic viewport or a recorded cinematic sensor camera.
         Local previews borrow that environment and do not claim ownership of
         the atmosphere pass, which remains on the primary cinematic view.
 
-        ``camera_model="boson640p"`` supplies 640×512, 60 Hz, the Boson+ sensor
-        defaults, and an 18 degree horizontal lens. ``lens_hfov`` is converted
-        to the vertical ``fov`` used by Bevy after resolving the final image
-        aspect ratio. Explicit ``width``, ``height``, and ``fps`` override model
-        defaults; ``fov`` and ``lens_hfov`` are mutually exclusive.
+        ``effect_params`` must state every look value of ``effect``; Elodin
+        supplies no defaults. ``thermal`` takes ``palette``, ``contrast`` and
+        ``noise_sigma``; ``night_vision`` takes ``gain`` and ``noise_sigma``;
+        ``normal`` and ``depth`` take none. See the Python API reference for
+        the ``lwir`` keys. ``lens_hfov`` is converted to the vertical ``fov``
+        used by Bevy from ``width`` and ``height``; ``fov`` and ``lens_hfov``
+        are mutually exclusive.
 
         The simulation never blocks on rendering. Pick the apparent camera
         latency at read time by reading with a timestamp offset:
 
             frame = ctx.read_msg("drone.scene_cam", timestamp=ctx.timestamp - 33_000)
 
-        Raises ``ValueError`` if ``rot_offset`` is not a finite 3-element
+        Raises ``ValueError`` naming every missing, unknown or out-of-range
+        ``effect_params`` key, if ``rot_offset`` is not a finite 3-element
         sequence, if ``fps`` is not a positive finite number, if
         ``frustums_up_marker`` is not a known marker, if look settings
         are passed without ``cinematic=True``, or if more than one cinematic
@@ -483,6 +490,11 @@ class WorldBuilder:
         ...
     def prepare_message_history(self, name: str) -> HistoryHandle:
         """The committed history of the message log `name`, for `WorldStepContext.read_at`."""
+        ...
+    def prepare_video_history(
+        self, name: str, format: Literal["rgba", "annexb"] = "rgba"
+    ) -> HistoryHandle:
+        """The imported MP4 indexed by component `name`, for `WorldStepContext.read_at`."""
         ...
     def prepare_timestamped_writer(self, fields: dict[str, str]) -> TimestampedWriter:
         """Components that `WorldStepContext.defer_write` appends to: `fields` maps each value's

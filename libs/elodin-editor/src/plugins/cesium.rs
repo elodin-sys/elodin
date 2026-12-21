@@ -86,6 +86,17 @@ pub(crate) struct TerrainCapture {
     timeout: std::time::Duration,
 }
 impl TerrainCapture {
+    pub(super) fn from_env() -> Self {
+        Self {
+            started: web_time::Instant::now(),
+            timeout: std::time::Duration::from_secs_f64(env_positive(
+                "ELODIN_CESIUM_CAPTURE_TIMEOUT",
+                120.0,
+                false,
+            )),
+        }
+    }
+
     pub(crate) fn ready(&self, status: Option<&CesiumStatus>) -> Result<bool, &'static str> {
         if status.is_some_and(|s| s.load_failed) {
             return Err(status
@@ -102,14 +113,14 @@ impl TerrainCapture {
     }
 }
 
-/// Interactive streaming needs one complete initial selection too. Afterwards,
-/// normal flight can refine terrain without repeatedly stopping sensor output.
+/// Capture readiness is separate from interactive terrain rendering.
+/// The editor remains usable while tiles arrive; sensor output still waits.
 #[derive(Resource)]
 pub(crate) struct TerrainStartup {
     started: web_time::Instant,
     ready: bool,
     error: Option<&'static str>,
-    prepared: bool,
+    has_tiles: bool,
 }
 
 impl TerrainStartup {
@@ -118,16 +129,16 @@ impl TerrainStartup {
             started: web_time::Instant::now(),
             ready: false,
             error: None,
-            prepared: false,
+            has_tiles: false,
         }
     }
 
-    // Prepared replay may stream while playing, but that is not evidence that
+    // Interactive replay may stream while playing, but that is not evidence that
     // terrain is ready for a held simulation or a sensor capture. Read the gate
     // from the current DB config: it can arrive after the schematic.
+    #[cfg(test)]
     fn replay_can_stream(&self, config: Option<&impeller_wkt::DbConfig>, headless: bool) -> bool {
-        self.prepared
-            && !headless
+        !headless
             && !config.is_some_and(|config| {
                 config
                     .metadata
@@ -136,18 +147,28 @@ impl TerrainStartup {
     }
 
     pub(crate) fn owns_surface(&self) -> bool {
-        self.error.is_none()
+        self.error.is_none() || self.has_tiles
     }
 
     pub(crate) fn update(&mut self, status: &CesiumStatus) {
+        // Surface ownership belongs to this source, not the current camera view.
+        // Looking away or swapping LODs must not rebuild the Earth rig after an
+        // unrelated provider error. A new source gets a fresh TerrainStartup.
+        self.has_tiles |= status.visible_tiles > 0;
         if self.ready || self.error.is_some() {
             return;
         }
+        // A hierarchy cap or a missed tile still leaves the published scenery
+        // usable. Keep waiting while nothing is on screen.
         if status.load_failed {
-            self.error = Some(status.error.unwrap_or("Terrain capture failed to load"));
-        } else {
-            self.ready = status.ready_for_capture();
+            if self.has_tiles {
+                self.ready = true;
+            } else {
+                self.error = Some(status.error.unwrap_or("Terrain capture failed to load"));
+            }
+            return;
         }
+        self.ready = status.ready_for_capture();
     }
 
     pub(super) fn result(&self) -> Result<bool, &'static str> {
@@ -168,17 +189,23 @@ pub(crate) fn capture_readiness(
     capture: Option<&TerrainCapture>,
     status: Option<&CesiumStatus>,
 ) -> Result<bool, &'static str> {
-    if let Some(startup) = startup
-        && let Err(error) = startup.result()
+    // Schematics without terrain never insert startup. A screenshot gate must
+    // not time out waiting for a Cesium status that will not arrive.
+    let Some(startup) = startup else {
+        return Ok(true);
+    };
+    startup.result()?;
+    if startup.ready || status.is_some_and(|status| status.load_failed && status.visible_tiles > 0)
     {
-        return Err(error);
+        return Ok(true);
     }
     if let Some(capture) = capture {
         return capture.ready(status);
     }
-    Ok(startup.is_none_or(|startup| startup.ready))
+    Ok(false)
 }
 
+#[cfg(test)]
 pub(crate) fn playback_ready(world: &World) -> bool {
     world
         .get_resource::<TerrainStartup>()
@@ -214,19 +241,11 @@ impl Plugin for CesiumPlugin {
             );
             app.insert_resource(CesiumDetailViews(views))
                 .insert_resource(CesiumSelectionMode::Fixed)
-                .insert_resource(TerrainCapture {
-                    started: web_time::Instant::now(),
-                    timeout: std::time::Duration::from_secs_f64(env_positive(
-                        "ELODIN_CESIUM_CAPTURE_TIMEOUT",
-                        120.0,
-                        false,
-                    )),
-                });
+                .insert_resource(TerrainCapture::from_env());
         }
         app.add_plugins(
             StreamingPlugin::deferred()
                 .with_external_coordinates()
-                .with_initial_load_wait()
                 .with_lod_retention_margin(if cfg!(target_family = "wasm") {
                     0.0
                 } else {
@@ -256,13 +275,6 @@ impl Plugin for CesiumPlugin {
                 .after(configure_terrain)
                 .after(update_startup)
                 .run_if(resource_exists::<Messages<crate::ui::schematic::DocumentLoaded>>),
-        )
-        .add_systems(
-            Update,
-            show_startup
-                .run_if(resource_exists::<TerrainStartup>)
-                .after(update_startup)
-                .after(crate::ui::render_layout),
         );
         app.add_systems(Update, log_streaming_status.after(CesiumSet::Publish));
     }
@@ -358,7 +370,6 @@ fn configure_terrain(world: &mut World, mut previous: Local<Option<TerrainConfig
             }),
         }
     };
-    startup.prepared = matches!(source, Some(CesiumSource::Prepared { .. }));
     world.insert_resource(CesiumSourceUpdate(source));
     world.insert_resource(startup);
 }
@@ -382,11 +393,7 @@ fn update_startup(
     status: Res<CesiumStatus>,
     mut startup: ResMut<TerrainStartup>,
     mut updates: Local<u32>,
-    mut commands: Commands,
 ) {
-    if startup.ready || startup.error.is_some() {
-        return;
-    }
     if (*updates).is_multiple_of(120) {
         debug!(
             pending = status.pending,
@@ -400,49 +407,14 @@ fn update_startup(
         );
     }
     *updates = updates.wrapping_add(1);
+    let was_ready = startup.ready;
     startup.update(&status);
-    if startup.error.is_some() {
-        commands.insert_resource(CesiumSourceUpdate(None));
-    }
-    if startup.ready {
+    // A missing remote tile must not discard the cached surface or stop retries.
+    if startup.ready && !was_ready {
         info!(
             seconds = startup.started.elapsed().as_secs_f64(),
             "Initial terrain ready"
         );
-    }
-}
-
-fn show_startup(
-    startup: Res<TerrainStartup>,
-    config: Option<Res<impeller_wkt::DbConfig>>,
-    headless: Option<Res<crate::sensor_camera::HeadlessMode>>,
-    mut contexts: Query<&mut bevy_egui::EguiContext>,
-) {
-    if startup.error.is_none()
-        && (startup.ready || startup.replay_can_stream(config.as_deref(), headless.is_some()))
-    {
-        return;
-    }
-    for mut context in &mut contexts {
-        let context = context.get_mut();
-        if let Some(error) = startup.error {
-            egui::Window::new("Terrain unavailable")
-                .collapsible(false)
-                .resizable(false)
-                .show(context, |ui| {
-                    ui.label(error);
-                    ui.label("Continuing without streamed terrain. Reload the schematic to retry.");
-                });
-        } else {
-            egui::Modal::new(egui::Id::new("cesium_startup"))
-                .backdrop_color(context.global_style().visuals.panel_fill.to_opaque())
-                .show(context, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Loading terrain and aerial images…");
-                    });
-                });
-        }
     }
 }
 
@@ -578,7 +550,26 @@ fn place_tiles(
     }
 }
 
-fn log_streaming_status(status: Res<CesiumStatus>, time: Res<Time>, mut last: Local<f64>) {
+fn log_streaming_status(
+    status: Res<CesiumStatus>,
+    startup: Option<Res<TerrainStartup>>,
+    time: Res<Time>,
+    mut last: Local<f64>,
+    mut last_error: Local<Option<&'static str>>,
+) {
+    let error = status
+        .error
+        .or_else(|| startup.as_ref().and_then(|startup| startup.error));
+    if error != *last_error {
+        if let Some(error) = error {
+            warn!(
+                error,
+                visible = status.visible_tiles,
+                "Terrain streaming error"
+            );
+        }
+        *last_error = error;
+    }
     let now = time.elapsed_secs_f64();
     if now - *last < 10.0 {
         return;
@@ -614,7 +605,7 @@ mod coordinate_tests {
         ))
         .add_systems(Update, configure_terrain);
         app.update();
-        assert!(!playback_ready(app.world()));
+        assert!(playback_ready(app.world()));
         assert!(app.world().resource::<CesiumSourceUpdate>().0.is_none());
 
         for (address, expected) in [
@@ -686,7 +677,7 @@ mod coordinate_tests {
     }
 
     #[test]
-    fn prepared_terrain_holds_simulation_even_when_gate_metadata_arrives_late() {
+    fn gate_metadata_releases_simulation_without_waiting_for_terrain() {
         for gate_present_initially in [false, true] {
             let (packet_tx, _packet_rx, outgoing, _incoming) = impeller_bevy::channels::channels();
             let mut config = impeller_wkt::DbConfig::default();
@@ -718,7 +709,11 @@ mod coordinate_tests {
                 );
             app.update();
             assert_eq!(playback_ready(app.world()), !gate_present_initially);
-            assert!(outgoing.try_recv().is_err());
+            if gate_present_initially {
+                assert!(matches!(outgoing.try_recv(), Ok(Some(_))));
+            } else {
+                assert!(outgoing.try_recv().is_err());
+            }
 
             // The schematic and endpoint stay unchanged when the DB config arrives.
             app.world_mut()
@@ -731,8 +726,8 @@ mod coordinate_tests {
             app.world_mut().remove_resource::<CesiumSourceUpdate>();
             app.update();
             assert!(
-                outgoing.try_recv().is_err(),
-                "simulation released before terrain loaded"
+                matches!(outgoing.try_recv(), Ok(Some(_))),
+                "simulation stayed held until terrain loaded"
             );
             assert!(!playback_ready(app.world()));
             assert!(
@@ -800,10 +795,7 @@ mod coordinate_tests {
         ))
         .add_systems(Update, configure_terrain);
         for mode in [None, Some(TerrainMode::Offline), Some(TerrainMode::Hybrid)] {
-            app.insert_resource(TerrainPlayback {
-                mode,
-                basemap: None,
-            });
+            app.insert_resource(TerrainPlayback { mode });
             app.update();
             let Some(CesiumSource::Prepared {
                 ion_access_token, ..
@@ -824,7 +816,6 @@ mod coordinate_tests {
         let mut app = App::new();
         app.insert_resource(TerrainPlayback {
             mode: Some(TerrainMode::Offline),
-            basemap: None,
         })
         .insert_resource(crate::ui::schematic::CurrentSchematic(
             impeller_wkt::Schematic {
@@ -868,7 +859,7 @@ mod coordinate_tests {
     fn failed_terrain_releases_playback_but_keeps_captures_failed() {
         let mut world = World::new();
         world.insert_resource(TerrainStartup::waiting());
-        assert!(!playback_ready(&world));
+        assert!(playback_ready(&world));
         world
             .resource_mut::<TerrainStartup>()
             .update(&CesiumStatus {
@@ -882,7 +873,7 @@ mod coordinate_tests {
     }
 
     #[test]
-    fn terrain_failure_releases_held_simulation() {
+    fn held_simulation_releases_before_terrain_failure() {
         let (packet_tx, _packet_rx, outgoing, _incoming) = impeller_bevy::channels::channels();
         let mut config = impeller_wkt::DbConfig::default();
         config.metadata.insert(
@@ -896,7 +887,8 @@ mod coordinate_tests {
             .insert_resource(packet_tx)
             .add_systems(Update, release_simulation);
         app.update();
-        assert!(outgoing.try_recv().is_err());
+        assert!(matches!(outgoing.try_recv(), Ok(Some(_))));
+        assert_eq!(app.world().resource::<TerrainStartup>().result(), Ok(false));
 
         app.world_mut()
             .resource_mut::<TerrainStartup>()
@@ -905,7 +897,7 @@ mod coordinate_tests {
                 ..default()
             });
         app.update();
-        assert!(matches!(outgoing.try_recv(), Ok(Some(_))));
+        assert!(app.world().resource::<TerrainStartup>().result().is_err());
     }
 
     #[test]
@@ -986,7 +978,7 @@ mod coordinate_tests {
             started: web_time::Instant::now(),
             ready: false,
             error: None,
-            prepared: false,
+            has_tiles: false,
         });
         // Interactive streaming has no fixed-path TerrainCapture resource.
         assert!(!world.contains_resource::<TerrainCapture>());
@@ -1003,23 +995,86 @@ mod coordinate_tests {
             capture_ready(&world),
             Err("Terrain capture warm-up timed out")
         );
+
+        let mut unconfigured = World::new();
+        unconfigured.insert_resource(TerrainCapture {
+            started: web_time::Instant::now() - std::time::Duration::from_secs(1_000),
+            timeout: std::time::Duration::from_secs(1),
+        });
+        assert_eq!(capture_ready(&unconfigured), Ok(true));
+
+        let mut missed = World::new();
+        missed.insert_resource(TerrainStartup::waiting());
+        missed.insert_resource(TerrainCapture {
+            started: web_time::Instant::now(),
+            timeout: std::time::Duration::ZERO,
+        });
+        missed.insert_resource(CesiumStatus {
+            visible_tiles: 2,
+            load_failed: true,
+            error: Some("HTTP request failed"),
+            ..default()
+        });
+        assert_eq!(capture_ready(&missed), Ok(true));
+
+        world
+            .resource_mut::<TerrainStartup>()
+            .update(&CesiumStatus {
+                visible_tiles: 2,
+                load_failed: true,
+                error: Some("HTTP request failed"),
+                ..default()
+            });
+        world.insert_resource(CesiumStatus {
+            visible_tiles: 2,
+            load_failed: true,
+            error: Some("HTTP request failed"),
+            ..default()
+        });
+        assert_eq!(capture_ready(&world), Ok(true));
     }
 
     #[test]
-    fn playback_waits_only_for_the_initial_terrain() {
+    fn interactive_playback_does_not_wait_for_terrain() {
         let mut world = World::new();
         assert!(playback_ready(&world));
         world.insert_resource(TerrainStartup {
             started: web_time::Instant::now(),
             ready: false,
             error: None,
-            prepared: false,
+            has_tiles: false,
         });
-        assert!(!playback_ready(&world));
+        assert!(playback_ready(&world));
+        assert_eq!(capture_ready(&world), Ok(false));
         world.resource_mut::<TerrainStartup>().ready = true;
         assert!(playback_ready(&world));
         world.insert_resource(CesiumStatus::default());
         assert!(playback_ready(&world));
+    }
+
+    #[test]
+    fn missing_remote_tile_keeps_cached_surface_and_streaming_alive() {
+        let mut app = App::new();
+        app.insert_resource(TerrainStartup::waiting())
+            .insert_resource(CesiumStatus {
+                visible_tiles: 2,
+                load_failed: true,
+                error: Some("HTTP request failed"),
+                ..default()
+            })
+            .add_systems(Update, update_startup);
+        app.update();
+        assert!(app.world().resource::<TerrainStartup>().owns_surface());
+        assert!(playback_ready(app.world()));
+        assert!(!app.world().contains_resource::<CesiumSourceUpdate>());
+        assert_eq!(capture_ready(app.world()), Ok(true));
+        // Looking away or swapping LODs must not relinquish the surface.
+        app.world_mut().resource_mut::<CesiumStatus>().visible_tiles = 0;
+        app.update();
+        assert!(app.world().resource::<TerrainStartup>().owns_surface());
+        app.world_mut().resource_mut::<CesiumStatus>().visible_tiles = 1;
+        app.update();
+        assert!(app.world().resource::<TerrainStartup>().owns_surface());
     }
 
     #[test]
@@ -1028,7 +1083,7 @@ mod coordinate_tests {
             started: web_time::Instant::now() - std::time::Duration::from_secs(3600),
             ready: false,
             error: None,
-            prepared: false,
+            has_tiles: false,
         };
         startup.update(&CesiumStatus::default());
         assert_eq!(startup.result(), Ok(false));
@@ -1116,7 +1171,7 @@ mod coordinate_tests {
             started: web_time::Instant::now(),
             ready: false,
             error: None,
-            prepared: false,
+            has_tiles: false,
         })
         .init_resource::<CesiumViews>()
         .add_systems(Update, collect_views);

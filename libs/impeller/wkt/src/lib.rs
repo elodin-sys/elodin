@@ -19,6 +19,10 @@ pub use value::*;
 mod gui;
 #[cfg(feature = "gui")]
 pub use gui::*;
+#[cfg(feature = "gui")]
+mod sensor_effect;
+#[cfg(feature = "gui")]
+pub use sensor_effect::*;
 
 // TODO: Consider making this an enum so we can round-trip color names.
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]

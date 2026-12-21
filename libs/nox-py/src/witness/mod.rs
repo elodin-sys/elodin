@@ -3,7 +3,6 @@
 //! through the `pre_commit` hooks without the systems or the DB.
 
 mod compare;
-mod format;
 mod record;
 mod replay;
 
@@ -22,40 +21,13 @@ use crate::native_hook::{Field, NativeStepHook};
 use crate::prepared::{BatchHandle, DeferredWrite, PreCommit};
 
 pub use compare::Mismatch;
-pub use format::{HookLabel, Reader};
+pub use elodin_witness::{Block, HookLabel, Reader};
 pub use record::{Plan, Recorder, WitnessReport};
 
-use format::{BatchSchema, ChannelSchema, Digest, FieldSchema, Kind, RecordSchema, Schema};
+use elodin_witness::{BatchSchema, ChannelSchema, FieldSchema, Kind, RecordSchema, Schema, Tick};
 
 /// Ticks kept exact before and after the first mismatch with a reference.
 const WINDOW: u64 = 16;
-
-/// Bytes of one tick's records, back to back, and their digests once hashed.
-#[derive(Default)]
-pub struct Block {
-    pub tick: u64,
-    pub timestamp: i64,
-    pub bytes: Vec<u8>,
-    /// Where each record ends in `bytes`, in schema order.
-    pub ends: Vec<usize>,
-    pub digests: Vec<Digest>,
-}
-
-impl Block {
-    pub fn record(&self, index: usize) -> &[u8] {
-        let start = index.checked_sub(1).map_or(0, |i| self.ends[i]);
-        &self.bytes[start..self.ends[index]]
-    }
-
-    fn clear(&mut self) {
-        self.bytes.clear();
-        self.ends.clear();
-    }
-
-    fn end_record(&mut self) {
-        self.ends.push(self.bytes.len());
-    }
-}
 
 /// Where a batch field's rows are in the world.
 pub struct FieldSource {
@@ -234,24 +206,6 @@ impl Layout {
             let source = self.source(record);
             source.rows.iter().map(|&row| (source.component_id, row))
         })
-    }
-
-    /// Hashes every hashed record of `block`; a channel no hook filled hashes to zeros.
-    pub fn digest(&self, block: &mut Block) {
-        block.digests.clear();
-        for (index, record) in self.schema.records.iter().enumerate() {
-            if !record.hashed() {
-                continue;
-            }
-            let bytes = block.record(index);
-            block
-                .digests
-                .push(if record.kind == Kind::Channel && bytes.is_empty() {
-                    [0; 32]
-                } else {
-                    *blake3::hash(bytes).as_bytes()
-                });
-        }
     }
 
     fn load_systems(&self, world: &mut World, block: &Block) {
@@ -821,7 +775,7 @@ fn py_compare(
 fn py_inspect(py: Python<'_>, trace: PathBuf) -> PyResult<String> {
     let inspected = py.allow_threads(|| {
         let mut reader = Reader::open(&trace)?;
-        let mut tick = format::Tick::default();
+        let mut tick = Tick::default();
         while reader.next(&mut tick)? {}
         Ok::<_, String>(serde_json::json!({
             "path": trace,
@@ -939,9 +893,9 @@ mod tests {
     use std::path::Path;
 
     use super::compare::compare;
-    use super::format::{Header, HookLabel, Labels, Writer};
     use super::*;
     use crate::prepared::HookWrites;
+    use elodin_witness::{Header, Labels, Writer};
 
     /// Two entities, `a` and `b`, with a read field `x` and a write field `u`; one hook, which
     /// fills the `ingress` channel and the external `reply` channel.
@@ -1035,7 +989,7 @@ mod tests {
             1_000,
         );
         layout.capture_commit(block, |_| true);
-        layout.digest(block);
+        layout.schema.digest_block(block);
     }
 
     /// Writes `ticks` ticks to `path`, keeping the exact bytes of those `raw` keeps.
@@ -1058,7 +1012,7 @@ mod tests {
         let root = record(&path, &layout, 5, Raw::Window(1, 3), None);
 
         let mut reader = Reader::open(&path).unwrap();
-        let mut tick = format::Tick::default();
+        let mut tick = Tick::default();
         let mut expected = Block::default();
         let mut raw = Vec::new();
         while reader.next(&mut tick).unwrap() {
@@ -1091,7 +1045,7 @@ mod tests {
             std::fs::read(&golden).unwrap()
         );
         let mut reader = Reader::open(&golden).unwrap();
-        while reader.next(&mut format::Tick::default()).unwrap() {}
+        while reader.next(&mut Tick::default()).unwrap() {}
         assert_eq!((reader.ticks, reader.raw_ticks), (3, 1));
     }
 

@@ -13,9 +13,9 @@ use bevy_egui::EguiContextSettings;
 use egui_tiles::Tile;
 
 use crate::ui::{
-    UI_ORDER_BASE, base_window, create_egui_context,
+    base_window, create_egui_context,
     tiles::{PaneRenderTargets, WindowId, WindowRelayout, WindowState},
-    window_theme_for_mode,
+    ui_camera, window_theme_for_mode,
 };
 
 use super::placement::collect_sorted_screens;
@@ -203,10 +203,7 @@ pub fn sync_windows(
             ))
             .id();
 
-        let camera = Camera {
-            order: UI_ORDER_BASE,
-            ..Default::default()
-        };
+        let camera = ui_camera();
 
         commands.entity(entity).insert((
             camera,

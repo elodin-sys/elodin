@@ -26,8 +26,8 @@ w.to_jax(system, simulation_rate=120.0)         # Export as JAX function
 | `max_ticks` | int | None | Stop after N ticks |
 | `optimize` | bool | False | Enable compilation optimizations |
 | `backend` | str | "cranelift" | Execution backend: `"cranelift"` (default, fast) or `"jax"` (full JAX compatibility) |
-| `pre_step` | Callable | None | `(tick, StepContext) -> None` before each tick |
-| `post_step` | Callable | None | `(tick, StepContext) -> None` after each tick |
+| `pre_step` | Callable | None | `(tick, StepContext) -> None` before each telemetry frame (frame's first tick) |
+| `post_step` | Callable | None | `(tick, StepContext) -> None` after each telemetry frame (frame's last tick) |
 | `db_path` | str | None | Database directory path |
 | `db_addr` | str | None | External DB address (e.g. `"0.0.0.0:2240"`) |
 | `interactive` | bool | True | Keep running after max_ticks |
@@ -46,7 +46,6 @@ def callback(tick: int, ctx: el.StepContext):
         reads=["drone.accel", "drone.gyro"],
         writes={"drone.motor_cmd": motor_array},
     )
-    ctx.truncate()                                   # Clear all data, reset tick to 0
     ctx.stop_recipes()                               # Gracefully stop s10 processes
 ```
 

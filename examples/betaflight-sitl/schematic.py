@@ -34,7 +34,7 @@ def build_schematic(
 
     left_panels: list[ui.Panel] = []
     if camera_enabled:
-        left_panels.append(ui.sensor_view(MSG, name="FPV Camera"))
+        left_panels.append(ui.video_stream(MSG, name="FPV Camera"))
     left_panels.extend(
         [
             ui.graph("drone.motor_command", name="Motor Commands (from Betaflight)"),

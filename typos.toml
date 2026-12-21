@@ -36,6 +36,10 @@
 "Shepperd" = "Shepperd"
 "precess" = "precess"
 "precesses" = "precesses"
+"nees" = "nees"
+"NEES" = "NEES"
+"gae" = "gae"
+"GAE" = "GAE"
 
 [files]
 extend-exclude = [
@@ -52,6 +56,7 @@ extend-exclude = [
     "*.age",
     "examples/linalg/*",
     "libs/cranelift-mlir/*",
-    "assets/terrains"
+    "assets/terrains",
+    "fsw/selftest/cmsis/*",
 ]
 ignore-vcs = true

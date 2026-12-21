@@ -683,25 +683,26 @@ nix develop --command bash .cursor/skills/qa-test-plan/examples/run_probe.sh exa
 #### - [ ] EX-021 — video-stream: H.264 GStreamer pipeline
 
 - **Priority:** P2 | **Mode:** manual | **Requires:** SDK-001
-- **Description:** Ingests H.264 video into the DB via the custom `elodinsink` GStreamer plugin (test-pattern, plus optional OBS SRT / RTSP) alongside a rolling-ball sim, shown in editor `video_stream` tiles (README: `elodin editor examples/video-stream/main.py`). The headline path needs the Nix-provided GStreamer plugin + a real-time (non-terminating) sim + the editor to decode/display the video — not agent-verifiable headlessly, so `manual`. Plugin availability is an agent-checkable prerequisite (below).
+- **Description:** Ingests H.264 video into the DB via the custom `elodinsink` GStreamer plugin (test-pattern, plus optional OBS SRT / RTSP) alongside a rolling-ball sim, shown in editor `video_stream` tiles (README: `elodin editor examples/video-stream/main.py`). The headline path needs `elodinsink` (installed by `just install` / `just install elodinsink` in `nix develop`, or pre-packaged in `nix develop .#run`) + a real-time (non-terminating) sim + the editor to decode/display the video — not agent-verifiable headlessly, so `manual`. Plugin availability is an agent-checkable prerequisite (below).
 - **Expected duration:** manual
 
 **Agent prerequisite check (validated):**
 
 ```bash
-nix develop --command gst-inspect-1.0 elodinsink
-nix develop --command gst-inspect-1.0 x264enc
+# Inside a `nix develop` shell where `just install` (or `just install elodinsink`) has run
+# (or under `nix develop .#run`, which includes the packaged plugin):
+nix develop --command sh -c 'just install elodinsink && gst-inspect-1.0 elodinsink && gst-inspect-1.0 x264enc'
 ```
 
 - [ ] `gst-inspect-1.0` lists `elodinsink` and `x264enc` (exit 0)
 
 **Manual (full pipeline — human, needs display):**
-1. `nix develop --command elodin editor examples/video-stream/main.py` (s10 auto-runs `stream-video.sh`: `videotestsrc → x264enc → h264parse → elodinsink msg-name="test-video"`).
+1. Inside `nix develop` (after `just install`) or `nix develop .#run`, run `elodin editor examples/video-stream/main.py` (s10 auto-runs `stream-video.sh`: `videotestsrc → x264enc → h264parse → elodinsink msg-name="test-video"`).
 2. In the editor, confirm the **Test Pattern** `video_stream` tile decodes and shows the moving GStreamer test pattern, alongside the rolling-ball 3D scene. (Headless confirmation of `msg:test-video` in the DB is possible but the intended deliverable is the decoded video in the tile.)
 
 **Result:**
 **Evidence:**
-**Notes:** Prerequisite AUTHOR-VALIDATED 2026-07-10 @822eb89a9: `libgstelodin.so` built (cargo release, 1m01s). Live pipeline not agent-validated — the s10 group front-loads the plugin build and the pipeline is a non-terminating real-time stream whose payoff is the decoded video in the editor tile (needs display); left `manual`. The cargo `target/release` plugin path was replaced by the Nix `elodinsink` package on `GST_PLUGIN_PATH` (`nix develop` / `nix develop .#run`).
+**Notes:** Prerequisite AUTHOR-VALIDATED 2026-07-10 @822eb89a9: `libgstelodin.so` built (cargo release, 1m01s). Live pipeline not agent-validated — the pipeline is a non-terminating real-time stream whose payoff is the decoded video in the editor tile (needs display); left `manual`. `just install elodinsink` stages the plugin into the shell's isolated `lib/gstreamer-1.0` directory on `GST_PLUGIN_PATH` (avoiding cargo `target/release` scanning issues), while `nix develop .#run` ships the Nix-built package.
 
 ---
 

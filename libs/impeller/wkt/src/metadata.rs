@@ -1,15 +1,23 @@
 use impeller::types::{ComponentId, EntityId};
 use postcard_schema::Schema;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize, Serializer};
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Schema)]
 #[cfg_attr(feature = "bevy", derive(bevy::prelude::Component))]
 pub struct ComponentMetadata {
     pub component_id: ComponentId,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, serialize_with = "sorted")]
     pub metadata: HashMap<String, String>,
+}
+
+/// Serialize a map in key order, so equal maps always give equal bytes.
+pub(crate) fn sorted<S: Serializer>(
+    map: &HashMap<String, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(map.iter().collect::<BTreeMap<_, _>>())
 }
 
 impl ComponentMetadata {
@@ -65,7 +73,17 @@ impl ComponentMetadata {
             .get("transient")
             .is_some_and(|value| value == "true")
     }
+
+    /// Asset key of an imported video whose frames this component indexes.
+    pub fn video_asset(&self) -> Option<&str> {
+        self.metadata
+            .get(VIDEO_ASSET_METADATA_KEY)
+            .map(String::as_str)
+    }
 }
+
+/// Component metadata key holding the asset key of an imported video.
+pub const VIDEO_ASSET_METADATA_KEY: &str = "video.asset";
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Schema)]
 #[cfg_attr(feature = "bevy", derive(bevy::prelude::Component))]
@@ -142,6 +160,21 @@ mod tests {
         assert!(!metadata(&[]).is_transient());
         assert!(!metadata(&[("transient", "false")]).is_transient());
         assert!(metadata(&[("transient", "true")]).is_transient());
+    }
+
+    #[test]
+    fn metadata_serializes_in_key_order_with_the_map_wire_format() {
+        let value = metadata(&[("c", "3"), ("a", "1"), ("b", "2"), ("d", "4")]);
+        let sorted: BTreeMap<_, _> = value.metadata.clone().into_iter().collect();
+        let bytes = postcard::to_allocvec(&value).unwrap();
+        assert_eq!(
+            bytes,
+            postcard::to_allocvec(&(value.component_id, &value.name, sorted)).unwrap()
+        );
+        assert_eq!(
+            postcard::from_bytes::<ComponentMetadata>(&bytes).unwrap(),
+            value
+        );
     }
 }
 

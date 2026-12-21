@@ -19,6 +19,9 @@ cargo watch --watch libs/elodin-editor \
 
 # Connect to a running database instead of a simulation
 cargo run --bin elodin editor 127.0.0.1:2240
+
+# Serve a recorded database read-only (no asset ingest, writes rejected)
+elodin editor --read-only /path/to/db
 ```
 
 ## Environment Variables
@@ -190,6 +193,7 @@ Prefer Bevy's native window screenshot path over OS screen capture. It captures 
 | Exit after write | `ELODIN_SCREENSHOT_EXIT=1` (required for bounded runs) |
 | Sim time | `ELODIN_SCREENSHOT_TIME` (seconds after the recording's first sample; holds the playhead there, paused; the delay is then settle time) |
 | Tab | `ELODIN_SCREENSHOT_TAB` (a named split's title; warns at capture when no tab has it) |
+| Sequence | `ELODIN_SCREENSHOT_SEQUENCE=/abs/path/schedule.json` (replaces `ELODIN_SCREENSHOT`; `{"captures":[{"time_s":5.5,"path":"/abs/out.png","tab":"Main View"}]}` with strictly increasing times; plays forward once, pausing only to write each PNG, so particle trails carry between captures; each capture waits until the recording reaches `time_s`, and exits with an error if the recording stops advancing for 30 s short of it) |
 
 The plugin queues `Screenshot::primary_window()`, waits until the PNG is non-empty on disk (async GPU readback), then sends `AppExit::Success` when exit is requested. Do **not** kill the process on a timer alone — that tears down the render thread mid-readback and yields a missing/empty PNG.
 
@@ -234,7 +238,7 @@ Env overrides: `ELODIN_BIN`, `ELODIN_SCREENSHOT_DELAY` (script default 20), `SCR
 
 - **Port 2240** — live `elodin editor` / `elodin run` binds the sim DB; do not parallelize with monte-carlo or another editor. Group-kill leftovers before the next case.
 - **RAM gauge** — status-bar RSS is read via platform APIs in `ui/status_bar.rs` (not Bevy `SystemInformationDiagnosticsPlugin`). On macOS Bevy's sysinfo is built with `apple-app-store` and always reports 0 GiB for the current process.
-- **video-stream** — clear `./video-stream-db` if the editor hangs or video never appears. `elodinsink` / `x264enc` / `srtsrc` come from `nix develop` or `nix develop .#run` (`GST_PLUGIN_PATH`). Do not prepend cargo `target/release` (`libelodin` makes `gst-plugin-scanner` abort the scan on GStreamer 1.26).
+- **video-stream** — clear `./video-stream-db` if the editor hangs or video never appears. `x264enc` / `srtsrc` come from `nix develop` or `nix develop .#run`; `elodinsink` is installed into this shell's `lib/gstreamer-1.0` directory by `just install` (or `just install elodinsink`) in `nix develop`, and pre-packaged in `nix develop .#run`. Do not prepend cargo `target/release` (`libelodin` makes `gst-plugin-scanner` abort the scan on GStreamer 1.26).
 - **voyager** — needs SPICE kernels under `examples/voyager/nasa_spice_data/` and a clean DB dir after interrupted runs.
 - **nix develop** — prefer it for CI-parity builds; for a tight screenshot loop, a warm `cargo build -p elodin --release` outside a full env rebuild is fine once the toolchain is already installed.
 

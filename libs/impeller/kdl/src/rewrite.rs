@@ -472,6 +472,7 @@ mod tests {
             cutoff: Thruster::default_cutoff(),
             scale: Thruster::default_scale(),
             light: None,
+            thermal: None,
         }
     }
 

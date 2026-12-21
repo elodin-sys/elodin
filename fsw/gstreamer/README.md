@@ -22,14 +22,24 @@ brew install gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plu
 
 ## Installation
 
-`elodinsink` is a flake package. `nix develop` and `nix develop .#run` put it on
-`GST_PLUGIN_PATH` automatically (same pattern as `x264enc` / `srtsrc`).
+In `nix develop`, build and install the plugin into the current shell with:
 
+```bash
+just install elodinsink   # also run by `just install`
 ```
+
+This compiles `libgstelodin` with Cargo and installs it into the shell's
+isolated `target/shells/$ELODIN_SHELL_ID/lib/gstreamer-1.0` directory, which
+`nix develop` prepends to `GST_PLUGIN_PATH`.
+
+`elodinsink` is also a flake package. `nix develop .#run` puts the packaged
+plugin on `GST_PLUGIN_PATH` automatically, or build it standalone with:
+
+```bash
 nix build .#elodinsink
 ```
 
-The plugin lands at `result/lib/gstreamer-1.0/libgstelodin.{so,dylib}`.
+The standalone build lands at `result/lib/gstreamer-1.0/libgstelodin.{so,dylib}`.
 
 Do not add cargo `target/release` to `GST_PLUGIN_PATH`. That directory also
 contains `libelodin`, and `gst-plugin-scanner` will try to dlopen every dylib
@@ -37,8 +47,8 @@ there — on GStreamer 1.26 a failed scan can hide the rest of the plugin set.
 
 ## Usage
 
-Run pipelines from `nix develop` or `nix develop .#run`. Aleph sets the same
-path via the `elodinsink` NixOS module.
+Run pipelines from `nix develop` (after `just install elodinsink`) or
+`nix develop .#run`. Aleph sets the same path via the `elodinsink` NixOS module.
 
 The plugin provides a new GStreamer element called `elodinsink`. elodin-db expects the h264 stream to be made up of annex-b NAL units. For best results it is important to send frequency keyframes -- 12 seems to provide good results.
 Further you will want to ensure that SPS and PPS are sent with every IDR frame. You can do that with `h264 parse config-interva=-1`

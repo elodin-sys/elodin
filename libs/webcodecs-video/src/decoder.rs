@@ -78,6 +78,7 @@ impl Decoder {
         let error_inner = inner.clone();
         let error = Closure::wrap(Box::new(move |err: JsValue| {
             let mut inner = error_inner.borrow_mut();
+            inner.submitted.clear();
             if inner.error.is_none() {
                 inner.error = Some(Error::from(err));
             }
@@ -105,14 +106,19 @@ impl Decoder {
         self.height = height;
     }
 
-    /// Safari rejects `decode()` while `flush()` is unresolved.
+    /// Decode submissions stop while a flush or reset-worthy error is pending.
     pub fn is_blocked(&self) -> bool {
-        self.inner.borrow().flush_inflight != 0
+        let inner = self.inner.borrow();
+        inner.flush_inflight != 0 || inner.error.is_some()
     }
 
-    /// `flush()` leaves the decoder configured, and the next chunk must be a keyframe.
+    /// The decoder must reset or receive a keyframe before accepting deltas.
     pub fn needs_keyframe(&self) -> bool {
         self.inner.borrow().needs_keyframe
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.inner.borrow().error.is_some()
     }
 
     pub fn decode_queue_size(&self) -> u32 {
@@ -121,6 +127,13 @@ impl Decoder {
 
     pub fn open_frames(&self) -> usize {
         self.inner.borrow().open
+    }
+
+    pub fn has_buffered_pts(&self, pts_us: i64) -> bool {
+        let inner = self.inner.borrow();
+        inner.error.is_none()
+            && (inner.submitted.contains(&pts_us)
+                || inner.queue.iter().any(|frame| frame.pts_us == pts_us))
     }
 
     pub fn decoded(&self) -> u64 {
@@ -240,6 +253,9 @@ impl Decoder {
         if let Err(err) = self.video.decode(&chunk) {
             self.inner.borrow_mut().submitted.pop_back();
             return Err(err.into());
+        }
+        if key {
+            self.inner.borrow_mut().needs_keyframe = false;
         }
         Ok(())
     }
@@ -391,6 +407,8 @@ fn on_generation_output(inner: &Rc<RefCell<Inner>>, generation: u64, frame: web_
         return;
     };
     if reported != 0 && reported != expected {
+        inner.submitted.clear();
+        inner.error = Some(Error::Message("decoder output timestamp mismatch"));
         frame.close();
         return;
     }

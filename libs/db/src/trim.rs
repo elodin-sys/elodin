@@ -9,6 +9,7 @@
 //! - `--from-end Y` removes the last Y microseconds from the end (keeps data <= end-Y)
 //! - Together they trim both ends of the recording
 
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write as IoWrite};
 use std::path::{Path, PathBuf};
@@ -18,11 +19,13 @@ use impeller_wkt::DbConfig;
 use crate::msg_log::MsgLog;
 use crate::utils::{
     INDEX_HEADER_SIZE, MSG_HEADER_SIZE, is_timestamp_source_component, read_msg_timestamp_range,
-    read_timestamp_range,
 };
-use crate::{Error, MetadataExt, copy_file_native, sync_dir};
+use crate::{Error, MetadataExt, copy_dir_native, copy_file_native, sync_dir};
 
 const HEADER_SIZE: usize = INDEX_HEADER_SIZE;
+const TIME_START_TIMESTAMP_KEY: &str = "time.start_timestamp";
+/// Unix microseconds of 2000-01-01T00:00:00Z; values at or above this are wall-clock Unix timestamps.
+const WALL_CLOCK_UNIX_MICROS: i64 = 946_684_800 * 1_000_000;
 
 /// Trim a database to only include data within the specified time range.
 ///
@@ -44,6 +47,22 @@ pub fn run(
             "Must specify at least one of --from-start or --from-end",
         )));
     }
+    if let Some(s) = from_start
+        && s < 0
+    {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--from-start must be non-negative (got {s})"),
+        )));
+    }
+    if let Some(e) = from_end
+        && e < 0
+    {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--from-end must be non-negative (got {e})"),
+        )));
+    }
 
     if !db_path.exists() {
         return Err(Error::MissingDbState(db_path));
@@ -57,25 +76,36 @@ pub fn run(
     let in_place = output.is_none();
     let final_output = output.unwrap_or_else(|| db_path.clone());
 
-    if !in_place && final_output.exists() {
-        return Err(Error::Io(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "Output directory already exists: {}",
-                final_output.display()
-            ),
-        )));
+    if !in_place {
+        if final_output.exists() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "Output directory already exists: {}",
+                    final_output.display()
+                ),
+            )));
+        }
+        ensure_output_outside_source(&db_path, &final_output)?;
     }
 
     let info = analyze_database(&db_path)?;
 
     let config = DbConfig::read(db_state_path)?;
-    let recording_start = config
-        .time_start_timestamp_micros()
-        .unwrap_or_else(|| info.time_range.map_or(0, |(start, _)| start));
+    let resolved_start = resolve_recording_start(&config, &info);
+    if let Some(warning) = &resolved_start.warning {
+        eprintln!("Warning: {warning}");
+    }
+    let recording_start = resolved_start.start;
     let recording_end = info.time_range.map_or(i64::MAX, |(_, end)| end);
-    let abs_start = from_start.map(|s| recording_start.saturating_add(s));
-    let abs_end = from_end.map(|e| recording_end.saturating_sub(e));
+    // A zero trim amount is an explicit no-op for that bound and must not drop
+    // samples earlier than `recording_start` (such as timestamp-0 init entries).
+    let abs_start = from_start
+        .filter(|&s| s > 0)
+        .map(|s| recording_start.saturating_add(s));
+    let abs_end = from_end
+        .filter(|&e| e > 0)
+        .map(|e| recording_end.saturating_sub(e));
 
     let kept_range = info.time_range.map(|(ds, de)| {
         let kept_start = abs_start.map_or(ds, |s| s.max(ds));
@@ -86,7 +116,9 @@ pub fn run(
     if let (Some(start), Some(end)) = (abs_start, abs_end)
         && start > end
     {
-        let duration = info.time_range.map_or(0, |(s, e)| e - s);
+        let duration = info
+            .time_range
+            .map_or(0, |(_, e)| e.saturating_sub(recording_start));
         return Err(Error::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -94,7 +126,9 @@ pub fn run(
                  --from-start {} + --from-end {} = {} us > {} us duration",
                 from_start.unwrap_or(0),
                 from_end.unwrap_or(0),
-                from_start.unwrap_or(0) + from_end.unwrap_or(0),
+                from_start
+                    .unwrap_or(0)
+                    .saturating_add(from_end.unwrap_or(0)),
                 duration
             ),
         )));
@@ -148,7 +182,7 @@ pub fn run(
     let keep_start = abs_start.unwrap_or(i64::MIN);
     let keep_end = abs_end.unwrap_or(i64::MAX);
 
-    let result = do_trim(&db_path, &tmp_output, keep_start, keep_end);
+    let result = do_trim(&db_path, &tmp_output, recording_start, keep_start, keep_end);
 
     if result.is_err() {
         eprintln!("Trim failed, cleaning up temporary directory...");
@@ -193,13 +227,224 @@ struct TrimInfo {
     component_count: usize,
     msg_log_count: usize,
     time_range: Option<(i64, i64)>,
+    has_zero_component_start: bool,
+    has_nonzero_component_start: bool,
+    has_nonzero_data_start: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartOriginWarning {
+    InvalidMetadata(String),
+    AfterDataEnd {
+        configured: i64,
+        data_start: i64,
+        data_end: i64,
+    },
+    AfterDataStart {
+        configured: i64,
+        data_start: i64,
+    },
+    ZeroSentinel {
+        data_start: i64,
+    },
+    ClockDomainMismatch {
+        configured: i64,
+        data_start: i64,
+    },
+}
+
+impl fmt::Display for StartOriginWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMetadata(raw) => write!(
+                f,
+                "db_state has invalid time.start_timestamp ({raw:?}); \
+                 using earliest data sample as recording start"
+            ),
+            Self::AfterDataEnd {
+                configured,
+                data_start,
+                data_end,
+            } => write!(
+                f,
+                "db_state time.start_timestamp ({configured} us) is after all data samples \
+                 ({data_start}..={data_end} us); using earliest data sample ({data_start} us) \
+                 as recording start"
+            ),
+            Self::AfterDataStart {
+                configured,
+                data_start,
+            } => write!(
+                f,
+                "db_state time.start_timestamp ({configured} us) is later than earliest data \
+                 sample ({data_start} us); using earliest data sample ({data_start} us) \
+                 as recording start"
+            ),
+            Self::ZeroSentinel { data_start } => write!(
+                f,
+                "db_state time.start_timestamp is 0 while data starts at {data_start} us; \
+                 using earliest data sample ({data_start} us) as recording start"
+            ),
+            Self::ClockDomainMismatch {
+                configured,
+                data_start,
+            } => write!(
+                f,
+                "db_state time.start_timestamp ({configured} us) does not match wall-clock \
+                 data start ({data_start} us); using earliest data sample ({data_start} us) \
+                 as recording start"
+            ),
+        }
+    }
+}
+
+struct ResolvedStart {
+    start: i64,
+    warning: Option<StartOriginWarning>,
+}
+
+fn resolve_recording_start(config: &DbConfig, info: &TrimInfo) -> ResolvedStart {
+    let (configured_start, parse_warning) = match config.metadata.get(TIME_START_TIMESTAMP_KEY) {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(ts) => (Some(ts), None),
+            Err(_) => (None, Some(StartOriginWarning::InvalidMetadata(raw.clone()))),
+        },
+        None => (None, None),
+    };
+
+    let Some((data_start, data_end)) = info.time_range else {
+        return ResolvedStart {
+            start: configured_start.unwrap_or(0),
+            warning: parse_warning,
+        };
+    };
+
+    match configured_start {
+        None => ResolvedStart {
+            start: data_start,
+            warning: parse_warning,
+        },
+        Some(cfg) if cfg > data_end => ResolvedStart {
+            start: data_start,
+            warning: Some(StartOriginWarning::AfterDataEnd {
+                configured: cfg,
+                data_start,
+                data_end,
+            }),
+        },
+        Some(cfg) if cfg > data_start => {
+            // When the only observed start is 0 (init-message sentinel), match DB::open_with
+            // by keeping a configured start strictly before `data_end` (equal is degenerate).
+            if data_start == 0 && !info.has_nonzero_data_start && cfg < data_end {
+                ResolvedStart {
+                    start: cfg,
+                    warning: None,
+                }
+            } else {
+                ResolvedStart {
+                    start: data_start,
+                    warning: Some(StartOriginWarning::AfterDataStart {
+                        configured: cfg,
+                        data_start,
+                    }),
+                }
+            }
+        }
+        Some(cfg) if cfg < WALL_CLOCK_UNIX_MICROS && data_start >= WALL_CLOCK_UNIX_MICROS => {
+            ResolvedStart {
+                start: data_start,
+                warning: Some(StartOriginWarning::ClockDomainMismatch {
+                    configured: cfg,
+                    data_start,
+                }),
+            }
+        }
+        Some(0)
+            if data_start > 0
+                && (!info.has_zero_component_start || info.has_nonzero_component_start) =>
+        {
+            ResolvedStart {
+                start: data_start,
+                warning: Some(StartOriginWarning::ZeroSentinel { data_start }),
+            }
+        }
+        Some(cfg) => ResolvedStart {
+            start: cfg,
+            warning: None,
+        },
+    }
+}
+
+fn ensure_output_outside_source(db_path: &Path, output: &Path) -> Result<(), Error> {
+    let canonical_db = fs::canonicalize(db_path)?;
+    // Walk up until an existing ancestor so we can canonicalize before creating output dirs.
+    let existing_ancestor = output
+        .ancestors()
+        .find(|p| !p.as_os_str().is_empty() && p.exists())
+        .or_else(|| output.is_relative().then_some(Path::new(".")));
+    if let Some(ancestor) = existing_ancestor {
+        let canonical_ancestor = fs::canonicalize(ancestor)?;
+        if canonical_ancestor.starts_with(&canonical_db) {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Output directory cannot be inside the source database: {}",
+                    output.display()
+                ),
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn read_index_range_and_start_ts(index_path: &Path) -> Result<Option<(i64, i64, i64)>, io::Error> {
+    if !index_path.exists() {
+        return Ok(None);
+    }
+
+    let mut file = File::open(index_path)?;
+    let mut header = [0u8; HEADER_SIZE];
+    let bytes_read = file.read(&mut header)?;
+    if bytes_read < HEADER_SIZE {
+        return Ok(None);
+    }
+
+    let committed_len = u64::from_le_bytes(header[0..8].try_into().unwrap()) as usize;
+    let committed_len = committed_len.max(HEADER_SIZE);
+    let data_len = committed_len.saturating_sub(HEADER_SIZE);
+    if data_len < 8 {
+        return Ok(None);
+    }
+
+    let header_start_ts = i64::from_le_bytes(header[16..24].try_into().unwrap());
+    let num_timestamps = data_len / 8;
+
+    let mut first_ts_bytes = [0u8; 8];
+    file.read_exact(&mut first_ts_bytes)?;
+    let first_ts = i64::from_le_bytes(first_ts_bytes);
+
+    if num_timestamps == 1 {
+        return Ok(Some((header_start_ts, first_ts, first_ts)));
+    }
+
+    file.seek(SeekFrom::Start(
+        (HEADER_SIZE + (num_timestamps - 1) * 8) as u64,
+    ))?;
+    let mut last_ts_bytes = [0u8; 8];
+    file.read_exact(&mut last_ts_bytes)?;
+    let last_ts = i64::from_le_bytes(last_ts_bytes);
+
+    Ok(Some((header_start_ts, first_ts, last_ts)))
 }
 
 fn analyze_database(db_path: &Path) -> Result<TrimInfo, Error> {
     let mut component_count = 0;
     let mut msg_log_count = 0;
-    let mut min_timestamp = i64::MAX;
+    let mut raw_min_timestamp = i64::MAX;
+    let mut nonzero_min_timestamp = i64::MAX;
     let mut max_timestamp = i64::MIN;
+    let mut has_zero_component_start = false;
+    let mut has_nonzero_component_start = false;
 
     for entry in fs::read_dir(db_path)? {
         let entry = entry?;
@@ -218,7 +463,10 @@ fn analyze_database(db_path: &Path) -> Result<TrimInfo, Error> {
                     msg_log_count += 1;
                     let ts_path = msg_path.join("timestamps");
                     if let Ok(Some((start, end))) = read_msg_timestamp_range(&ts_path) {
-                        min_timestamp = min_timestamp.min(start);
+                        raw_min_timestamp = raw_min_timestamp.min(start);
+                        if start != 0 {
+                            nonzero_min_timestamp = nonzero_min_timestamp.min(start);
+                        }
                         max_timestamp = max_timestamp.max(end);
                     }
                 }
@@ -231,13 +479,29 @@ fn analyze_database(db_path: &Path) -> Result<TrimInfo, Error> {
         if path.join("schema").exists() {
             component_count += 1;
             if !is_timestamp_source_component(&path)
-                && let Ok(Some((start, end))) = read_timestamp_range(&path.join("index"))
+                && let Ok(Some((header_start_ts, start, end))) =
+                    read_index_range_and_start_ts(&path.join("index"))
             {
-                min_timestamp = min_timestamp.min(start);
+                raw_min_timestamp = raw_min_timestamp.min(start);
                 max_timestamp = max_timestamp.max(end);
+                if header_start_ts.min(start) == 0 {
+                    has_zero_component_start = true;
+                } else {
+                    has_nonzero_component_start = true;
+                    nonzero_min_timestamp = nonzero_min_timestamp.min(start);
+                }
             }
         }
     }
+
+    // Match DB::open_with: ignore timestamp-0 init sentinels when non-zero starts exist.
+    let has_nonzero_data_start =
+        nonzero_min_timestamp != i64::MAX && nonzero_min_timestamp <= max_timestamp;
+    let min_timestamp = if has_nonzero_data_start {
+        nonzero_min_timestamp
+    } else {
+        raw_min_timestamp
+    };
 
     let time_range = if min_timestamp <= max_timestamp && min_timestamp != i64::MAX {
         Some((min_timestamp, max_timestamp))
@@ -249,6 +513,9 @@ fn analyze_database(db_path: &Path) -> Result<TrimInfo, Error> {
         component_count,
         msg_log_count,
         time_range,
+        has_zero_component_start,
+        has_nonzero_component_start,
+        has_nonzero_data_start,
     })
 }
 
@@ -322,8 +589,15 @@ fn print_trim_plan(
     }
 }
 
-fn do_trim(db_path: &Path, tmp_output: &Path, keep_start: i64, keep_end: i64) -> Result<(), Error> {
-    let mut trimmed_min = i64::MAX;
+fn do_trim(
+    db_path: &Path,
+    tmp_output: &Path,
+    recording_start: i64,
+    keep_start: i64,
+    keep_end: i64,
+) -> Result<(), Error> {
+    let mut trimmed_start_ts = i64::MAX;
+    let mut actual_component_first = i64::MAX;
     let mut trimmed_max = i64::MIN;
     let mut components_trimmed = 0usize;
     let mut msg_logs_trimmed = 0usize;
@@ -331,12 +605,31 @@ fn do_trim(db_path: &Path, tmp_output: &Path, keep_start: i64, keep_end: i64) ->
     for entry in fs::read_dir(db_path)? {
         let entry = entry?;
         let path = entry.path();
-
-        if !path.is_dir() {
+        if path == tmp_output {
             continue;
         }
 
-        let dir_name = path.file_name().unwrap_or_default().to_string_lossy();
+        // Follow symlinks so symlinked component, message, and asset directories
+        // are trimmed/copied just like DB::open_with reads them; fail on broken links.
+        let metadata = fs::metadata(&path)?;
+        let file_name = entry.file_name();
+
+        if metadata.is_file() {
+            if file_name == "db_state" {
+                continue;
+            }
+            copy_file_native(&path, &tmp_output.join(&file_name))?;
+            continue;
+        }
+
+        if !metadata.is_dir() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported entry in database root: {}", path.display()),
+            )));
+        }
+
+        let dir_name = file_name.to_string_lossy();
 
         if dir_name == "msgs" {
             let target_msgs = tmp_output.join("msgs");
@@ -344,21 +637,22 @@ fn do_trim(db_path: &Path, tmp_output: &Path, keep_start: i64, keep_end: i64) ->
             if let Ok(msgs_dir) = fs::read_dir(&path) {
                 for msg_entry in msgs_dir.flatten() {
                     let msg_path = msg_entry.path();
-                    if !msg_path.is_dir() {
+                    let msg_metadata = fs::metadata(&msg_path)?;
+                    if !msg_metadata.is_dir() {
+                        if msg_metadata.is_file() {
+                            copy_file_native(&msg_path, &target_msgs.join(msg_entry.file_name()))?;
+                        }
                         continue;
                     }
-                    let msg_id = msg_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let target_msg_dir = target_msgs.join(&msg_id);
+                    let target_msg_dir = target_msgs.join(msg_entry.file_name());
 
                     let (msg_min, msg_max) =
                         trim_msg_log(&msg_path, &target_msg_dir, keep_start, keep_end)?;
 
                     if msg_min <= msg_max {
-                        trimmed_min = trimmed_min.min(msg_min);
+                        if msg_min != 0 {
+                            trimmed_start_ts = trimmed_start_ts.min(msg_min);
+                        }
                         trimmed_max = trimmed_max.max(msg_max);
                         msg_logs_trimmed += 1;
                     }
@@ -368,31 +662,50 @@ fn do_trim(db_path: &Path, tmp_output: &Path, keep_start: i64, keep_end: i64) ->
             continue;
         }
 
-        if dir_name.parse::<u64>().is_err() {
+        if dir_name.parse::<u64>().is_ok() && path.join("schema").exists() {
+            let target_component = tmp_output.join(&file_name);
+            let trimmed = trim_component(&path, &target_component, keep_start, keep_end)?;
+
+            if !is_timestamp_source_component(&path) {
+                if trimmed.start_ts != 0 && trimmed.start_ts != i64::MAX {
+                    trimmed_start_ts = trimmed_start_ts.min(trimmed.start_ts);
+                }
+                if trimmed.start_ts < i64::MAX {
+                    actual_component_first = actual_component_first.min(trimmed.start_ts);
+                }
+                if let Some((_, comp_max)) = trimmed.kept_range {
+                    trimmed_max = trimmed_max.max(comp_max);
+                }
+            }
+            components_trimmed += 1;
             continue;
         }
 
-        if !path.join("schema").exists() {
-            continue;
-        }
-
-        let target_component = tmp_output.join(dir_name.as_ref());
-        let (comp_min, comp_max) = trim_component(&path, &target_component, keep_start, keep_end)?;
-
-        if comp_min <= comp_max {
-            trimmed_min = trimmed_min.min(comp_min);
-            trimmed_max = trimmed_max.max(comp_max);
-        }
-        components_trimmed += 1;
+        copy_dir_native(&path, &tmp_output.join(&file_name))?;
     }
 
     print!("Writing db_state... ");
     io::stdout().flush()?;
 
-    let effective_start = if trimmed_min != i64::MAX {
-        Some(trimmed_min)
-    } else {
+    // Mirror DB::open_with's earliest_timestamp computation so db_state agrees with reopening.
+    let effective_start = if trimmed_max == i64::MIN {
         None
+    } else {
+        let configured =
+            (keep_start == i64::MIN && recording_start != 0).then_some(recording_start);
+        let fallback = if trimmed_start_ts != i64::MAX {
+            trimmed_start_ts
+        } else {
+            trimmed_max
+        };
+        let mut candidate = configured.unwrap_or(fallback);
+        if trimmed_start_ts != i64::MAX {
+            candidate = candidate.min(trimmed_start_ts);
+        }
+        if candidate >= trimmed_max && actual_component_first != i64::MAX {
+            candidate = actual_component_first;
+        }
+        Some(candidate)
     };
     write_trimmed_db_state(db_path, tmp_output, effective_start)?;
     println!("done");
@@ -405,16 +718,18 @@ fn do_trim(db_path: &Path, tmp_output: &Path, keep_start: i64, keep_end: i64) ->
     Ok(())
 }
 
+struct TrimmedComponent {
+    start_ts: i64,
+    kept_range: Option<(i64, i64)>,
+}
+
 /// Trim a single component directory, keeping only data in [keep_start, keep_end].
-///
-/// Returns (min_kept_timestamp, max_kept_timestamp). If no data is kept,
-/// returns (i64::MAX, i64::MIN).
 fn trim_component(
     src_dir: &Path,
     dst_dir: &Path,
     keep_start: i64,
     keep_end: i64,
-) -> Result<(i64, i64), Error> {
+) -> Result<TrimmedComponent, Error> {
     fs::create_dir_all(dst_dir)?;
 
     let schema_src = src_dir.join("schema");
@@ -434,7 +749,10 @@ fn trim_component(
         write_empty_index(&dst_dir.join("index"), 0)?;
         write_empty_data(&dst_dir.join("data"), 8)?;
         sync_dir(dst_dir)?;
-        return Ok((i64::MAX, i64::MIN));
+        return Ok(TrimmedComponent {
+            start_ts: 0,
+            kept_range: None,
+        });
     }
 
     let (src_header, timestamps) = read_index_timestamps(&index_src)?;
@@ -444,7 +762,10 @@ fn trim_component(
         write_empty_index(&dst_dir.join("index"), src_header.start_ts)?;
         write_empty_data(&dst_dir.join("data"), element_size)?;
         sync_dir(dst_dir)?;
-        return Ok((i64::MAX, i64::MIN));
+        return Ok(TrimmedComponent {
+            start_ts: src_header.start_ts,
+            kept_range: None,
+        });
     }
 
     let start_idx = timestamps.partition_point(|&ts| ts < keep_start);
@@ -454,7 +775,10 @@ fn trim_component(
         write_empty_index(&dst_dir.join("index"), src_header.start_ts)?;
         write_empty_data(&dst_dir.join("data"), element_size)?;
         sync_dir(dst_dir)?;
-        return Ok((i64::MAX, i64::MIN));
+        return Ok(TrimmedComponent {
+            start_ts: src_header.start_ts,
+            kept_range: None,
+        });
     }
 
     let kept_timestamps = &timestamps[start_idx..end_idx];
@@ -473,7 +797,10 @@ fn trim_component(
     )?;
 
     sync_dir(dst_dir)?;
-    Ok((min_kept, max_kept))
+    Ok(TrimmedComponent {
+        start_ts: new_start_ts,
+        kept_range: Some((min_kept, max_kept)),
+    })
 }
 
 /// Trim a single message log directory, keeping only messages in [keep_start, keep_end].
@@ -1315,5 +1642,704 @@ mod tests {
             read_index_file(&output_path.join(comp_id.to_string()).join("index"));
 
         assert_eq!(timestamps, Vec::<i64>::new());
+    }
+
+    fn populate_auxiliary_entries(db_path: &Path) {
+        fs::create_dir_all(db_path.join("assets/videos")).unwrap();
+        fs::create_dir_all(db_path.join("assets/schematics")).unwrap();
+        fs::write(db_path.join("assets/videos/flight.mp4"), b"fake-mp4-bytes").unwrap();
+        fs::write(
+            db_path.join("assets/schematics/main.kdl"),
+            b"window {\n    viewport\n}\n",
+        )
+        .unwrap();
+        fs::write(db_path.join("assets/.elodin-ingested"), b"{}\n").unwrap();
+
+        fs::create_dir_all(db_path.join("simulation_source")).unwrap();
+        fs::write(db_path.join("simulation_source/sim.py"), b"print('hi')\n").unwrap();
+
+        fs::create_dir_all(db_path.join("follow_messages")).unwrap();
+        fs::write(db_path.join("follow_messages/log.bin"), b"\x01\x02\x03").unwrap();
+
+        // Entity metadata-only numeric directory (no schema file).
+        let entity_id = ComponentId::new("drone");
+        let entity_dir = db_path.join(entity_id.to_string());
+        fs::create_dir_all(&entity_dir).unwrap();
+        let entity_meta = ComponentMetadata {
+            component_id: entity_id,
+            name: "drone".to_string(),
+            metadata: HashMap::new(),
+        };
+        entity_meta.write(entity_dir.join("metadata")).unwrap();
+
+        fs::write(db_path.join("custom_marker.txt"), b"keep-me").unwrap();
+    }
+
+    fn assert_auxiliary_entries_preserved(db_path: &Path) {
+        assert_eq!(
+            fs::read(db_path.join("assets/videos/flight.mp4")).unwrap(),
+            b"fake-mp4-bytes"
+        );
+        assert_eq!(
+            fs::read(db_path.join("assets/schematics/main.kdl")).unwrap(),
+            b"window {\n    viewport\n}\n"
+        );
+        assert_eq!(
+            fs::read(db_path.join("assets/.elodin-ingested")).unwrap(),
+            b"{}\n"
+        );
+        assert_eq!(
+            fs::read(db_path.join("simulation_source/sim.py")).unwrap(),
+            b"print('hi')\n"
+        );
+        assert_eq!(
+            fs::read(db_path.join("follow_messages/log.bin")).unwrap(),
+            b"\x01\x02\x03"
+        );
+        let entity_id = ComponentId::new("drone");
+        let entity_meta =
+            ComponentMetadata::read(db_path.join(entity_id.to_string()).join("metadata")).unwrap();
+        assert_eq!(entity_meta.name, "drone");
+        assert_eq!(
+            fs::read(db_path.join("custom_marker.txt")).unwrap(),
+            b"keep-me"
+        );
+    }
+
+    #[test]
+    fn test_trim_from_start_zero_is_noop_when_configured_start_after_earliest_sample() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("db");
+        let output_path = temp.path().join("trimmed");
+
+        let data_start = 500_000_000i64;
+        let samples = [
+            data_start,
+            data_start + 100_000_000,
+            data_start + 200_000_000,
+            data_start + 387_800_000,
+        ];
+        create_test_db(&db_path, &[("sensor.data", data_start, &samples)]).unwrap();
+
+        // Simulate inconsistent db_state where time.start_timestamp is 200s later than earliest data.
+        let mut config = DbConfig::read(db_path.join("db_state")).unwrap();
+        config.set_time_start_timestamp_micros(data_start + 200_000_000);
+        config.write(db_path.join("db_state")).unwrap();
+
+        let opened_before = crate::DB::open(db_path.clone()).unwrap();
+        assert_eq!(opened_before.earliest_timestamp.latest().0, data_start);
+        drop(opened_before);
+
+        run(
+            db_path,
+            Some(0),
+            None,
+            Some(output_path.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let comp_id = ComponentId::new("sensor.data");
+        let (start_ts, timestamps) =
+            read_index_file(&output_path.join(comp_id.to_string()).join("index"));
+        assert_eq!(timestamps, samples);
+        assert_eq!(start_ts, data_start);
+
+        let trimmed_config = DbConfig::read(output_path.join("db_state")).unwrap();
+        assert_eq!(
+            trimmed_config.time_start_timestamp_micros(),
+            Some(data_start)
+        );
+
+        let opened_after = crate::DB::open(output_path).unwrap();
+        assert_eq!(opened_after.earliest_timestamp.latest().0, data_start);
+        assert_eq!(
+            opened_after.last_updated.latest().0,
+            data_start + 387_800_000
+        );
+    }
+
+    #[test]
+    fn test_trim_anchors_to_earliest_sample_when_configured_start_later() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("db");
+        let output_path = temp.path().join("trimmed");
+
+        let data_start = 500_000_000i64;
+        let samples = [
+            data_start,
+            data_start + 30_000_000,
+            data_start + 60_000_000,
+            data_start + 120_000_000,
+            data_start + 300_000_000,
+        ];
+        create_test_db(&db_path, &[("sensor.data", data_start, &samples)]).unwrap();
+
+        let mut config = DbConfig::read(db_path.join("db_state")).unwrap();
+        config.set_time_start_timestamp_micros(data_start + 200_000_000);
+        config.write(db_path.join("db_state")).unwrap();
+
+        run(
+            db_path,
+            Some(60_000_000),
+            None,
+            Some(output_path.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let comp_id = ComponentId::new("sensor.data");
+        let (_start_ts, timestamps) =
+            read_index_file(&output_path.join(comp_id.to_string()).join("index"));
+        assert_eq!(
+            timestamps,
+            vec![
+                data_start + 60_000_000,
+                data_start + 120_000_000,
+                data_start + 300_000_000,
+            ]
+        );
+
+        let trimmed_config = DbConfig::read(output_path.join("db_state")).unwrap();
+        assert_eq!(
+            trimmed_config.time_start_timestamp_micros(),
+            Some(data_start + 60_000_000)
+        );
+    }
+
+    #[test]
+    fn test_trim_configured_start_after_all_data_uses_earliest_sample() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("db");
+        let output_path = temp.path().join("trimmed");
+
+        let samples = [100_000_000, 200_000_000, 300_000_000, 400_000_000];
+        create_test_db(&db_path, &[("sensor.data", 100_000_000, &samples)]).unwrap();
+
+        // Wall-clock time.start_timestamp on monotonic data.
+        let mut config = DbConfig::read(db_path.join("db_state")).unwrap();
+        config.set_time_start_timestamp_micros(1_700_000_000_000_000);
+        config.write(db_path.join("db_state")).unwrap();
+
+        run(
+            db_path,
+            Some(100_000_000),
+            Some(100_000_000),
+            Some(output_path.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let comp_id = ComponentId::new("sensor.data");
+        let (_start_ts, timestamps) =
+            read_index_file(&output_path.join(comp_id.to_string()).join("index"));
+        assert_eq!(timestamps, vec![200_000_000, 300_000_000]);
+    }
+
+    #[test]
+    fn test_resolve_recording_start_warnings() {
+        let make_config = |raw: Option<&str>| {
+            let mut config = DbConfig::default();
+            if let Some(val) = raw {
+                config
+                    .metadata
+                    .insert(TIME_START_TIMESTAMP_KEY.to_string(), val.to_string());
+            }
+            config
+        };
+
+        let info = TrimInfo {
+            component_count: 1,
+            msg_log_count: 0,
+            time_range: Some((500_000_000, 887_800_000)),
+            has_zero_component_start: false,
+            has_nonzero_component_start: true,
+            has_nonzero_data_start: true,
+        };
+
+        let res = resolve_recording_start(&make_config(Some("700000000")), &info);
+        assert_eq!(res.start, 500_000_000);
+        assert_eq!(
+            res.warning,
+            Some(StartOriginWarning::AfterDataStart {
+                configured: 700_000_000,
+                data_start: 500_000_000,
+            })
+        );
+
+        let res = resolve_recording_start(&make_config(Some("1700000000000000")), &info);
+        assert_eq!(res.start, 500_000_000);
+        assert_eq!(
+            res.warning,
+            Some(StartOriginWarning::AfterDataEnd {
+                configured: 1_700_000_000_000_000,
+                data_start: 500_000_000,
+                data_end: 887_800_000,
+            })
+        );
+
+        let res = resolve_recording_start(&make_config(Some("0")), &info);
+        assert_eq!(res.start, 500_000_000);
+        assert_eq!(
+            res.warning,
+            Some(StartOriginWarning::ZeroSentinel {
+                data_start: 500_000_000,
+            })
+        );
+
+        let res = resolve_recording_start(&make_config(Some("not-a-timestamp")), &info);
+        assert_eq!(res.start, 500_000_000);
+        assert_eq!(
+            res.warning,
+            Some(StartOriginWarning::InvalidMetadata(
+                "not-a-timestamp".to_string()
+            ))
+        );
+
+        let wall_clock_info = TrimInfo {
+            component_count: 1,
+            msg_log_count: 0,
+            time_range: Some((1_700_000_000_000_000, 1_700_000_300_000_000)),
+            has_zero_component_start: false,
+            has_nonzero_component_start: true,
+            has_nonzero_data_start: true,
+        };
+        let res = resolve_recording_start(&make_config(Some("10000000")), &wall_clock_info);
+        assert_eq!(res.start, 1_700_000_000_000_000);
+        assert_eq!(
+            res.warning,
+            Some(StartOriginWarning::ClockDomainMismatch {
+                configured: 10_000_000,
+                data_start: 1_700_000_000_000_000,
+            })
+        );
+
+        // Mixed zero + non-zero component starts still treat configured 0 as a sentinel,
+        // matching DB::open_with.
+        let mixed_info = TrimInfo {
+            component_count: 2,
+            msg_log_count: 0,
+            time_range: Some((500_000_000, 887_800_000)),
+            has_zero_component_start: true,
+            has_nonzero_component_start: true,
+            has_nonzero_data_start: true,
+        };
+        let res = resolve_recording_start(&make_config(Some("0")), &mixed_info);
+        assert_eq!(res.start, 500_000_000);
+        assert_eq!(
+            res.warning,
+            Some(StartOriginWarning::ZeroSentinel {
+                data_start: 500_000_000,
+            })
+        );
+
+        // Legitimate pre-roll and exact match produce no warnings.
+        let res = resolve_recording_start(&make_config(Some("499000000")), &info);
+        assert_eq!(res.start, 499_000_000);
+        assert_eq!(res.warning, None);
+
+        let res = resolve_recording_start(&make_config(Some("500000000")), &info);
+        assert_eq!(res.start, 500_000_000);
+        assert_eq!(res.warning, None);
+
+        // Pre-1970 negative timestamps (e.g. historical replays) work without warning.
+        let negative_info = TrimInfo {
+            component_count: 1,
+            msg_log_count: 0,
+            time_range: Some((-14_000_000_000_000, -13_999_000_000_000)),
+            has_zero_component_start: false,
+            has_nonzero_component_start: true,
+            has_nonzero_data_start: true,
+        };
+        let res = resolve_recording_start(&make_config(Some("-14000000000000")), &negative_info);
+        assert_eq!(res.start, -14_000_000_000_000);
+        assert_eq!(res.warning, None);
+    }
+
+    #[test]
+    fn test_trim_in_place_preserves_assets_and_auxiliary_entries() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("telemetry");
+
+        create_test_db(
+            &db_path,
+            &[(
+                "rocket.velocity",
+                0,
+                &[1_000_000, 2_000_000, 3_000_000, 4_000_000],
+            )],
+        )
+        .unwrap();
+        populate_auxiliary_entries(&db_path);
+
+        run(db_path.clone(), Some(2_000_000), None, None, false, true).unwrap();
+
+        let comp_id = ComponentId::new("rocket.velocity");
+        let (_start_ts, timestamps) =
+            read_index_file(&db_path.join(comp_id.to_string()).join("index"));
+        assert_eq!(timestamps, vec![2_000_000, 3_000_000, 4_000_000]);
+        assert_auxiliary_entries_preserved(&db_path);
+    }
+
+    #[test]
+    fn test_trim_output_preserves_assets_and_auxiliary_entries() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("telemetry");
+        let output_path = temp.path().join("trimmed");
+
+        create_test_db(
+            &db_path,
+            &[(
+                "rocket.velocity",
+                0,
+                &[1_000_000, 2_000_000, 3_000_000, 4_000_000],
+            )],
+        )
+        .unwrap();
+        populate_auxiliary_entries(&db_path);
+
+        run(
+            db_path.clone(),
+            Some(2_000_000),
+            None,
+            Some(output_path.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let comp_id = ComponentId::new("rocket.velocity");
+        let (_start_ts, timestamps) =
+            read_index_file(&output_path.join(comp_id.to_string()).join("index"));
+        assert_eq!(timestamps, vec![2_000_000, 3_000_000, 4_000_000]);
+        assert_auxiliary_entries_preserved(&output_path);
+        assert_auxiliary_entries_preserved(&db_path);
+    }
+
+    #[test]
+    fn test_trim_rejects_output_inside_source_db() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("telemetry");
+        let nested_output = db_path.join("nested").join("trimmed");
+
+        create_test_db(&db_path, &[("sensor.data", 0, &[1_000_000, 2_000_000])]).unwrap();
+
+        let result = run(
+            db_path.clone(),
+            Some(0),
+            None,
+            Some(nested_output),
+            false,
+            true,
+        );
+        assert!(result.is_err());
+        assert!(!db_path.join("nested").exists());
+    }
+
+    #[test]
+    fn test_trim_rejects_negative_amounts() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("telemetry");
+        create_test_db(&db_path, &[("sensor.data", 0, &[1_000_000, 2_000_000])]).unwrap();
+
+        assert!(run(db_path.clone(), Some(-1), None, None, false, true).is_err());
+        assert!(run(db_path, None, Some(-1), None, false, true).is_err());
+    }
+
+    #[test]
+    fn test_trim_ignores_zero_init_sentinel_for_origin() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("telemetry");
+        let trimmed_start = temp.path().join("trimmed_start");
+        let trimmed_end = temp.path().join("trimmed_end");
+
+        let base = 1_700_000_000_000_000i64;
+        let samples = [
+            base,
+            base + 60_000_000,
+            base + 120_000_000,
+            base + 180_000_000,
+        ];
+        create_test_db_with_msgs(
+            &db_path,
+            &[("sensor.imu", base, &samples), ("init.sentinel", 0, &[0])],
+            &[("7", &[0], &[b"init"])],
+        )
+        .unwrap();
+
+        let mut config = DbConfig::read(db_path.join("db_state")).unwrap();
+        config.set_time_start_timestamp_micros(base);
+        config.write(db_path.join("db_state")).unwrap();
+
+        let info = analyze_database(&db_path).unwrap();
+        assert_eq!(info.time_range, Some((base, base + 180_000_000)));
+        let resolved = resolve_recording_start(&config, &info);
+        assert_eq!(resolved.start, base);
+        assert_eq!(resolved.warning, None);
+
+        // Trimming 60s from start must anchor to `base`, not the timestamp-0 init sentinel.
+        run(
+            db_path.clone(),
+            Some(60_000_000),
+            None,
+            Some(trimmed_start.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let imu_id = ComponentId::new("sensor.imu");
+        let (_start_ts, timestamps) =
+            read_index_file(&trimmed_start.join(imu_id.to_string()).join("index"));
+        assert_eq!(
+            timestamps,
+            vec![base + 60_000_000, base + 120_000_000, base + 180_000_000]
+        );
+
+        // Trimming from end alone must not overwrite db_state time.start_timestamp with 0.
+        run(
+            db_path.clone(),
+            None,
+            Some(60_000_000),
+            Some(trimmed_end.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let end_config = DbConfig::read(trimmed_end.join("db_state")).unwrap();
+        assert_eq!(end_config.time_start_timestamp_micros(), Some(base));
+
+        // --from-start 0 must keep every sample, including timestamp-0 init data.
+        let trimmed_zero = temp.path().join("trimmed_zero");
+        run(
+            db_path,
+            Some(0),
+            None,
+            Some(trimmed_zero.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let init_id = ComponentId::new("init.sentinel");
+        let (_init_start, init_ts) =
+            read_index_file(&trimmed_zero.join(init_id.to_string()).join("index"));
+        assert_eq!(init_ts, vec![0]);
+        let msg_ts = read_msg_timestamps(&trimmed_zero.join("msgs/7/timestamps")).unwrap();
+        assert_eq!(msg_ts, vec![0]);
+        let (_imu_start, imu_ts) =
+            read_index_file(&trimmed_zero.join(imu_id.to_string()).join("index"));
+        assert_eq!(imu_ts, samples);
+    }
+
+    #[test]
+    fn test_trim_zero_based_recording_with_start_at_data_end() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("telemetry");
+        let output_path = temp.path().join("trimmed");
+
+        let samples = [0, 1_000_000, 2_000_000, 3_000_000];
+        create_test_db(&db_path, &[("sim.pos", 0, &samples)]).unwrap();
+
+        // Degenerate db_state where time.start_timestamp equals the last sample.
+        let mut config = DbConfig::read(db_path.join("db_state")).unwrap();
+        config.set_time_start_timestamp_micros(3_000_000);
+        config.write(db_path.join("db_state")).unwrap();
+
+        let info = analyze_database(&db_path).unwrap();
+        let resolved = resolve_recording_start(&config, &info);
+        assert_eq!(resolved.start, 0);
+        assert_eq!(
+            resolved.warning,
+            Some(StartOriginWarning::AfterDataStart {
+                configured: 3_000_000,
+                data_start: 0,
+            })
+        );
+
+        run(
+            db_path,
+            Some(1_000_000),
+            None,
+            Some(output_path.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let comp_id = ComponentId::new("sim.pos");
+        let (_start_ts, timestamps) =
+            read_index_file(&output_path.join(comp_id.to_string()).join("index"));
+        assert_eq!(timestamps, vec![1_000_000, 2_000_000, 3_000_000]);
+    }
+
+    #[test]
+    fn test_trim_from_start_zero_preserves_configured_origin_with_leading_zero_sample() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("telemetry");
+        let output_path = temp.path().join("trimmed");
+
+        let samples = [0, 500_000_000, 700_000_000, 887_800_000];
+        create_test_db(&db_path, &[("sensor.data", 0, &samples)]).unwrap();
+
+        let mut config = DbConfig::read(db_path.join("db_state")).unwrap();
+        config.set_time_start_timestamp_micros(500_000_000);
+        config.write(db_path.join("db_state")).unwrap();
+
+        run(
+            db_path.clone(),
+            Some(0),
+            None,
+            Some(output_path.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let comp_id = ComponentId::new("sensor.data");
+        let (_start_ts, timestamps) =
+            read_index_file(&output_path.join(comp_id.to_string()).join("index"));
+        assert_eq!(timestamps, samples);
+
+        let trimmed_config = DbConfig::read(output_path.join("db_state")).unwrap();
+        assert_eq!(
+            trimmed_config.time_start_timestamp_micros(),
+            Some(500_000_000)
+        );
+
+        let opened = crate::DB::open(output_path).unwrap();
+        assert_eq!(opened.earliest_timestamp.latest().0, 500_000_000);
+        drop(opened);
+
+        // End-trimming so the last kept sample equals the configured origin leaves
+        // a degenerate range for DB::open_with; db_state must match the recovered start (0).
+        let collapsed_end = temp.path().join("collapsed_end");
+        run(
+            db_path,
+            None,
+            Some(387_800_000),
+            Some(collapsed_end.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let collapsed_config = DbConfig::read(collapsed_end.join("db_state")).unwrap();
+        assert_eq!(collapsed_config.time_start_timestamp_micros(), Some(0));
+        let opened_collapsed = crate::DB::open(collapsed_end).unwrap();
+        assert_eq!(opened_collapsed.earliest_timestamp.latest().0, 0);
+    }
+
+    #[test]
+    fn test_trim_single_kept_sample_with_zero_msg_keeps_component_origin() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("telemetry");
+        let output_path = temp.path().join("trimmed");
+
+        let base = 500_000_000i64;
+        create_test_db_with_msgs(
+            &db_path,
+            &[("sensor.imu", base, &[base, base + 60_000_000])],
+            &[("7", &[0], &[b"init"])],
+        )
+        .unwrap();
+
+        let mut config = DbConfig::read(db_path.join("db_state")).unwrap();
+        config.set_time_start_timestamp_micros(base);
+        config.write(db_path.join("db_state")).unwrap();
+
+        // Trimming to a single non-zero component sample alongside a kept timestamp-0 message
+        // must keep `base` in db_state, matching DB::open_with.
+        run(
+            db_path,
+            None,
+            Some(60_000_000),
+            Some(output_path.clone()),
+            false,
+            true,
+        )
+        .unwrap();
+
+        let trimmed_config = DbConfig::read(output_path.join("db_state")).unwrap();
+        assert_eq!(trimmed_config.time_start_timestamp_micros(), Some(base));
+        let opened = crate::DB::open(output_path).unwrap();
+        assert_eq!(opened.earliest_timestamp.latest().0, base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_trim_preserves_symlinked_component_and_assets_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("telemetry");
+        let external_comp = temp.path().join("external_comp");
+        let external_assets = temp.path().join("external_assets");
+
+        create_test_db(
+            &db_path,
+            &[("sensor.local", 0, &[1_000_000, 2_000_000, 3_000_000])],
+        )
+        .unwrap();
+
+        // Create a real component dir outside the DB and symlink it in by numeric ID.
+        let linked_id = ComponentId::new("sensor.linked");
+        fs::create_dir_all(&external_comp).unwrap();
+        let meta = ComponentMetadata {
+            component_id: linked_id,
+            name: "sensor.linked".to_string(),
+            metadata: HashMap::new(),
+        };
+        meta.write(external_comp.join("metadata")).unwrap();
+        fs::write(external_comp.join("schema"), [10u8, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        create_index_file(
+            &external_comp.join("index"),
+            0,
+            &[1_000_000, 2_000_000, 3_000_000],
+        );
+        create_data_file(&external_comp.join("data"), 8, 3);
+        symlink(&external_comp, db_path.join(linked_id.to_string())).unwrap();
+
+        fs::create_dir_all(external_assets.join("videos")).unwrap();
+        fs::write(external_assets.join("videos/cam.mp4"), b"mp4-data").unwrap();
+        symlink(&external_assets, db_path.join("assets")).unwrap();
+
+        run(db_path.clone(), Some(2_000_000), None, None, false, true).unwrap();
+
+        let (_start_ts, linked_ts) =
+            read_index_file(&db_path.join(linked_id.to_string()).join("index"));
+        assert_eq!(linked_ts, vec![2_000_000, 3_000_000]);
+        assert_eq!(
+            fs::read(db_path.join("assets/videos/cam.mp4")).unwrap(),
+            b"mp4-data"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_trim_rejects_broken_symlink_in_db_root() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("telemetry");
+        create_test_db(&db_path, &[("sensor.data", 0, &[1_000_000, 2_000_000])]).unwrap();
+
+        let broken_id = ComponentId::new("sensor.broken");
+        symlink(
+            temp.path().join("does-not-exist"),
+            db_path.join(broken_id.to_string()),
+        )
+        .unwrap();
+
+        assert!(run(db_path.clone(), Some(0), None, None, false, true).is_err());
+        // Source database must remain intact on failure.
+        let comp_id = ComponentId::new("sensor.data");
+        let (_start_ts, timestamps) =
+            read_index_file(&db_path.join(comp_id.to_string()).join("index"));
+        assert_eq!(timestamps, vec![1_000_000, 2_000_000]);
     }
 }

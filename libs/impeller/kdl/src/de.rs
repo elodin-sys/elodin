@@ -481,7 +481,6 @@ fn parse_schematic_elem(node: &KdlNode, src: &str) -> Result<SchematicElem, KdlS
         "line_3d" => Ok(SchematicElem::Line3d(parse_line_3d(node, src)?)),
         "point_trails" => Ok(SchematicElem::PointTrails(parse_point_trails(node, src)?)),
         "vector_arrow" => Ok(SchematicElem::VectorArrow(parse_vector_arrow(node, src)?)),
-        "world_mesh" => Ok(SchematicElem::WorldMesh(parse_world_mesh(node, src)?)),
         "coordinate" => Ok(SchematicElem::Coordinate(parse_coordinate(node, src)?)),
         _ => Err(KdlSchematicError::UnknownNode {
             node_type: node.name().to_string(),
@@ -872,57 +871,6 @@ fn parse_coordinate(node: &KdlNode, src: &str) -> Result<CoordinateConfig, KdlSc
     })
 }
 
-fn parse_world_mesh(node: &KdlNode, src: &str) -> Result<WorldMesh, KdlSchematicError> {
-    let region = node
-        .entries()
-        .iter()
-        .find(|e| e.name().is_none())
-        .and_then(|e| e.value().as_string())
-        .or_else(|| node.get("region").and_then(|v| v.as_string()))
-        .ok_or_else(|| KdlSchematicError::MissingProperty {
-            property: "region".to_string(),
-            node: "world_mesh".to_string(),
-            src: src.to_string(),
-            span: node.span(),
-        })?
-        .to_string();
-
-    let lod_count = node
-        .get("lod_count")
-        .and_then(|v| v.as_integer())
-        .map(|v| {
-            u32::try_from(v).map_err(|_| KdlSchematicError::InvalidValue {
-                property: "lod_count".to_string(),
-                node: "world_mesh".to_string(),
-                expected: format!("an integer between 0 and {}", u32::MAX),
-                src: src.to_string(),
-                span: node.span(),
-            })
-        })
-        .transpose()?;
-
-    let translate = parse_tuple3::<f64>(node, "translate");
-
-    let frame = node
-        .get("frame")
-        .and_then(|v| v.as_string())
-        .and_then(|s| GeoFrame::from_str(s).ok());
-
-    let visible = node
-        .get("visible")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-
-    Ok(WorldMesh {
-        region,
-        lod_count,
-        translate,
-        frame,
-        visible,
-        node_id: NodeId::default(),
-    })
-}
-
 fn parse_name(node: &KdlNode) -> Option<String> {
     node.get("name")
         .and_then(|v| v.as_string())
@@ -1004,8 +952,7 @@ fn parse_panel(node: &KdlNode, kdl_src: &str) -> Result<Panel, KdlSchematicError
         "hierarchy" => Ok(Panel::Hierarchy),
         "schematic_tree" => Ok(Panel::SchematicTree(parse_name(node))),
         "data_overview" => Ok(Panel::DataOverview(parse_name(node))),
-        "video_stream" => parse_video_stream(node),
-        "sensor_view" => parse_sensor_view(node),
+        "video_stream" | "sensor_view" => parse_video_stream(node),
         "log_stream" => parse_log_stream(node),
         _ => Err(KdlSchematicError::UnknownNode {
             node_type: node.name().to_string(),
@@ -1642,20 +1589,6 @@ fn parse_video_stream(node: &KdlNode) -> Result<Panel, KdlSchematicError> {
     Ok(Panel::VideoStream(VideoStream { msg_name, name }))
 }
 
-fn parse_sensor_view(node: &KdlNode) -> Result<Panel, KdlSchematicError> {
-    let msg_name = node
-        .entries()
-        .iter()
-        .find(|e| e.name().is_none())
-        .and_then(|e| e.value().as_string())
-        .unwrap_or_default()
-        .to_string();
-
-    let name = parse_name(node);
-
-    Ok(Panel::SensorView(SensorView { msg_name, name }))
-}
-
 fn parse_log_stream(node: &KdlNode) -> Result<Panel, KdlSchematicError> {
     let msg_name = node
         .entries()
@@ -1839,7 +1772,24 @@ fn parse_object_3d(node: &KdlNode, src: &str) -> Result<Object3D, KdlSchematicEr
                     })?
                     .to_string();
 
+                let interpolation = match child.get("interpolation") {
+                    None => JointInterpolation::Linear,
+                    Some(value) => match value.as_string() {
+                        Some("linear") => JointInterpolation::Linear,
+                        Some("step") => JointInterpolation::Step,
+                        _ => {
+                            return Err(KdlSchematicError::InvalidValue {
+                                property: "interpolation".into(),
+                                node: "animate".into(),
+                                expected: "linear or step".into(),
+                                src: src.to_string(),
+                                span: child.span(),
+                            });
+                        }
+                    },
+                };
                 animations.push(JointAnimation {
+                    interpolation,
                     joint_name,
                     eql_expr,
                 });
@@ -2006,6 +1956,16 @@ fn parse_thruster(node: &KdlNode, src: &str) -> Result<Thruster, KdlSchematicErr
         })
         .map(|child| parse_thruster_light(child, src))
         .transpose()?;
+    let thermal = node
+        .children()
+        .and_then(|children| {
+            children
+                .nodes()
+                .iter()
+                .find(|child| child.name().value() == "thermal")
+        })
+        .map(|child| parse_thruster_thermal(child, src))
+        .transpose()?;
 
     // Repeated `effect "path"` child nodes: stacked layers rendered from the
     // same emitter (e.g. a camera-facing halo over a streaked core).
@@ -2053,6 +2013,46 @@ fn parse_thruster(node: &KdlNode, src: &str) -> Result<Thruster, KdlSchematicErr
             .unwrap_or_else(Thruster::default_cutoff),
         scale,
         light,
+        thermal,
+    })
+}
+
+fn parse_thruster_thermal(node: &KdlNode, src: &str) -> Result<ThrusterThermal, KdlSchematicError> {
+    let numeric_prop = |name: &str| -> Result<Option<f32>, KdlSchematicError> {
+        let Some(entry) = node.entry(name) else {
+            return Ok(None);
+        };
+        entry
+            .value()
+            .as_float()
+            .or_else(|| entry.value().as_integer().map(|value| value as f64))
+            .map(|value| Some(value as f32))
+            .ok_or_else(|| KdlSchematicError::InvalidValue {
+                property: name.to_string(),
+                node: "thermal".to_string(),
+                expected: "a numeric value".to_string(),
+                src: src.to_string(),
+                span: entry.span(),
+            })
+    };
+    let temperature_c =
+        numeric_prop("temperature_c")?.ok_or_else(|| KdlSchematicError::MissingProperty {
+            property: "temperature_c".to_string(),
+            node: "thermal".to_string(),
+            src: src.to_string(),
+            span: node.span(),
+        })?;
+    ThrusterThermal::new(
+        temperature_c,
+        numeric_prop("end_temperature_c")?,
+        numeric_prop("emissivity")?.unwrap_or(1.0),
+    )
+    .map_err(|expected| KdlSchematicError::InvalidValue {
+        property: "thermal".to_string(),
+        node: "thermal".to_string(),
+        expected: expected.to_string(),
+        src: src.to_string(),
+        span: node.span(),
     })
 }
 
@@ -4009,6 +4009,40 @@ object_3d lander.world_pos {
     }
 
     #[test]
+    fn test_parse_thruster_thermal_defaults_end_temperature_and_emissivity() {
+        let schematic = parse_schematic(
+            r#"object_3d rocket.world_pos {
+                sphere radius=0.1
+                thruster position="(-0.5, 0, 0)" direction="(-1, 0, 0)" intensity="rocket.thrust" {
+                    thermal temperature_c=1800.0
+                }
+            }"#,
+        )
+        .unwrap();
+        let SchematicElem::Object3d(obj) = &schematic.elems[0] else {
+            panic!("Expected object_3d");
+        };
+        let thermal = obj.thrusters[0].thermal.expect("thermal profile");
+        assert_eq!(thermal.temperature_c, 1800.0);
+        assert_eq!(thermal.end_temperature_c, 1800.0);
+        assert_eq!(thermal.emissivity, 1.0);
+    }
+
+    #[test]
+    fn test_parse_thruster_thermal_rejects_invalid_values() {
+        for thermal in [
+            "thermal temperature_c=3001.0",
+            "thermal temperature_c=100.0 end_temperature_c=-101.0",
+            "thermal temperature_c=100.0 emissivity=1.01",
+        ] {
+            let kdl = format!(
+                "object_3d rocket.world_pos {{ sphere radius=0.1; thruster position=\"(-0.5, 0, 0)\" direction=\"(-1, 0, 0)\" intensity=\"rocket.thrust\" {{ {thermal}; }} }}"
+            );
+            assert!(parse_schematic(&kdl).is_err(), "accepted {thermal}");
+        }
+    }
+
+    #[test]
     fn test_parse_viewport_with_frame() {
         let kdl =
             r#"viewport name="main" frame="NED" pos="(0,0,0,0, 8,2,4)" look_at="(0,0,0,0, 0,0,3)""#;
@@ -5223,38 +5257,6 @@ graph "value" {
         assert_eq!(color.g, Color::YALK.g);
         assert_eq!(color.b, Color::YALK.b);
         assert!((color.a - (120.0 / 255.0)).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn test_parse_world_mesh_lod_count() {
-        let kdl = r#"world_mesh "death_valley" lod_count=7"#;
-        let schematic = parse_schematic(kdl).unwrap();
-
-        let SchematicElem::WorldMesh(world_mesh) = &schematic.elems[0] else {
-            panic!("Expected world_mesh elem");
-        };
-        assert_eq!(world_mesh.region, "death_valley");
-        assert_eq!(world_mesh.lod_count, Some(7));
-    }
-
-    #[test]
-    fn test_parse_world_mesh_rejects_negative_lod_count() {
-        let kdl = r#"world_mesh "globe" lod_count=-1"#;
-        let err = parse_schematic(kdl).unwrap_err();
-        assert!(matches!(
-            err,
-            KdlSchematicError::InvalidValue { ref property, .. } if property == "lod_count"
-        ));
-    }
-
-    #[test]
-    fn test_parse_world_mesh_rejects_overflowing_lod_count() {
-        let kdl = r#"world_mesh "globe" lod_count=4294967296"#;
-        let err = parse_schematic(kdl).unwrap_err();
-        assert!(matches!(
-            err,
-            KdlSchematicError::InvalidValue { ref property, .. } if property == "lod_count"
-        ));
     }
 
     #[test]

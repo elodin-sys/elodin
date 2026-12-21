@@ -538,13 +538,16 @@ A pointer-ABI function copies nothing to the stack for a constant array:
   data, and downstream ops get an SSA pointer to them via `declare_data_in_func`. A
   vehicle model carries thousands of these, which would otherwise be copied on every
   call.
-- **Hex blobs over 1 MB** (`DenseExternal`) never enter the JIT arena. The parser hands
-  the decoded bytes to the constant cache ([`src/const_cache.rs`](src/const_cache.rs)),
-  which stores them under their BLAKE3 hash in `~/.cache/elodin/const-cache` (or
-  `ELODIN_CACHE_DIR`) and memory-maps the file; the JIT imports the mapping as a data
-  symbol. A single 8D aerospace lookup table can reach hundreds of megabytes, more than
-  any thread stack. The cache saves memory, not time: the blob is decoded on every
-  compile to compute its hash.
+- **Hex blobs over 1 MB** (`DenseExternal`) never enter the JIT arena. The parser
+  streams them in 64 KB chunks into the constant cache
+  ([`src/const_cache.rs`](src/const_cache.rs)), which stores them under their BLAKE3
+  hash in `~/.cache/elodin/const-cache` (or `ELODIN_CACHE_DIR`) and memory-maps the
+  file; the JIT imports the mapping as a data symbol. A single 8D aerospace lookup
+  table can reach hundreds of megabytes, more than any thread stack. When
+  `ELODIN_LOWER_CACHE` is active, the cached StableHLO replaces `> 1 MB` hex literals
+  with `dense<"elodin-const:<blake3>:<byte_len>">` references so repeat launches mmap
+  the cached binary directly without reading or decoding multi-gigabyte hex text
+  (`ELODIN_CRANELIFT_DEBUG_DIR` bypasses this to keep debug dumps standalone).
 
 Scalar and splat constants are written into a slot, inline up to 128 lanes and through
 a broadcast kernel above.
@@ -697,9 +700,11 @@ Each LAPACK handler follows the same pattern:
 4. **Emit** a call to the registered host function symbol
 5. **Load** output values from the stack slot back into SSA values
 
-Cholesky, LU (`dgetrf`) and triangular solve (`dtrsm`) also take a stack of
-matrices, as `jax.vmap` emits them (`num_batch_dims = "1"`): steps 3–5 repeat
-for each matrix through the same slot.
+SVD (`dgesdd`), LU (`dgetrf`), triangular solve (`dtrsm`), Cholesky, QR
+(`dgeqrf`, `dorgqr`) and `dsyevd` also take a stack of matrices, as `jax.vmap`
+emits them (`num_batch_dims = "1"`): steps 3–5 repeat for each matrix through
+the same slot. In a pointer-ABI function the call lowers through this code one
+matrix at a time (`lower_mem_custom_call`).
 
 The host functions (`extern "C"`) handle:
 - Row-major (IR convention) to column-major (faer convention) conversion
@@ -913,6 +918,7 @@ that was corrupting i32 index data.
 | `ELODIN_BACKEND=cranelift` | Select the cranelift backend. It overrides the `backend=` a script passes to `World.run` or `World.build`. Cranelift is the SDK default, but a script can ask for another backend (`examples/cube-sat` asks for `jax-cpu`), so set it whenever a run must exercise this crate, and look for the `[elodin-cranelift]` compile banner. |
 | `ELODIN_CRANELIFT_DEBUG_DIR=<path>` | Enable the full debug suite — profile probes, op-category sampling, tick waveform, IR instruction reports, const-fold histogram, inliner and slot-pool traces, StableHLO MLIR dump, first-tick XLA-reference checkpoint. Every file artifact lands flat under `<path>`. Zero overhead when unset. See [`PERFORMANCE.md`](PERFORMANCE.md) for the full list of outputs and workflows. |
 | `ELODIN_CACHE_DIR=<path>` | Where constants over 1 MB are cached and memory-mapped; defaults to `~/.cache/elodin/const-cache`. |
+| `ELODIN_LOWER_CACHE` | By default `World.run` reuses the StableHLO of the previous launch while the loaded modules, the files the script opened for reading after `import elodin` (excluding self-written outputs), the environment and the input shapes are unchanged, skipping `lower`. Defaults off inside Monte Carlo (`ELODIN_MONTE_CARLO_CONTEXT`). Files read by native code and unseeded randomness are not tracked. `0` always lowers; `verify` lowers anyway and fails if the text differs. Set `ELODIN_LOWER_CACHE_IGNORE_ENV` to a comma-separated list of output-only env var names to omit from the key. |
 | `ELODIN_BENCH_DIR`, `ELODIN_BENCH_TICKS`, `ELODIN_BENCH_THRASH_MB` | Inputs of the uninstrumented `bench_checkpoint` replay; see [`PERFORMANCE.md`](PERFORMANCE.md#9-measuring-a-change-without-instrumentation). |
 
 The ignored integration tests (`checkpoint_test`, `external_mlir`) read
@@ -1001,7 +1007,7 @@ lane ([Pointer-ABI element types](#pointer-abi-element-types)).
 | stablehlo.add | yes | yes | yes (f64/i64/i32) | |
 | stablehlo.subtract | yes | yes | yes (f64/i64/i32) | |
 | stablehlo.multiply | yes | yes | yes (f64/i64/i32) | |
-| stablehlo.divide | yes | yes | yes (f64/i64/i32/ui32) | zero-protection on integer paths |
+| stablehlo.divide | yes | yes | yes (f64/i64/i32/ui32) | integers as in XLA: `x / 0` is all ones, signed `MIN / -1` is `MIN` |
 | stablehlo.negate | yes | yes | yes (f64/i64/i32) | |
 | stablehlo.sqrt | yes | yes | yes | inline Cranelift instruction |
 | stablehlo.rsqrt | yes | yes | yes | 1/sqrt(x) |
@@ -1012,7 +1018,7 @@ lane ([Pointer-ABI element types](#pointer-abi-element-types)).
 | stablehlo.floor | yes | yes | yes | |
 | stablehlo.ceil | yes | yes | yes | |
 | stablehlo.sign | yes | yes | yes | |
-| stablehlo.remainder | yes | yes | yes (f64) | |
+| stablehlo.remainder | yes | yes | yes (f64) | integers as in XLA: `x % 0` is `x`, signed `MIN % -1` is 0 |
 | stablehlo.clamp | yes | yes | yes | ternary: min/operand/max |
 | stablehlo.round_nearest_even | yes | yes | yes | banker's rounding |
 | stablehlo.sine | yes | yes | yes | via libm |
@@ -1459,12 +1465,11 @@ every lowering.
   by `map`, `reduce_window`, and `select_and_scatter`) — is straightforward
   when a non-trivial comparator first appears.
 
-- **LAPACK `custom_call` from pointer-ABI functions.** LAPACK lowering is
-  wired on the scalar path only. In practice LAPACK buffers are always small
-  (6x6, 8x8) and stay below the pointer-ABI threshold, so this has never
-  triggered. If a future sim crosses the 64-element threshold with a LAPACK
-  call, follow the dual-path pattern already used by `dot_general` and
-  `gather`.
+- **LAPACK `custom_call` from pointer-ABI functions.** These lower lane by
+  lane through the scalar-ABI code, which loads and stores every element of the
+  stack of matrices. Calling the host functions on the operand buffers
+  directly, as `dot_general` and `gather` do, would remove those copies once a
+  simulation's LAPACK calls are large enough for them to matter.
 
 - **Convolution at scale.** `stablehlo.convolution` is implemented with full
   N-D dimension numbers, strides, padding, dilations, and feature/batch

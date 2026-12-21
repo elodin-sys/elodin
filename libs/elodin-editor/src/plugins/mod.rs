@@ -31,9 +31,10 @@ pub mod terrain_playback;
 pub mod thruster_particles;
 pub mod view_cube;
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) mod wasm_shadows;
+pub(crate) mod wasm_shaders;
 mod web_asset;
-pub(crate) mod world_mesh;
+#[cfg(target_family = "wasm")]
+pub(crate) mod web_screenshot;
 
 pub use logical_key::{LogicalKeyPlugin, LogicalKeyState};
 pub use view_cube::{ViewCubeConfig, ViewCubeEvent, ViewCubePlugin};

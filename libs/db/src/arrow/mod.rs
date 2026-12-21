@@ -9,8 +9,11 @@ use arrow::{
     datatypes::*,
 };
 use datafusion::{
-    catalog::streaming::StreamingTable, datasource::MemTable, execution::RecordBatchStream,
-    physical_plan::streaming::PartitionStream, prelude::SessionContext,
+    catalog::{SchemaProvider, TableProvider, streaming::StreamingTable},
+    datasource::MemTable,
+    execution::RecordBatchStream,
+    physical_plan::streaming::PartitionStream,
+    prelude::SessionContext,
 };
 use futures_lite::{Stream, StreamExt};
 use impeller::types::{PrimType, Timestamp};
@@ -334,8 +337,106 @@ impl Component {
     }
 }
 
+struct DbSchemaProvider {
+    db: Arc<DB>,
+}
+
+impl std::fmt::Debug for DbSchemaProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbSchemaProvider").finish_non_exhaustive()
+    }
+}
+
+impl DbSchemaProvider {
+    fn resolve_table(&self, name: &str) -> Option<Arc<dyn TableProvider>> {
+        self.db.with_state(|state| {
+            let stream_base = name.strip_suffix("_stream");
+            let mut stream_match: Option<(&Component, String)> = None;
+
+            for component in state.components.values() {
+                let Some(meta) = state.component_metadata.get(&component.component_id) else {
+                    continue;
+                };
+                let component_name = eql::sql_table_name(&meta.name);
+                if component_name == name {
+                    let mem_table = component
+                        .as_mem_table_with_element_names(&component_name, meta.element_names());
+                    return Some(Arc::new(mem_table) as Arc<dyn TableProvider>);
+                }
+                if stream_match.is_none() && stream_base == Some(component_name.as_str()) {
+                    stream_match = Some((component, component_name));
+                }
+            }
+
+            let (component, component_name) = stream_match?;
+            let stream_table = component.as_stream_table(component_name);
+            Some(Arc::new(stream_table) as Arc<dyn TableProvider>)
+        })
+    }
+}
+
+impl SchemaProvider for DbSchemaProvider {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn table_names(&self) -> Vec<String> {
+        self.db.with_state(|state| {
+            let mut names = Vec::with_capacity(state.components.len() * 2);
+            for component in state.components.values() {
+                let Some(meta) = state.component_metadata.get(&component.component_id) else {
+                    continue;
+                };
+                let component_name = eql::sql_table_name(&meta.name);
+                let stream_name = format!("{component_name}_stream");
+                names.push(component_name);
+                names.push(stream_name);
+            }
+            names
+        })
+    }
+
+    fn table<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        name: &'life1 str,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Option<Arc<dyn TableProvider>>,
+                        datafusion::error::DataFusionError,
+                    >,
+                > + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let table = self.resolve_table(name);
+        Box::pin(std::future::ready(Ok(table)))
+    }
+
+    fn table_exist(&self, name: &str) -> bool {
+        self.db.with_state(|state| {
+            let stream_base = name.strip_suffix("_stream");
+            state.components.values().any(|component| {
+                let Some(meta) = state.component_metadata.get(&component.component_id) else {
+                    return false;
+                };
+                let component_name = eql::sql_table_name(&meta.name);
+                component_name == name || stream_base == Some(component_name.as_str())
+            })
+        })
+    }
+}
+
 impl DB {
-    pub fn as_session_context(&self) -> Result<SessionContext, datafusion::error::DataFusionError> {
+    pub fn as_session_context(
+        self: &Arc<Self>,
+    ) -> Result<SessionContext, datafusion::error::DataFusionError> {
         use datafusion::prelude::*;
         let config = SessionConfig::new().set_bool("datafusion.catalog.information_schema", true);
         let ctx = SessionContext::new_with_config(config);
@@ -347,26 +448,15 @@ impl DB {
             FrequencyDomainUDF::new(),
         ));
 
-        self.with_state(|state| {
-            for component in state.components.values() {
-                let component_metadata = state
-                    .component_metadata
-                    .get(&component.component_id)
-                    .unwrap();
-                let component_name = eql::sql_table_name(&component_metadata.name);
-                let name = component_name.clone();
-                let mem_table = component.as_mem_table_with_element_names(
-                    &component_name,
-                    component_metadata.element_names(),
-                );
-                ctx.register_table(name, Arc::new(mem_table))?;
-
-                let stream_name = format!("{component_name}_stream");
-                let stream_table = component.as_stream_table(component_name);
-                ctx.register_table(stream_name, Arc::new(stream_table))?;
-            }
-            Ok::<_, datafusion::error::DataFusionError>(())
+        let catalog = ctx.catalog("datafusion").ok_or_else(|| {
+            datafusion::error::DataFusionError::Internal("default catalog missing".to_string())
         })?;
+        catalog.register_schema(
+            "public",
+            Arc::new(DbSchemaProvider {
+                db: Arc::clone(self),
+            }),
+        )?;
         Ok(ctx)
     }
     pub async fn insert_views(

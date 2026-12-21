@@ -109,7 +109,12 @@ main() {
     mkdir -p "${source}/betaflight/obj/main"
     ln -s "${firmware}" "${source}/betaflight/obj/main/betaflight_SITL.elf"
   done
-  timeout --signal=TERM --kill-after=5s 90s "${python_bin}" "${candidate_source}/init_eeprom.py"
+  local try
+  for try in 1 2 3; do
+    timeout --signal=TERM --kill-after=5s 90s "${python_bin}" "${candidate_source}/init_eeprom.py" && break
+    (( try < 3 )) || return 1
+    echo "WARN: EEPROM setup try ${try} failed; retrying"
+  done
   cp "${candidate_source}/eeprom.bin" "${work}/verified-eeprom.bin"
   sha256sum "${work}/verified-eeprom.bin" > "${output}/eeprom.sha256"
 

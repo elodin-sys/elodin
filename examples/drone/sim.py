@@ -74,7 +74,9 @@ def motor_thrust_response(
     rpm = prev_rpm + alpha * (rpm - prev_rpm)
 
     thrust = rpm**2 * thrust_constant
-    torque = rpm**2 * torque_constant * yaw_factor
+    # Mixer weights are normalized for allocation; physical reaction torque
+    # uses only rotor direction so the fitted N*m magnitude is preserved.
+    torque = rpm**2 * torque_constant * jnp.sign(yaw_factor)
     return thrust, torque, rpm
 
 
@@ -128,7 +130,7 @@ def world() -> tuple[el.World, el.EntityId]:
     )
 
     world.schematic(
-        build_schematic(drone_glb=Config.GLOBAL.drone_glb),
+        build_schematic(),
         "drone.kdl",
     )
     return world, drone
@@ -154,7 +156,14 @@ def system(only_rate_control: bool = False) -> el.System:
         non_effectors = (
             control.rate_flight_plan | control.rate_pid_state | control.rate_control | motors.output
         )
-    effectors = gravity | drag | motor_thrust_response | body_thrust | apply_body_forces
+    effectors = (
+        gravity
+        | drag
+        | motor_thrust_response
+        | motors.update_rotation
+        | body_thrust
+        | apply_body_forces
+    )
 
     INNER_RUN_COUNT = round(Config.GLOBAL.dt / Config.GLOBAL.fast_loop_time_step)
     assert INNER_RUN_COUNT == 3

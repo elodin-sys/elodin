@@ -203,15 +203,10 @@ impl PyExec {
             metrics.observe_world_run(cycle_start.elapsed());
             self.ticks += this_batch as u64;
             let commit_timestamp = self.tick_timestamp(self.ticks);
-            let vtable_gen = self.db.vtable_gen.latest();
             let commit_start = Instant::now();
             self.db.with_state(|_| {
-                self.sync.commit_world(
-                    self.exec.world(),
-                    commit_timestamp,
-                    vtable_gen,
-                    &Default::default(),
-                )
+                self.sync
+                    .commit_world(self.exec.world(), commit_timestamp, &Default::default())
             })?;
             metrics.observe_commit(commit_start.elapsed());
             metrics.cycles += 1;

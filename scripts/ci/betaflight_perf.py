@@ -16,6 +16,7 @@ from pathlib import Path
 STEPS = 120_000
 RATE_HZ = 8000
 WARMUP = 100
+FLIGHT_TRIES = 3
 PHASES = (
     "pre_step",
     "copy_db_to_world",
@@ -123,7 +124,18 @@ def write_json(path, data):
 
 
 def run_flight(args, side, attempt, index):
+    """Re-fly a flight that fails, hangs, or comes out invalid; its log stays as an artifact."""
     name = f"attempt-{attempt}-{side}-{index}"
+    for flight in range(1, FLIGHT_TRIES + 1):
+        try:
+            return fly(args, side, name if flight == 1 else f"{name}-try{flight}")
+        except (ValueError, subprocess.TimeoutExpired) as error:
+            if flight == FLIGHT_TRIES:
+                raise
+            print(f"{name}: re-flying after try {flight} failed: {error}", flush=True)
+
+
+def fly(args, side, name):
     run_dir = args.work / name
     run_dir.mkdir()
     source = getattr(args, f"{side}_source")

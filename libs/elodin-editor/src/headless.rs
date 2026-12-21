@@ -2,10 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::object_3d::create_object_3d_entity;
+use crate::plugins::thruster_particles::{ThrusterParticleDiagnostics, ThrusterParticlesPlugin};
 use crate::sensor_camera::{
-    HeadlessMode, SensorCamera, SensorCameraConfigs, SensorCameraPlugin, SensorCameraRenderMetrics,
-    SensorCamerasSpawned, SensorReadbackStatus, TEMP_MAP_SUFFIX, set_cameras_active,
-    set_readback_armed, update_auto_agc,
+    HeadlessMode, SIM_TICK_ID, SensorCamera, SensorCameraConfigs, SensorCameraPlugin,
+    SensorCameraRenderMetrics, SensorCamerasSpawned, SensorReadbackStatus, TEMP_MAP_SUFFIX,
+    set_cameras_active, set_readback_armed, update_auto_agc,
 };
 use crate::sensor_h264::SensorH264Encoder;
 use crate::{EqlContext, PositionSync, sync_pos};
@@ -47,11 +48,13 @@ use impeller_bevy::{CommandsExt, ConnectionAddr, MsgPacketTx, PacketTx};
 use impeller_kdl::FromKdl;
 use impeller_wkt::{
     CurrentTimestamp, DbConfig, DumpMetadata, GetTimeSeriesPredecessor, LastUpdated, MsgMetadata,
-    SchematicElem, SetMsgMetadata, opaque_bytes_msg_schema,
+    SchematicElem, SensorEffect, SensorPalette, SetMsgMetadata, opaque_bytes_msg_schema,
 };
 
 const SENSOR_CAMERA_CONFIG_WARMUP_CYCLES: usize = 600;
 const SENSOR_CAMERA_PRIME_CYCLES: usize = 60;
+const MAX_CADENCE_DEBT_TICKS: i64 = 30;
+const GATE_STALL_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A headless Bevy app dedicated to sensor camera rendering.
 ///
@@ -71,7 +74,6 @@ impl Plugin for HeadlessEditorPlugin {
         if std::env::var("ELODIN_TERRAIN_OFFLINE").as_deref() == Ok("1") {
             app.insert_resource(crate::plugins::terrain_playback::TerrainPlayback {
                 mode: Some(crate::plugins::terrain_playback::TerrainMode::Offline),
-                basemap: None,
             });
         }
         crate::plugins::gpu_info::install_gpu_panic_handler();
@@ -127,7 +129,6 @@ impl Plugin for HeadlessEditorPlugin {
             .add_plugins(bevy::dev_tools::infinite_grid::InfiniteGridPlugin)
             .add_plugins(bevy::pbr::wireframe::WireframePlugin::default())
             .add_plugins(bevy_mat3_material::Mat3MaterialPlugin)
-            .add_plugins(crate::plugins::world_mesh::EditorWorldMeshPlugin)
             .add_plugins(crate::rim_glow_material::RimGlowMaterialPlugin);
         app.add_plugins(crate::plugins::cesium::CesiumPlugin);
         app.add_plugins(crate::object_3d::Object3DAnimationPlugin);
@@ -138,7 +139,13 @@ impl Plugin for HeadlessEditorPlugin {
         {
             crate::register_earth_embedded_assets(app);
             crate::register_ibl_embedded_assets(app);
-            app.add_plugins(bevy_hanabi::HanabiPlugin);
+            // Recorded cameras need the complete schematic-driven thruster
+            // stack, not only bare Hanabi. This supplies effect loading,
+            // deterministic thermal twins, anchored smoke, throttle, and the
+            // playhead clock used by the interactive editor.
+            app.insert_resource(crate::ui::Paused(false));
+            app.insert_resource(crate::ui::timeline::LatestFollow(true));
+            app.add_plugins(ThrusterParticlesPlugin);
             app.add_plugins(
                 crate::plugins::cinematic_earth::earth_night_material::EarthNightMaterialPlugin,
             );
@@ -187,6 +194,7 @@ impl Plugin for HeadlessEditorPlugin {
         .init_resource::<crate::SyncedObject3d>()
         .insert_resource(crate::ui::schematic::CurrentSchematic(Default::default()))
         .init_resource::<HeadlessSchematicSkybox>()
+        .init_resource::<HeadlessSchematicLoad>()
         .init_resource::<HeadlessSkyboxRenderGate>()
         .insert_resource(crate::stream_filter::StreamFilterRate::CameraMaxFps)
         .init_resource::<crate::skybox_db_assets::DbSkyboxAssetMirror>()
@@ -385,7 +393,7 @@ fn apply_cinematic_sensor_environment(
 #[allow(clippy::too_many_arguments)]
 fn load_headless_scene(
     config: Res<DbConfig>,
-    mut pending: Local<HeadlessSchematicLoad>,
+    mut pending: ResMut<HeadlessSchematicLoad>,
     mut schematic_skybox: ResMut<HeadlessSchematicSkybox>,
     mut current_schematic: ResMut<crate::ui::schematic::CurrentSchematic>,
     mut commands: Commands,
@@ -393,7 +401,6 @@ fn load_headless_scene(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut mat3_materials: ResMut<Assets<Mat3Material>>,
-    mut world_mesh_materials: ResMut<Assets<bevy_world_mesh::prelude::WorldMeshMaterial>>,
     asset_server: Res<AssetServer>,
     connection_addr: Option<Res<ConnectionAddr>>,
     mut geo_context: ResMut<GeoContext>,
@@ -423,12 +430,6 @@ fn load_headless_scene(
         if pending.next_attempt.is_some_and(|at| Instant::now() < at) {
             return;
         }
-        // Wait for the EQL context to have component paths registered before
-        // attempting to parse object_3d expressions — otherwise the schematic
-        // loads during warm-up with an empty context and all objects silently fail.
-        if eql.0.component_parts.is_empty() {
-            return;
-        }
         let Some(key) = config.schematic_active().map(str::to_owned) else {
             // The active pointer was cleared: tear down the loaded scene so the
             // renderer doesn't keep a schematic the DB no longer designates.
@@ -449,6 +450,12 @@ fn load_headless_scene(
         {
             return;
         }
+        // Wait for the EQL context to have component paths registered before
+        // attempting to parse object_3d expressions — otherwise the schematic
+        // loads during warm-up with an empty context and all objects silently fail.
+        if eql.0.component_parts.is_empty() {
+            return;
+        }
         let Some(addr) = connection_addr.as_ref().map(|addr| addr.endpoint().clone()) else {
             return;
         };
@@ -458,6 +465,13 @@ fn load_headless_scene(
         }));
         return;
     };
+    // The active pointer or asset revision may change while the async fetch is
+    // in flight. Never apply bytes that no longer describe the requested
+    // scene; the next update will fetch (or clear) the new target.
+    if config.schematic_active() != Some(key.as_str()) || config.assets_revision() != revision {
+        pending.next_attempt = None;
+        return;
+    }
     // Unchanged bytes under the same key: the revision bump came from an
     // unrelated asset write. Adopt the new baseline without a respawn.
     if let Some(loaded) = pending.loaded.as_mut()
@@ -473,8 +487,9 @@ fn load_headless_scene(
         // Bytes fetched but unparsable: back off before retrying so permanently
         // invalid active schematic bytes don't spin a tight fetch loop each
         // frame (RFD #724). A later valid byte change still gets picked up.
-        // The previously loaded scene (if any) stays up in the meantime.
+        // The previously loaded scene (if any) stays up and keeps rendering.
         pending.next_attempt = Some(Instant::now() + Duration::from_millis(400));
+        pending.failed = Some((key, revision));
         return;
     };
     if let Err(err) =
@@ -482,6 +497,7 @@ fn load_headless_scene(
     {
         tracing::error!("{err}");
         pending.next_attempt = Some(Instant::now() + Duration::from_millis(400));
+        pending.failed = Some((key, revision));
         return;
     };
     // Parse succeeded: replace the previous scene with the new one.
@@ -505,56 +521,41 @@ fn load_headless_scene(
 
     let mut entities = Vec::new();
     for elem in &schematic.elems {
-        match elem {
-            SchematicElem::Object3d(obj) => {
-                if !obj.sensor_visible {
-                    continue;
-                }
-                let mut obj = obj.clone();
-                if obj.frame.is_none() {
-                    obj.frame = fallback_frame;
-                }
-                let expr = if obj.kernel.is_some() {
-                    eql.0.parse_str("0").unwrap_or(eql::Expr::FloatLiteral(0.0))
-                } else {
-                    let Ok(expr) = eql.0.parse_str(&obj.eql) else {
-                        tracing::warn!("Failed to parse EQL for object_3d: {}", obj.eql);
-                        continue;
-                    };
-                    expr
-                };
-                if let Ok(entity) = create_object_3d_entity(
-                    &mut commands,
-                    obj,
-                    expr,
-                    &eql.0,
-                    &mut materials,
-                    &mut meshes,
-                    &mut mat3_materials,
-                    &asset_server,
-                    &geo_context,
-                    connection_addr,
-                    // Headless render server is always DB-driven; no --kdl
-                    // local-iteration override.
-                    None,
-                ) {
-                    entities.push(entity);
-                }
-            }
-            SchematicElem::WorldMesh(world_mesh) => {
-                let mut world_mesh = world_mesh.clone();
-                if world_mesh.frame.is_none() {
-                    world_mesh.frame = fallback_frame;
-                }
-                entities.push(crate::plugins::world_mesh::spawn_world_mesh_terrain(
-                    &mut commands,
-                    &mut meshes,
-                    &mut materials,
-                    &mut world_mesh_materials,
-                    &world_mesh,
-                ));
-            }
-            _ => {}
+        let SchematicElem::Object3d(obj) = elem else {
+            continue;
+        };
+        if !obj.sensor_visible {
+            continue;
+        }
+        let mut obj = obj.clone();
+        if obj.frame.is_none() {
+            obj.frame = fallback_frame;
+        }
+        let expr = if obj.kernel.is_some() {
+            eql.0.parse_str("0").unwrap_or(eql::Expr::FloatLiteral(0.0))
+        } else {
+            let Ok(expr) = eql.0.parse_str(&obj.eql) else {
+                tracing::warn!("Failed to parse EQL for object_3d: {}", obj.eql);
+                continue;
+            };
+            expr
+        };
+        if let Ok(entity) = create_object_3d_entity(
+            &mut commands,
+            obj,
+            expr,
+            &eql.0,
+            &mut materials,
+            &mut meshes,
+            &mut mat3_materials,
+            &asset_server,
+            &geo_context,
+            connection_addr,
+            // Headless render server is always DB-driven; no --kdl
+            // local-iteration override.
+            None,
+        ) {
+            entities.push(entity);
         }
     }
     tracing::debug!(
@@ -567,6 +568,7 @@ fn load_headless_scene(
         content,
         entities,
     });
+    pending.failed = None;
 }
 
 fn despawn_headless_scene(commands: &mut Commands, scene: &LoadedHeadlessScene) {
@@ -578,7 +580,7 @@ fn despawn_headless_scene(commands: &mut Commands, scene: &LoadedHeadlessScene) 
 #[derive(Resource, Default, Debug, Clone)]
 struct HeadlessSchematicSkybox(Option<Option<String>>);
 
-#[derive(Default)]
+#[derive(Resource, Default)]
 struct HeadlessSchematicLoad {
     next_attempt: Option<Instant>,
     /// In-flight async fetch of the active schematic's KDL. Keeps the bounded —
@@ -590,6 +592,27 @@ struct HeadlessSchematicLoad {
     fetch_target: Option<(String, u64)>,
     /// The scene currently applied, or `None` before the first load.
     loaded: Option<LoadedHeadlessScene>,
+    /// `(schematic.active, assets.revision)` whose bytes failed to parse or
+    /// validate. The previous scene stays up, so capture is not held for it.
+    failed: Option<(String, u64)>,
+}
+
+impl HeadlessSchematicLoad {
+    /// The active schematic has been applied (or has terminally failed), so
+    /// the spawned scene, including its thruster rigs, is the one to capture.
+    fn scene_settled(&self, config: &DbConfig) -> bool {
+        let Some(key) = config.schematic_active() else {
+            return true;
+        };
+        let target = (key, config.assets_revision());
+        self.loaded
+            .as_ref()
+            .is_some_and(|loaded| (loaded.key.as_str(), loaded.revision) == target)
+            || self
+                .failed
+                .as_ref()
+                .is_some_and(|(failed_key, revision)| (failed_key.as_str(), *revision) == target)
+    }
 }
 
 /// Baseline of the last applied scene, used to decide when to reload: a change
@@ -993,19 +1016,25 @@ fn dispatch_sensor_frames(
 ) -> Vec<(String, Timestamp, Vec<u8>)> {
     let configs = app.world().resource::<SensorCameraConfigs>();
     let msg_tx = app.world().get_resource::<MsgPacketTx>().cloned();
+    let mut effects = app.world().try_query::<(&SensorCamera, &SensorEffect)>();
     frames
         .into_iter()
         .filter_map(|(camera_name, timestamp, bytes)| {
-            let Some(config) = configs
+            let Some((config_index, config)) = configs
                 .0
                 .iter()
-                .find(|config| config.camera_name == camera_name)
+                .enumerate()
+                .find(|(_, config)| config.camera_name == camera_name)
             else {
                 return Some((camera_name, timestamp, bytes));
             };
             if config.format == "gray8" {
-                let monochrome_lwir = config.effect == "lwir"
-                    && config.effect_param_str(&["palette"], "white_hot") != "ironbow";
+                let monochrome_lwir = effects.as_mut().is_some_and(|effects| {
+                    effects.iter(app.world()).any(|(camera, effect)| {
+                        camera.config_index == config_index
+                            && matches!(effect, SensorEffect::Lwir(lwir) if lwir.palette != SensorPalette::Ironbow)
+                    })
+                });
                 return match rgba_to_gray8(&bytes, config.width, config.height, monochrome_lwir) {
                     Ok(gray) => Some((camera_name, timestamp, gray)),
                     Err(err) => {
@@ -1056,6 +1085,7 @@ fn dispatch_sensor_frames(
 }
 
 /// Per-camera scheduling state for the autonomous render loop.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CameraSchedule {
     name: String,
     /// Frame interval in microseconds of sim time, derived from `fps`.
@@ -1063,27 +1093,106 @@ struct CameraSchedule {
     /// Sim timestamp of the most recently emitted frame for this camera, or
     /// `None` if no frame has been emitted yet.
     last_rendered: Option<Timestamp>,
+    /// First cadence tick selected when the scheduler first observes a valid
+    /// simulation timestamp. This stays fixed across readiness-gate warm-up so
+    /// cameras with different rates cannot move their unrendered first tick.
+    first_due: Option<Timestamp>,
 }
 
-/// Latest cadence-aligned timestamp at or before `sim_ts`. Overdue intervals
-/// are skipped so a slow renderer stays live instead of accumulating debt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScheduledRender {
+    timestamp: Timestamp,
+    camera_names: Vec<String>,
+}
+
+/// Next cadence tick for a camera.
+///
+/// The first tick is the first global timestamp-zero lattice point at or
+/// after `sim_ts`, so it never precedes the data. After that, an overdue
+/// renderer catches up one interval at a time; beyond
+/// `MAX_CADENCE_DEBT_TICKS` it jumps to the latest due tick so latest-frame
+/// readers stay live.
 fn next_due_ts(
     last_rendered: Option<Timestamp>,
     sim_ts: Timestamp,
     interval_us: i64,
 ) -> Option<Timestamp> {
     match last_rendered {
+        None if interval_us > 0 => {
+            let ceil = sim_ts
+                .0
+                .checked_add(interval_us - 1)?
+                .div_euclid(interval_us);
+            Some(Timestamp(ceil * interval_us))
+        }
         None => Some(sim_ts),
-        Some(_) if interval_us <= 0 => Some(sim_ts),
+        Some(previous) if interval_us <= 0 => (previous.0 < sim_ts.0).then_some(sim_ts),
         Some(previous) => {
-            let elapsed = sim_ts.0.saturating_sub(previous.0);
-            if elapsed >= interval_us {
-                Some(Timestamp(
-                    previous.0 + (elapsed / interval_us) * interval_us,
-                ))
-            } else {
-                None
+            let due = sim_ts.0.saturating_sub(previous.0) / interval_us;
+            match due {
+                ..=0 => None,
+                1..=MAX_CADENCE_DEBT_TICKS => Some(Timestamp(previous.0 + interval_us)),
+                _ => Some(Timestamp(previous.0 + due * interval_us)),
             }
+        }
+    }
+}
+
+fn next_scheduled_render(
+    schedules: &[CameraSchedule],
+    horizon: Timestamp,
+) -> Option<ScheduledRender> {
+    let timestamp = schedules
+        .iter()
+        .filter_map(|schedule| scheduled_due_ts(schedule, horizon))
+        .min_by_key(|timestamp| timestamp.0)?;
+    let camera_names = schedules
+        .iter()
+        .filter(|schedule| scheduled_due_ts(schedule, horizon) == Some(timestamp))
+        .map(|schedule| schedule.name.clone())
+        .collect();
+    Some(ScheduledRender {
+        timestamp,
+        camera_names,
+    })
+}
+
+fn anchor_unstarted_schedules(schedules: &mut [CameraSchedule], horizon: Timestamp) {
+    for schedule in schedules {
+        if schedule.last_rendered.is_none() && schedule.first_due.is_none() {
+            schedule.first_due = next_due_ts(None, horizon, schedule.interval_us);
+        }
+    }
+}
+
+fn scheduled_due_ts(schedule: &CameraSchedule, horizon: Timestamp) -> Option<Timestamp> {
+    match schedule.last_rendered {
+        Some(last_rendered) => next_due_ts(Some(last_rendered), horizon, schedule.interval_us),
+        None => schedule.first_due.filter(|due| due.0 <= horizon.0),
+    }
+}
+
+fn mark_scheduled_render_complete(schedules: &mut [CameraSchedule], scheduled: &ScheduledRender) {
+    for schedule in schedules {
+        if scheduled
+            .camera_names
+            .iter()
+            .any(|name| name == &schedule.name)
+        {
+            if let Some(previous) = schedule.last_rendered
+                && schedule.interval_us > 0
+            {
+                let skipped = (scheduled.timestamp.0 - previous.0) / schedule.interval_us - 1;
+                if skipped > 0 {
+                    tracing::warn!(
+                        camera = %schedule.name,
+                        skipped,
+                        "render server fell behind; skipped to the latest cadence tick"
+                    );
+                }
+            }
+            schedule.last_rendered = Some(scheduled.timestamp);
+            schedule.first_due = None;
         }
     }
 }
@@ -1099,18 +1208,31 @@ fn build_schedules(app: &App) -> Vec<CameraSchedule> {
                 name: c.camera_name.clone(),
                 interval_us: (1_000_000.0 / fps as f64).round() as i64,
                 last_rendered: None,
+                first_due: None,
             }
         })
         .collect()
 }
 
 fn prime_sensor_cameras(app: &mut App, names: &[String]) {
-    enable_all_sensor_cameras(app.world_mut());
+    // Prime the visible camera and its thermal depth/mask companion passes as
+    // one rig. Priming only the visible camera can leave the first emitted
+    // LWIR frame without an initialized occlusion depth or thermal target.
+    set_cameras_active(app.world_mut(), names, true);
     for _ in 0..SENSOR_CAMERA_PRIME_CYCLES {
         run_headless_update(app);
         std::thread::sleep(Duration::from_millis(10));
     }
     set_cameras_active(app.world_mut(), names, false);
+}
+
+/// Newest cached sim tick. `None` until the first tick arrives.
+fn sim_playhead(world: &World) -> Option<Timestamp> {
+    let cache = world.get_resource::<impeller_bevy::TelemetryCache>()?;
+    cache
+        .series(&SIM_TICK_ID)?
+        .last_key_value()
+        .map(|(ts, _)| *ts)
 }
 
 /// Autonomous render-server runner. Replaces the previous request-response
@@ -1129,6 +1251,9 @@ fn render_server_runner(mut app: App) -> AppExit {
     let mut cameras_warmed = false;
     for i in 0..SENSOR_CAMERA_CONFIG_WARMUP_CYCLES {
         run_headless_update(&mut app);
+        if let Some(exit) = app.should_exit() {
+            return exit;
+        }
         if app.world().resource::<SensorCamerasSpawned>().0 {
             let names: Vec<String> = build_schedules(&app).into_iter().map(|s| s.name).collect();
             prime_sensor_cameras(&mut app, &names);
@@ -1146,11 +1271,24 @@ fn render_server_runner(mut app: App) -> AppExit {
         tracing::warn!("render server: no sensor cameras configured in DB after warm-up; idling");
     }
 
-    let mut schedules = build_schedules(&app);
+    // Do not create or anchor a cadence schedule until configs have produced
+    // real camera entities and their render pipelines have been primed. A late
+    // render-server startup therefore begins at its first post-warm-up
+    // LastUpdated value, not at database timestamp zero.
+    let mut schedules = if cameras_warmed {
+        build_schedules(&app)
+    } else {
+        Vec::new()
+    };
     let mut encoders = HashMap::new();
     let mut rendered_frames = 0u64;
     let mut render_time = Duration::ZERO;
-    let mut terrain_warmup_ts = None;
+    // Once selected, a due tick remains pending across all readiness gates.
+    // This prevents asset or terrain warm-up from moving an unrendered first
+    // frame forward as LastUpdated continues to advance.
+    let mut pending_render: Option<ScheduledRender> = None;
+    let mut gate_stall = None;
+    let mut tick_wait_started: Option<Instant> = None;
 
     loop {
         if let Some(exit) = app.should_exit() {
@@ -1186,20 +1324,32 @@ fn render_server_runner(mut app: App) -> AppExit {
             continue;
         }
 
-        let sim_ts = app.world().resource::<LastUpdated>().0;
-        if sim_ts.0 == i64::MIN {
+        let data_end = app.world().resource::<LastUpdated>().0;
+        if data_end.0 == i64::MIN {
             run_headless_main_update(&mut app);
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
+        // A pre-written series, such as an imported video index, can put
+        // `LastUpdated` ahead of the live simulation, so follow the sim tick.
+        let sim_ts = match sim_playhead(app.world()) {
+            Some(playhead) => playhead,
+            None => {
+                let started = tick_wait_started.get_or_insert_with(Instant::now);
+                if started.elapsed() < Duration::from_secs(2) {
+                    run_headless_main_update(&mut app);
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                data_end
+            }
+        };
 
-        let next_render = schedules
-            .iter()
-            .filter_map(|schedule| {
-                next_due_ts(schedule.last_rendered, sim_ts, schedule.interval_us)
-            })
-            .min_by_key(|timestamp| timestamp.0);
-        let Some(render_ts) = next_render else {
+        if pending_render.is_none() {
+            anchor_unstarted_schedules(&mut schedules, sim_ts);
+            pending_render = next_scheduled_render(&schedules, sim_ts);
+        }
+        let Some(scheduled) = pending_render.as_ref() else {
             run_headless_main_update(&mut app);
             let next_wait_us = schedules
                 .iter()
@@ -1213,54 +1363,46 @@ fn render_server_runner(mut app: App) -> AppExit {
             std::thread::sleep(Duration::from_micros(next_wait_us.clamp(250, 1_000) as u64));
             continue;
         };
-        let due_names: Vec<String> = schedules
-            .iter()
-            .filter(|schedule| {
-                next_due_ts(schedule.last_rendered, sim_ts, schedule.interval_us) == Some(render_ts)
-            })
-            .map(|schedule| schedule.name.clone())
-            .collect();
-
-        let mut render_ts = render_ts;
-        match crate::plugins::cesium::capture_ready(app.world()) {
-            Ok(true) => {
-                if let Some(warmed_ts) = terrain_warmup_ts.take() {
-                    render_ts = warmed_ts;
-                }
-            }
-            Ok(false) => {
-                // Warm one camera pose before following the moving simulation.
-                // Otherwise each update requests new terrain before the initial
-                // selection has finished downloading.
-                let warmup_ts = *terrain_warmup_ts.get_or_insert(render_ts);
-                render_without_emit(&mut app, warmup_ts, &due_names);
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            }
+        let render_ts = scheduled.timestamp;
+        let due_names = &scheduled.camera_names;
+        let gate = match crate::plugins::cesium::capture_ready(app.world()) {
             Err(message) => {
                 tracing::error!("{message}");
                 return AppExit::error();
             }
-        }
-
-        match consume_skybox_emission_gate(&mut app) {
-            SkyboxEmissionGate::Ready => {}
-            SkyboxEmissionGate::WaitingForApply => {
-                // Priming renders are required while the cubemap loads and
-                // `apply_skybox_to_camera` attaches the `Skybox` component.
-                // Skipping render here can stall `HeadlessSkyboxRenderGate.applied`.
-                render_without_emit(&mut app, render_ts, &due_names);
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
+            Ok(false) => Some("terrain"),
+            Ok(true)
+                if !app
+                    .world()
+                    .resource::<HeadlessSchematicLoad>()
+                    .scene_settled(app.world().resource::<DbConfig>()) =>
+            {
+                Some("schematic")
             }
-            SkyboxEmissionGate::Warming => {
-                render_without_emit(&mut app, render_ts, &due_names);
-                continue;
-            }
+            Ok(true) if !thruster_particle_capture_ready(app.world()) => Some("thruster particles"),
+            Ok(true) => match consume_skybox_emission_gate(&mut app) {
+                SkyboxEmissionGate::Ready => None,
+                SkyboxEmissionGate::WaitingForApply => Some("skybox"),
+                SkyboxEmissionGate::Warming => {
+                    render_without_emit(&mut app, render_ts, due_names);
+                    continue;
+                }
+            },
+        };
+        if let Some(gate) = gate {
+            // Keep rendering the held tick without emitting: terrain selection,
+            // particle uploads and skybox application only progress through
+            // render updates, and warming one pose keeps terrain from chasing
+            // the moving simulation.
+            warn_if_gate_stalled(&mut gate_stall, gate);
+            render_without_emit(&mut app, render_ts, due_names);
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
         }
+        gate_stall = None;
 
         let render_start = Instant::now();
-        render_and_emit(&mut app, render_ts, &due_names, &mut encoders);
+        render_and_emit(&mut app, render_ts, due_names, &mut encoders);
         render_time += render_start.elapsed();
         rendered_frames += 1;
         if rendered_frames.is_multiple_of(120) {
@@ -1273,11 +1415,33 @@ fn render_server_runner(mut app: App) -> AppExit {
         // Mark every emitted camera as rendered at `render_ts`. (If a frame was
         // dropped by `collect_frames` we still advance — the renderer's
         // schedule is independent of whether the emit succeeded.)
-        for s in schedules.iter_mut() {
-            if due_names.iter().any(|n| n == &s.name) {
-                s.last_rendered = Some(render_ts);
-            }
-        }
+        let completed = pending_render
+            .take()
+            .expect("a rendered cadence tick must remain pending until completion");
+        mark_scheduled_render_complete(&mut schedules, &completed);
+    }
+}
+
+/// Failed effects/textures do not block: they are warned about and their
+/// plumes simply don't render, matching the interactive editor.
+fn thruster_particle_capture_ready(world: &World) -> bool {
+    world
+        .get_resource::<ThrusterParticleDiagnostics>()
+        .is_none_or(|d| d.pending_effects == 0 && d.pending_textures == 0)
+}
+
+/// Warns every `GATE_STALL_WARN_INTERVAL` while a readiness gate holds the
+/// pending tick, so an indefinite stall is never silent.
+fn warn_if_gate_stalled(stall: &mut Option<(Instant, Instant)>, gate: &str) {
+    let now = Instant::now();
+    let (started, next_warn) = stall.get_or_insert((now, now + GATE_STALL_WARN_INTERVAL));
+    if now >= *next_warn {
+        tracing::warn!(
+            gate,
+            waited_s = now.duration_since(*started).as_secs(),
+            "render server is not emitting sensor frames while waiting on readiness"
+        );
+        *next_warn = now + GATE_STALL_WARN_INTERVAL;
     }
 }
 
@@ -1369,14 +1533,6 @@ fn push_frames_to_db(app: &App, frames: &[(String, Timestamp, Vec<u8>)]) {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Enable all sensor cameras (used during warm-up).
-fn enable_all_sensor_cameras(world: &mut World) {
-    let mut query = world.query::<(&SensorCamera, &mut Camera)>();
-    for (_, mut camera) in query.iter_mut(world) {
-        camera.is_active = true;
-    }
-}
-
 fn collect_frames(app: &App) -> Vec<(String, Timestamp, Vec<u8>)> {
     let world = app.world();
     let frame_rx = world.resource::<crate::sensor_camera::SensorFrameReceiver>();
@@ -1390,8 +1546,15 @@ fn collect_frames(app: &App) -> Vec<(String, Timestamp, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_ai_skybox_target, next_due_ts, rgba_to_gray8};
+    use super::{
+        CameraSchedule, HeadlessSchematicLoad, LoadedHeadlessScene, MAX_CADENCE_DEBT_TICKS,
+        anchor_unstarted_schedules, is_ai_skybox_target, mark_scheduled_render_complete,
+        next_due_ts, next_scheduled_render, rgba_to_gray8, thruster_particle_capture_ready,
+    };
+    use crate::plugins::thruster_particles::ThrusterParticleDiagnostics;
+    use bevy::prelude::World;
     use impeller::types::Timestamp;
+    use impeller_wkt::DbConfig;
 
     #[test]
     fn cinematic_earth_skybox_is_not_an_ai_skybox_target() {
@@ -1408,9 +1571,63 @@ mod tests {
     }
 
     #[test]
-    fn next_due_stays_on_cadence_and_skips_overdue_intervals() {
-        let t0 = Timestamp(1_000_000);
+    fn headless_capture_waits_for_thruster_assets_and_ignores_failures() {
+        let mut world = World::new();
+        assert!(thruster_particle_capture_ready(&world));
+
+        world.insert_resource(ThrusterParticleDiagnostics::default());
+        assert!(thruster_particle_capture_ready(&world));
+
+        world.insert_resource(ThrusterParticleDiagnostics {
+            pending_effects: 1,
+            ..Default::default()
+        });
+        assert!(!thruster_particle_capture_ready(&world));
+
+        world.insert_resource(ThrusterParticleDiagnostics {
+            pending_textures: 1,
+            ..Default::default()
+        });
+        assert!(!thruster_particle_capture_ready(&world));
+
+        world.insert_resource(ThrusterParticleDiagnostics {
+            failed_assets: 1,
+            ..Default::default()
+        });
+        assert!(thruster_particle_capture_ready(&world));
+    }
+
+    #[test]
+    fn scene_settles_on_applied_or_terminally_failed_active_schematic() {
+        let mut config = DbConfig::default();
+        let mut load = HeadlessSchematicLoad::default();
+        assert!(load.scene_settled(&config));
+
+        config.set_schematic_active("main.kdl");
+        assert!(!load.scene_settled(&config));
+
+        load.failed = Some(("main.kdl".into(), config.assets_revision()));
+        assert!(load.scene_settled(&config));
+
+        config.bump_assets_revision();
+        assert!(!load.scene_settled(&config));
+
+        load.loaded = Some(LoadedHeadlessScene {
+            key: "main.kdl".into(),
+            revision: config.assets_revision(),
+            content: String::new(),
+            entities: Vec::new(),
+        });
+        assert!(load.scene_settled(&config));
+
+        config.set_schematic_active("other.kdl");
+        assert!(!load.scene_settled(&config));
+    }
+
+    #[test]
+    fn next_due_catches_up_then_jumps_past_debt_cap() {
         let interval = 16_667;
+        let t0 = Timestamp(60 * interval);
         assert_eq!(next_due_ts(None, t0, interval), Some(t0));
         assert_eq!(
             next_due_ts(Some(t0), Timestamp(t0.0 + interval - 1), interval),
@@ -1420,9 +1637,87 @@ mod tests {
             next_due_ts(Some(t0), Timestamp(t0.0 + interval), interval),
             Some(Timestamp(t0.0 + interval))
         );
+
+        let horizon = Timestamp(t0.0 + 3 * interval + 100);
+        let mut previous = t0;
+        for tick in 1..=3 {
+            let due = next_due_ts(Some(previous), horizon, interval).unwrap();
+            assert_eq!(due, Timestamp(t0.0 + tick * interval));
+            previous = due;
+        }
+        assert_eq!(next_due_ts(Some(previous), horizon, interval), None);
+
+        let at_cap = Timestamp(t0.0 + MAX_CADENCE_DEBT_TICKS * interval + 100);
         assert_eq!(
-            next_due_ts(Some(t0), Timestamp(t0.0 + 3 * interval + 100), interval),
-            Some(Timestamp(t0.0 + 3 * interval))
+            next_due_ts(Some(t0), at_cap, interval),
+            Some(Timestamp(t0.0 + interval))
         );
+        let past_cap = Timestamp(t0.0 + (MAX_CADENCE_DEBT_TICKS + 1) * interval + 100);
+        assert_eq!(
+            next_due_ts(Some(t0), past_cap, interval),
+            Some(Timestamp(t0.0 + (MAX_CADENCE_DEBT_TICKS + 1) * interval))
+        );
+    }
+
+    #[test]
+    fn first_due_ticks_stay_anchored_while_an_earlier_camera_waits() {
+        let mut schedules = vec![
+            CameraSchedule {
+                name: "sixty_hz".into(),
+                interval_us: 16_667,
+                last_rendered: None,
+                first_due: None,
+            },
+            CameraSchedule {
+                name: "thirty_hz".into(),
+                interval_us: 33_333,
+                last_rendered: None,
+                first_due: None,
+            },
+        ];
+        anchor_unstarted_schedules(&mut schedules, Timestamp(20_000));
+        assert_eq!(schedules[0].first_due, Some(Timestamp(33_334)));
+        assert_eq!(schedules[1].first_due, Some(Timestamp(33_333)));
+        assert_eq!(next_scheduled_render(&schedules, Timestamp(20_000)), None);
+
+        let first = next_scheduled_render(&schedules, Timestamp(33_333)).unwrap();
+        assert_eq!(first.timestamp, Timestamp(33_333));
+        assert_eq!(first.camera_names, ["thirty_hz"]);
+
+        // Readiness warm-up may let LastUpdated advance, but it must not
+        // re-anchor the unrendered 60 Hz camera at a later lattice point.
+        anchor_unstarted_schedules(&mut schedules, Timestamp(100_000));
+        assert_eq!(schedules[0].first_due, Some(Timestamp(33_334)));
+        mark_scheduled_render_complete(&mut schedules, &first);
+        let second = next_scheduled_render(&schedules, Timestamp(100_000)).unwrap();
+        assert_eq!(second.timestamp, Timestamp(33_334));
+        assert_eq!(second.camera_names, ["sixty_hz"]);
+    }
+
+    #[test]
+    fn first_due_timestamp_uses_global_cadence_lattice() {
+        let interval = 16_667;
+        let aligned = Timestamp(59 * interval);
+        let next = Timestamp(aligned.0 + interval);
+        assert_eq!(next_due_ts(None, aligned, interval), Some(aligned));
+
+        // Independent renderers starting during the same cadence interval
+        // choose the same physical database timestamp, never before startup.
+        assert_eq!(
+            next_due_ts(None, Timestamp(aligned.0 + 1), interval),
+            Some(next)
+        );
+        assert_eq!(
+            next_due_ts(None, Timestamp(aligned.0 + 12_345), interval),
+            Some(next)
+        );
+        assert_eq!(next_due_ts(None, next, interval), Some(next));
+    }
+
+    #[test]
+    fn non_positive_interval_keeps_unaligned_startup_timestamp() {
+        let startup = Timestamp(1_000_003);
+        assert_eq!(next_due_ts(None, startup, 0), Some(startup));
+        assert_eq!(next_due_ts(None, startup, -1), Some(startup));
     }
 }

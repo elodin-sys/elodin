@@ -11,7 +11,7 @@ Five colored balls bounce around a walled room under gravity. Two of them carry 
 
 The simulation never blocks on rendering. The render server runs as a sibling process (managed by `s10`), subscribes to the DB for live world state, and emits one frame per camera every `1 / fps` µs of sim time. The simulation reads frames with `ctx.read_msg(name, timestamp=...)`.
 
-The editor displays a 3D viewport alongside live sensor camera feeds using `sensor_view` panels.
+The editor displays a 3D viewport alongside live sensor camera feeds using `video_stream` panels.
 
 ```
 ┌──────────────────────┬──────────────────────┐
@@ -130,23 +130,26 @@ def post_step(tick, ctx):
 
 #### Displaying in the editor
 
-Add `sensor_view` panels to your KDL schematic:
+Add `video_stream` panels named after the cameras to your KDL schematic:
 
 ```kdl
-sensor_view "drone.scene_cam" name="RGB Camera"
-sensor_view "drone.thermal_cam" name="Thermal"
+video_stream "drone.scene_cam" name="RGB Camera"
+video_stream "drone.thermal_cam" name="Thermal"
 ```
+
+A real camera whose H.264 is stored under the same name plays in the same panel; see the [video-sources example](../video-sources/).
 
 ### GPU Post-Processing Effects
 
-The render-server applies optional GPU shader effects after the 3D render:
+The render-server applies optional GPU shader effects after the 3D render. `effect_params` must list every parameter of the effect; Elodin supplies no defaults, and a missing, unknown, or out-of-range key raises `ValueError`.
 
 | Effect | Description | Parameters |
 |--------|-------------|------------|
 | `"normal"` | Standard RGB rendering | — |
-| `"thermal"` | Iron-bow thermal colormap | `contrast` (default 1.5), `noise_sigma` (default 0.02) |
-| `"night_vision"` | Green-tinted night vision | `gain` (default 2.0), `noise_sigma` (default 0.04) |
+| `"thermal"` | Luminance-driven thermal colormap | `palette`, `contrast`, `noise_sigma` |
+| `"night_vision"` | Green-tinted night vision | `gain`, `noise_sigma` |
 | `"depth"` | Depth buffer visualization | — |
+| `"lwir"` | Calibrated LWIR sensor model with auto AGC | Full key list in the [Python API reference](https://docs.elodin.systems/reference/python-api/#sensor-effect-parameters); requires `ev100` |
 
 ```python
 world.sensor_camera(
@@ -155,9 +158,11 @@ world.sensor_camera(
     fps=30.0,
     format="rgba",
     effect="thermal",
-    effect_params={"contrast": 1.5, "noise_sigma": 0.02},
+    effect_params={"palette": "ironbow", "contrast": 1.5, "noise_sigma": 0.02},
 )
 ```
+
+For `lwir`, keep one profile dict per sensor module and splat it, as [`examples/rc-jet/boson640p.py`](../rc-jet/boson640p.py) does for the Boson+ 640: `world.sensor_camera(entity=jet, name="ir_cam", **BOSON_640P)`.
 
 ## Choosing FPS and latency
 
@@ -225,10 +230,10 @@ This pattern gives you deterministic, reproducible testing of the full sensor st
 | `rot_offset` | [f64; 3] | [0,0,0] | Body-frame `[roll, pitch, yaw]` rotation in degrees |
 | `format` | str | "rgba" | Pixel format (`"rgba"`) |
 | `effect` | str | "normal" | Final sensor-output effect |
-| `effect_params` | dict | {} | Effect-specific parameters; nested dictionaries are supported |
-| `camera_model` | str | None | Camera preset, such as `"boson640p"` |
+| `effect_params` | dict | {} | Every parameter of the effect; validated strictly |
 | `lens_hfov` | float | None | Horizontal lens FOV, converted to vertical camera FOV |
-| `fps` | float | 30.0 | Rendering rate in frames per second of sim time (or model default) |
+| `fps` | float | 30.0 | Rendering rate in frames per second of sim time |
+| `ev100` | float | None | Scene exposure; required by `lwir`, otherwise needs `cinematic=True` |
 | `create_frustum` | bool | false | Create this sensor camera as a frustum source for 3D viewports |
 | `show_ellipsoids` | bool | false | Render ellipsoid debug objects in this sensor camera |
 | `frustums_color` | [f32; 3/4] | yellow | Frustum color, normalized RGBA |
@@ -249,5 +254,5 @@ Returns a NumPy `uint8` array containing the raw RGBA bytes, or `None` if no fra
 ### KDL Schematic
 
 ```kdl
-sensor_view "entity.camera_name" name="Display Label"
+video_stream "entity.camera_name" name="Display Label"
 ```

@@ -43,12 +43,6 @@ pub struct PyVectorArrow {
     pub(crate) inner: VectorArrow3d,
 }
 
-#[pyclass(name = "WorldMesh", module = "elodin.ui")]
-#[derive(Clone, Debug)]
-pub struct PyWorldMesh {
-    pub(crate) inner: WorldMesh,
-}
-
 #[pyclass(name = "Window", module = "elodin.ui")]
 #[derive(Clone, Debug)]
 pub struct PyWindow {
@@ -143,6 +137,12 @@ pub struct PyThruster {
 #[derive(Clone, Debug)]
 pub struct PyThrusterLight {
     pub(crate) inner: ThrusterLight,
+}
+
+#[pyclass(name = "ThrusterThermal", module = "elodin.ui")]
+#[derive(Clone, Debug)]
+pub struct PyThrusterThermal {
+    pub(crate) inner: ThrusterThermal,
 }
 
 pub(crate) fn extract_coordinate(obj: &Bound<'_, PyAny>) -> PyResult<CoordinateConfig> {
@@ -929,18 +929,6 @@ fn video_stream(msg_name: &str, name: Option<String>, share: Option<f32>) -> PyP
 
 #[pyfunction]
 #[pyo3(signature = (msg_name, name=None, share=None))]
-fn sensor_view(msg_name: &str, name: Option<String>, share: Option<f32>) -> PyPanel {
-    PyPanel {
-        inner: Panel::SensorView(SensorView {
-            msg_name: msg_name.to_string(),
-            name,
-        }),
-        share,
-    }
-}
-
-#[pyfunction]
-#[pyo3(signature = (msg_name, name=None, share=None))]
 fn log_stream(msg_name: &str, name: Option<String>, share: Option<f32>) -> PyPanel {
     PyPanel {
         inner: Panel::LogStream(LogStream {
@@ -1208,10 +1196,24 @@ fn ellipsoid(
 }
 
 #[pyfunction]
-#[pyo3(signature = (joint, rotation_vector))]
-fn joint(joint: &str, rotation_vector: &Bound<'_, PyAny>) -> PyResult<PyJoint> {
+#[pyo3(signature = (joint, rotation_vector, *, interpolation="linear"))]
+fn joint(
+    joint: &str,
+    rotation_vector: &Bound<'_, PyAny>,
+    interpolation: &str,
+) -> PyResult<PyJoint> {
+    let interpolation = match interpolation {
+        "linear" => JointInterpolation::Linear,
+        "step" => JointInterpolation::Step,
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "interpolation must be 'linear' or 'step'",
+            ));
+        }
+    };
     Ok(PyJoint {
         inner: JointAnimation {
+            interpolation,
             joint_name: joint.to_string(),
             eql_expr: extract_eql(rotation_vector)?,
         },
@@ -1294,6 +1296,19 @@ fn thruster_light(
 }
 
 #[pyfunction]
+#[pyo3(signature = (temperature_c, end_temperature_c=None, emissivity=1.0))]
+fn thruster_thermal(
+    temperature_c: f32,
+    end_temperature_c: Option<f32>,
+    emissivity: f32,
+) -> PyResult<PyThrusterThermal> {
+    Ok(PyThrusterThermal {
+        inner: ThrusterThermal::new(temperature_c, end_temperature_c, emissivity)
+            .map_err(PyValueError::new_err)?,
+    })
+}
+
+#[pyfunction]
 #[pyo3(signature = (
     intensity,
     position,
@@ -1306,6 +1321,7 @@ fn thruster_light(
     cutoff=0.02,
     scale=1.0,
     light=None,
+    thermal=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn thruster(
@@ -1320,6 +1336,7 @@ fn thruster(
     cutoff: f32,
     scale: f32,
     light: Option<Bound<'_, PyAny>>,
+    thermal: Option<Bound<'_, PyAny>>,
 ) -> PyResult<PyThruster> {
     Ok(PyThruster {
         inner: Thruster {
@@ -1336,6 +1353,11 @@ fn thruster(
             light: light
                 .map(|obj| -> PyResult<_> {
                     Ok(obj.extract::<PyRef<'_, PyThrusterLight>>()?.inner.clone())
+                })
+                .transpose()?,
+            thermal: thermal
+                .map(|obj| -> PyResult<_> {
+                    Ok(obj.extract::<PyRef<'_, PyThrusterThermal>>()?.inner)
                 })
                 .transpose()?,
         },
@@ -1581,27 +1603,6 @@ fn vector_arrow(
 }
 
 #[pyfunction]
-#[pyo3(signature = (region, lod_count=None, translate=None, frame=None, visible=true))]
-fn world_mesh(
-    region: &str,
-    lod_count: Option<u32>,
-    translate: Option<(f64, f64, f64)>,
-    frame: Option<&str>,
-    visible: bool,
-) -> PyResult<PyWorldMesh> {
-    Ok(PyWorldMesh {
-        inner: WorldMesh {
-            region: region.to_string(),
-            lod_count,
-            translate,
-            frame: frame.map(parse_frame).transpose()?,
-            visible,
-            node_id: NodeId::default(),
-        },
-    })
-}
-
-#[pyfunction]
 #[pyo3(signature = (*children, path=None, title=None, screen=None, rect=None))]
 fn window(
     _py: Python<'_>,
@@ -1661,7 +1662,6 @@ pub(super) fn register_builders(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(schematic_tree, module)?)?;
     module.add_function(wrap_pyfunction!(data_overview, module)?)?;
     module.add_function(wrap_pyfunction!(video_stream, module)?)?;
-    module.add_function(wrap_pyfunction!(sensor_view, module)?)?;
     module.add_function(wrap_pyfunction!(log_stream, module)?)?;
     module.add_function(wrap_pyfunction!(action_pane, module)?)?;
     module.add_function(wrap_pyfunction!(query_table, module)?)?;
@@ -1676,12 +1676,12 @@ pub(super) fn register_builders(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(visibility_range, module)?)?;
     module.add_function(wrap_pyfunction!(icon, module)?)?;
     module.add_function(wrap_pyfunction!(thruster_light, module)?)?;
+    module.add_function(wrap_pyfunction!(thruster_thermal, module)?)?;
     module.add_function(wrap_pyfunction!(thruster, module)?)?;
     module.add_function(wrap_pyfunction!(object_3d, module)?)?;
     module.add_function(wrap_pyfunction!(line_3d, module)?)?;
     module.add_function(wrap_pyfunction!(point_trails, module)?)?;
     module.add_function(wrap_pyfunction!(vector_arrow, module)?)?;
-    module.add_function(wrap_pyfunction!(world_mesh, module)?)?;
     module.add_function(wrap_pyfunction!(window, module)?)?;
     Ok(())
 }

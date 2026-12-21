@@ -146,9 +146,6 @@
 - `libs/bbqueue/README.md` — Vendored bbqueue 0.7 SPSC ring buffer bridging Impeller TCP I/O to the editor, patched for `usize` frame headers (8 MiB frames).
 - `libs/bevy_geo_frames/README.md` — Bevy crate providing geographical coordinate frame types via `bevy_geo_frames::prelude`.
 - `libs/bevy_mat3_material/README.md` — Bevy `MaterialExtension` applying 3×3 shear/scale vertex transforms with correct normal handling.
-- `libs/bevy_world_mesh/README.md` — Large-scale terrain renderer: planar regions and spherical Earth from public DEM/imagery, fly camera, debug overlays.
-- `libs/bevy_world_mesh/ARCHITECTURE.md` — UDLOD + chunked clipmap pipeline: tile fetching, GPU preprocessing, runtime paging, `big_space` precision, shaders.
-- `libs/bevy_world_mesh/CHANGELOG.md` — world_mesh crate history: single-crate refactor, feature flags, Bevy 0.14–0.18 migrations.
 - `libs/cranelift-mlir/README.md` — StableHLO MLIR→Cranelift JIT backend replacing IREE: regression benchmarks, op-add workflow, checkpoint debugging.
 - `libs/cranelift-mlir/ARCHITECTURE.md` — cranelift-mlir design: compilation pipeline, dual ABI, SIMD, tensor runtime, LAPACK, gather, checkpoint bisection, op catalog.
 - `libs/cranelift-mlir/PERFORMANCE.md` — Profiling via `ELODIN_CRANELIFT_DEBUG_DIR`: stderr reports, JSON profiles, waveform plots, Tracy, validation checklist.

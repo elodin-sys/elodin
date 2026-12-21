@@ -58,13 +58,17 @@ def client(server):
 
 def _wait_for(predicate, timeout_s=5.0):
     deadline = time.time() + timeout_s
+    error = None
     while time.time() < deadline:
         try:
             if predicate():
                 return True
-        except RuntimeError:
-            pass  # e.g. component not ingested yet
+            error = None
+        except RuntimeError as exc:
+            error = exc  # e.g. component not ingested yet
         time.sleep(0.05)
+    if error is not None:
+        raise error
     return False
 
 
@@ -91,11 +95,25 @@ def _collect_until(stream, predicate, timeout_s):
     if not completed.wait(timeout_s):
         stream.close()
         assert completed.wait(2), "stream consumer did not stop after close"
-        pytest.fail(f"stream did not produce the expected item within {timeout_s}s")
+        last = items[-1] if items else None
+        pytest.fail(
+            f"stream did not produce the expected item within {timeout_s}s: "
+            f"got {len(items)} items, last {last!r}"
+        )
     if errors:
         raise errors[0]
     assert matched.is_set(), "stream ended before producing the expected item"
     return items
+
+
+def _attach(stream, probe):
+    """A stream attaches in the background: send probes until it delivers one."""
+    arrived = threading.Event()
+    threading.Thread(target=lambda: (next(stream, None), arrived.set()), daemon=True).start()
+    deadline = time.time() + 30
+    while not arrived.wait(0.05):
+        assert time.time() < deadline, "stream never delivered a probe"
+        probe()
 
 
 # ── acceptance 1: the documented snippet ─────────────────────────────────────
@@ -184,7 +202,8 @@ def test_time_series_large_read(client):
         writer.write_nowait(timestamp_us=i, values={"perf.v": float(i)})
     assert writer.dropped == 0
     assert _wait_for(lambda: len(client.time_series("perf.v", n - 1, n)[0]) == 1, timeout_s=30), (
-        f"tail not ingested; dropped={writer.dropped} last_error={writer.last_error}"
+        f"tail not ingested: {len(client.time_series('perf.v', -1, n)[0])} of {n + 1} rows; "
+        f"dropped={writer.dropped} last_error={writer.last_error}"
     )
     start = time.perf_counter()
     ts, vals = client.time_series("perf.v", 0, n)
@@ -199,7 +218,10 @@ def test_time_series_large_read(client):
 def test_element_names_roundtrip(client):
     writer = client.table_writer({"lbl.gyro": edb.f64[3].labeled("p", "q", "r")})
     writer.write(timestamp_us=1, values={"lbl.gyro": [1, 2, 3]})
-    assert _wait_for(lambda: "lbl.gyro" in client.components())
+    # The name and the schema are registered separately; wait for both.
+    assert _wait_for(
+        lambda: getattr(client.components().get("lbl.gyro"), "prim_type", None) == "f64"
+    )
     info = client.components()["lbl.gyro"]
     assert info.element_names == ["p", "q", "r"]
     assert info.prim_type == "f64"
@@ -500,10 +522,9 @@ def test_msg_roundtrip_and_range(client):
 def test_msg_stream_live(client):
     client.send_msg("evt.live", {"seq": -1}, timestamp_us=1)  # create the log
     with client.msg_stream("evt.live") as stream:
-        time.sleep(0.3)  # let the subscription attach
+        _attach(stream, lambda: client.send_msg("evt.live", {"seq": -1}, timestamp_us=1))
         for i in range(10):
             client.send_msg("evt.live", {"seq": i}, timestamp_us=1000 + i)
-            time.sleep(0.02)
         received = _collect_until(stream, lambda item: item[1].get("seq") == 9, timeout_s=30)
     assert received, "live msg stream should deliver messages"
     assert received[-1][1] == {"seq": 9}

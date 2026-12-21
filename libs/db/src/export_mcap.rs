@@ -409,6 +409,7 @@ enum MsgLogKind {
 
 struct ExportMsgLog {
     log: MsgLog,
+    packet_id: PacketId,
     name: String,
     topic: String,
     kind: MsgLogKind,
@@ -1041,72 +1042,6 @@ fn build_line_entity(
     }))
 }
 
-/// Resolve earth.glb: first check DB assets, then `assets/earth.glb` relative
-/// to the working directory (repo-root workflows).
-fn find_earth_glb(assets_dir: &Path) -> Option<PathBuf> {
-    let candidates = [
-        assets_dir.join("earth.glb"),
-        PathBuf::from("assets/earth.glb"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-/// Build a model entity for WorldMesh "globe" → earth.glb.
-/// Returns `(entity, referenced)` when the mesh is embedded, or `(None, referenced)`
-/// when oversized (attachment-only).
-fn build_globe_entity(
-    assets_dir: &Path,
-    components: &[ExportComponent],
-    ts_ns: u64,
-    max_embed_bytes: u64,
-) -> Option<(Option<Value>, Vec<String>)> {
-    let glb_path = find_earth_glb(assets_dir)?;
-    let bytes = std::fs::read(&glb_path).ok()?;
-
-    let frame = components
-        .iter()
-        .find(|c| {
-            c.pose_entity.is_some()
-                && (c.name.starts_with("Earth.") || c.name.starts_with("earth."))
-        })
-        .and_then(|c| c.pose_entity.clone())
-        .unwrap_or_else(|| "world".to_string());
-
-    let mut referenced = Vec::new();
-    if let Ok(rel) = glb_path.strip_prefix(assets_dir) {
-        referenced.push(rel.to_string_lossy().replace('\\', "/"));
-    } else {
-        referenced.push("earth.glb".to_string());
-    }
-
-    if !should_embed_glb(bytes.len() as u64, max_embed_bytes, false) {
-        eprintln!(
-            "Note: earth.glb is {} MiB (> {} MiB limit); attached but not embedded in SceneUpdate",
-            bytes.len() / (1024 * 1024),
-            max_embed_bytes / (1024 * 1024)
-        );
-        return Some((None, referenced));
-    }
-
-    let entity = json!({
-        "timestamp": timestamp_json(ts_ns),
-        "frame_id": frame,
-        "id": "earth-globe",
-        "lifetime": {"sec": 0, "nsec": 0},
-        "frame_locked": true,
-        "models": [{
-            "pose": identity_pose(),
-            "scale": {"x": 1.0, "y": 1.0, "z": 1.0},
-            "color": {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0},
-            "override_color": false,
-            "url": "",
-            "media_type": "model/gltf-binary",
-            "data": BASE64.encode(&bytes),
-        }],
-    });
-    Some((Some(entity), referenced))
-}
-
 /// Resolve the viewport follow entity (first `object_3d` with an entity EQL).
 fn resolve_follow_entity(schematics: &LoadedSchematics, ctx: &eql::Context) -> Option<String> {
     schematics
@@ -1197,25 +1132,6 @@ fn build_scene(
                         "Warning: skipping line_3d '{}' (pose not found or empty)",
                         line.eql
                     ),
-                }
-            }
-            SchematicElem::WorldMesh(wm) => {
-                if wm.region == "globe" {
-                    match build_globe_entity(assets_dir, components, ts_ns, max_embed_bytes) {
-                        Some((Some(entity), assets)) => {
-                            push(&mut messages, entity);
-                            referenced_assets.extend(assets);
-                        }
-                        Some((None, assets)) => {
-                            referenced_assets.extend(assets);
-                        }
-                        None => eprintln!("Warning: earth.glb not found for world_mesh globe"),
-                    }
-                } else {
-                    eprintln!(
-                        "Note: skipping world_mesh region '{}' (only 'globe' is exported)",
-                        wm.region
-                    );
                 }
             }
             _ => {}
@@ -1496,6 +1412,8 @@ struct LayoutBuilder<'a> {
     frame_entities: HashMap<String, String>,
     /// Every `/scene/...` and `/scene_dynamic/...` topic in the export.
     scene_topics: &'a [String],
+    /// Exported topic of each message log, keyed by its packet id.
+    msg_topics: &'a HashMap<PacketId, String>,
 }
 
 impl<'a> LayoutBuilder<'a> {
@@ -1505,6 +1423,7 @@ impl<'a> LayoutBuilder<'a> {
         follow_entity: Option<String>,
         frame_entities: HashMap<String, String>,
         scene_topics: &'a [String],
+        msg_topics: &'a HashMap<PacketId, String>,
     ) -> Self {
         Self {
             config_by_id: Map::new(),
@@ -1514,6 +1433,7 @@ impl<'a> LayoutBuilder<'a> {
             follow_entity,
             frame_entities,
             scene_topics,
+            msg_topics,
         }
     }
 
@@ -1764,16 +1684,11 @@ impl<'a> LayoutBuilder<'a> {
                 Some(Value::String(self.add_panel("RawMessages", config)))
             }
             Panel::VideoStream(stream) => {
-                let config = json!({
-                    "imageMode": {"imageTopic": format!("/video/{}", stream.msg_name)},
-                });
-                Some(Value::String(self.add_panel("Image", config)))
-            }
-            Panel::SensorView(view) => {
-                #[cfg(feature = "video-export")]
-                let topic = format!("/video/{}", view.msg_name);
-                #[cfg(not(feature = "video-export"))]
-                let topic = format!("/camera/{}", view.msg_name);
+                let topic = self
+                    .msg_topics
+                    .get(&msg_id(&stream.msg_name))
+                    .cloned()
+                    .unwrap_or_else(|| format!("/video/{}", stream.msg_name));
                 let config = json!({
                     "imageMode": {"imageTopic": topic},
                 });
@@ -1886,6 +1801,7 @@ fn build_layout(
     ctx: &eql::Context,
     components: &[ExportComponent],
     scene_topics: &[String],
+    msg_topics: &HashMap<PacketId, String>,
 ) -> Option<Value> {
     let primary = schematics.primary.as_ref()?;
 
@@ -1904,8 +1820,14 @@ fn build_layout(
             frame_entities.entry(format!("{frame:?}")).or_insert(entity);
         }
     }
-    let mut builder =
-        LayoutBuilder::new(ctx, components, follow_entity, frame_entities, scene_topics);
+    let mut builder = LayoutBuilder::new(
+        ctx,
+        components,
+        follow_entity,
+        frame_entities,
+        scene_topics,
+        msg_topics,
+    );
 
     // (title, panel) pairs that become the root tabs.
     let mut tabs: Vec<(String, Value)> = Vec::new();
@@ -2497,6 +2419,7 @@ pub fn run(
             };
             ExportMsgLog {
                 log,
+                packet_id,
                 name,
                 topic,
                 kind,
@@ -2964,7 +2887,17 @@ pub fn run(
         scene_topics.extend(scene.messages.iter().map(|(t, _)| t.clone()));
     }
     scene_topics.extend(dynamic_arrows.iter().map(|(t, _)| t.clone()));
-    match build_layout(&schematics, &ctx, &snapshot.components, &scene_topics) {
+    let msg_topics: HashMap<PacketId, String> = export_msg_logs
+        .iter()
+        .map(|log| (log.packet_id, log.topic.clone()))
+        .collect();
+    match build_layout(
+        &schematics,
+        &ctx,
+        &snapshot.components,
+        &scene_topics,
+        &msg_topics,
+    ) {
         Some(layout) => {
             std::fs::write(
                 &layout_path,

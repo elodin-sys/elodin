@@ -70,6 +70,103 @@ mod tests {
     }
 
     #[test]
+    async fn test_read_only_server_rejects_writes_and_stays_open() {
+        let temp_dir = std::env::temp_dir().join(format!("elodin_db_ro_{}", fastrand::u64(..)));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let component_id = ComponentId::new("ro.value");
+        let data_path = temp_dir.join(component_id.to_string()).join("data");
+        {
+            let db = DB::create(temp_dir.clone()).unwrap();
+            db.with_state_mut(|state| {
+                state
+                    .insert_component_with_start_timestamp(
+                        component_id,
+                        elodin_db::ComponentSchema::new(PrimType::U64, &[]),
+                        Timestamp(0),
+                        &db.path,
+                    )
+                    .unwrap();
+                state
+                    .get_component(component_id)
+                    .unwrap()
+                    .time_series
+                    .push_buf(Timestamp(20), &2u64.to_le_bytes())
+                    .unwrap();
+            });
+            db.set_component_metadata(ComponentMetadata {
+                component_id,
+                name: "ro.value".into(),
+                metadata: Default::default(),
+            })
+            .unwrap();
+            db.flush_all().unwrap();
+        }
+        let data_before = std::fs::read(&data_path).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Server::from_listener_read_only(listener, &temp_dir).unwrap();
+        stellar(move || async { server.run().await });
+
+        let mut client = Client::connect(addr).await.unwrap();
+        let metadata = SetComponentMetadata::new(component_id, "hijack");
+        client.send((&metadata).with_request_id(7)).await.0.unwrap();
+        let err = client.recv::<DumpMetadataResp>(7).await.unwrap_err();
+        match err {
+            impeller_stellar::Error::Response(response) => {
+                assert!(response.description.contains("read-only"), "{response}");
+            }
+            other => panic!("expected read-only error response, got {other:?}"),
+        }
+
+        let config = SetDbConfig {
+            recording: Some(false),
+            metadata: [("ui.theme".to_string(), "dark".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        client.send((&config).with_request_id(9)).await.0.unwrap();
+        let err = client.recv::<DumpMetadataResp>(9).await.unwrap_err();
+        match err {
+            impeller_stellar::Error::Response(response) => {
+                assert!(response.description.contains("read-only"), "{response}");
+            }
+            other => panic!("expected read-only error response, got {other:?}"),
+        }
+
+        let mut packet = LenPacket::table([1, 0], 16).with_request_id(8);
+        packet.extend_from_slice(&9u64.to_le_bytes());
+        packet.extend_aligned(&[42i64]);
+        client.send(packet).await.0.unwrap();
+        let err = client.recv::<DumpMetadataResp>(8).await.unwrap_err();
+        match err {
+            impeller_stellar::Error::Response(response) => {
+                assert!(response.description.contains("read-only"), "{response}");
+            }
+            other => panic!("expected read-only error response, got {other:?}"),
+        }
+
+        let series = client
+            .request(&GetTimeSeries {
+                id: [1, 0],
+                range: Timestamp(0)..Timestamp(100),
+                component_id,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(series.timestamps().unwrap(), &[Timestamp(20)]);
+        assert_eq!(
+            u64::from_le_bytes(series.data().unwrap().try_into().unwrap()),
+            2
+        );
+
+        client.request(&DumpMetadata).await.unwrap();
+        assert_eq!(std::fs::read(&data_path).unwrap(), data_before);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
     async fn test_time_series_predecessor_request() {
         let (addr, _db) = setup_test_db().await.unwrap();
         let mut client = Client::connect(addr).await.unwrap();
@@ -1280,6 +1377,198 @@ mod tests {
     }
 
     #[test]
+    async fn test_dump_time_ranges() {
+        let (addr, _db) = setup_test_db().await.unwrap();
+        let mut client = Client::connect(addr).await.unwrap();
+
+        let populated_id = ComponentId::new("populated_metric");
+        let empty_id = ComponentId::new("empty_metric");
+
+        let populated_vtable = vtable([raw_field(
+            8,
+            8,
+            timestamp(
+                raw_table(0, 8),
+                schema(PrimType::F64, &[1], component(populated_id)),
+            ),
+        )]);
+        client
+            .send(&VTableMsg {
+                id: 1u16.to_le_bytes(),
+                vtable: populated_vtable,
+            })
+            .await
+            .0
+            .unwrap();
+
+        let empty_vtable = vtable([raw_field(
+            0,
+            8,
+            schema(PrimType::F64, &[1], component(empty_id)),
+        )]);
+        client
+            .send(&VTableMsg {
+                id: 2u16.to_le_bytes(),
+                vtable: empty_vtable,
+            })
+            .await
+            .0
+            .unwrap();
+
+        for (ts, val) in [(1_000i64, 1.0f64), (2_000, 2.0), (5_000, 3.0)] {
+            let mut table = LenPacket::table(1u16.to_le_bytes(), 16);
+            table.extend_from_slice(&ts.to_le_bytes());
+            table.extend_from_slice(&val.to_le_bytes());
+            client.send(table).await.0.unwrap();
+        }
+
+        sleep(Duration::from_millis(50)).await;
+
+        let resp = client.request(&DumpTimeRanges).await.unwrap();
+        assert_eq!(
+            resp.ranges.get(&populated_id),
+            Some(&ComponentTimeRange {
+                min: Timestamp(1_000),
+                max: Timestamp(5_000),
+                count: 3,
+            })
+        );
+        assert!(!resp.ranges.contains_key(&empty_id));
+    }
+
+    #[test]
+    async fn test_sql_query_non_blocking_and_lazy_schema() {
+        let (addr, _db) = setup_test_db().await.unwrap();
+        let mut client = Client::connect(addr).await.unwrap();
+
+        let metric_id = ComponentId::new("rocket.altitude");
+        client
+            .send(&SetComponentMetadata::new(metric_id, "rocket.altitude"))
+            .await
+            .0
+            .unwrap();
+        let metric_vtable = vtable([raw_field(
+            8,
+            8,
+            timestamp(
+                raw_table(0, 8),
+                schema(PrimType::F64, &[1], component(metric_id)),
+            ),
+        )]);
+        client
+            .send(&VTableMsg {
+                id: 1u16.to_le_bytes(),
+                vtable: metric_vtable,
+            })
+            .await
+            .0
+            .unwrap();
+
+        for (ts, val) in [(1_000i64, 10.0f64), (2_000, 20.0), (3_000, 30.0)] {
+            let mut table = LenPacket::table(1u16.to_le_bytes(), 16);
+            table.extend_from_slice(&ts.to_le_bytes());
+            table.extend_from_slice(&val.to_le_bytes());
+            client.send(table).await.0.unwrap();
+        }
+        sleep(Duration::from_millis(50)).await;
+
+        // Send a SQLQuery and a DumpTimeRanges back-to-back on the same connection
+        // with distinct request IDs and verify both succeed cleanly.
+        client
+            .send(
+                SQLQuery("SELECT count(*) AS n FROM rocket_altitude".to_string())
+                    .with_request_id(10),
+            )
+            .await
+            .0
+            .unwrap();
+        client
+            .send(DumpTimeRanges.with_request_id(11))
+            .await
+            .0
+            .unwrap();
+
+        let mut got_sql_batch = false;
+        let mut got_sql_done = false;
+        let mut got_ranges = false;
+        while !(got_sql_done && got_ranges) {
+            let pkt = client.rx.next_grow(vec![0_u8; 4096]).await.unwrap();
+            match pkt {
+                impeller::types::OwnedPacket::Msg(m) if m.req_id == 10 && m.id == ArrowIPC::ID => {
+                    let ipc = m.parse::<ArrowIPC<'static>>().unwrap();
+                    if ipc.batch.is_some() {
+                        got_sql_batch = true;
+                    } else {
+                        got_sql_done = true;
+                    }
+                }
+                impeller::types::OwnedPacket::Msg(m)
+                    if m.req_id == 11 && m.id == DumpTimeRangesResp::ID =>
+                {
+                    let resp = m.parse::<DumpTimeRangesResp>().unwrap();
+                    assert_eq!(resp.ranges.get(&metric_id).map(|r| r.count), Some(3));
+                    got_ranges = true;
+                }
+                other => panic!("unexpected packet: {other:?}"),
+            }
+        }
+        assert!(got_sql_batch);
+
+        // Verify information_schema.tables still exposes both the table and its _stream table.
+        client
+            .send(
+                SQLQuery(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+                        .to_string(),
+                )
+                .with_request_id(12),
+            )
+            .await
+            .0
+            .unwrap();
+        let mut table_names = Vec::new();
+        loop {
+            let pkt = client.rx.next_grow(vec![0_u8; 4096]).await.unwrap();
+            match pkt {
+                impeller::types::OwnedPacket::Msg(m) if m.req_id == 12 && m.id == ArrowIPC::ID => {
+                    let ipc = m.parse::<ArrowIPC<'static>>().unwrap();
+                    let Some(bytes) = ipc.batch else {
+                        break;
+                    };
+                    let mut decoder = arrow::ipc::reader::StreamDecoder::new();
+                    let mut buf = arrow::buffer::Buffer::from(bytes.into_owned());
+                    if let Some(batch) = decoder.decode(&mut buf).unwrap() {
+                        use arrow::array::Array;
+                        let col = batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<arrow::array::StringArray>()
+                            .unwrap();
+                        for i in 0..col.len() {
+                            table_names.push(col.value(i).to_string());
+                        }
+                    }
+                }
+                other => panic!("unexpected packet: {other:?}"),
+            }
+        }
+        assert!(table_names.iter().any(|n| n == "rocket_altitude"));
+        assert!(table_names.iter().any(|n| n == "rocket_altitude_stream"));
+
+        // Verify SQL errors still return an ErrorResponse with matching req_id.
+        client
+            .send(SQLQuery("SELECT * FROM does_not_exist".to_string()).with_request_id(13))
+            .await
+            .0
+            .unwrap();
+        match client.rx.next_grow(vec![0_u8; 4096]).await.unwrap() {
+            impeller::types::OwnedPacket::Msg(m) if m.req_id == 13 && m.id == ErrorResponse::ID => {
+            }
+            other => panic!("expected ErrorResponse for req_id 13, got {other:?}"),
+        }
+    }
+
+    #[test]
     async fn test_msg_metadata_and_get_msgs() {
         let (addr, _db) = setup_test_db().await.unwrap();
         let mut client = Client::connect(addr).await.unwrap();
@@ -2175,6 +2464,149 @@ mod tests {
         sleep(Duration::from_millis(500)).await;
 
         Ok((src_addr, src_db, fol_addr, fol_db))
+    }
+
+    #[test]
+    async fn test_follow_equal_timestamps_in_backfill_and_later_iterations() {
+        let (_, source, _, follower) = setup_follow_pair(1500).await.unwrap();
+        let id = impeller::types::msg_id("equal_follow_timestamps");
+        source.push_msg(Timestamp(100), id, b"A").unwrap();
+        source.push_msg(Timestamp(100), id, b"B").unwrap();
+        assert!(wait_for_msg_count(&follower, id, 2, Duration::from_secs(5)).await);
+        // Arrival after the source has advanced its cursor, including identical bytes.
+        source.push_msg(Timestamp(100), id, b"B").unwrap();
+        assert!(wait_for_msg_count(&follower, id, 3, Duration::from_secs(5)).await);
+        follower.with_state_mut(|state| {
+            let log = state.get_or_insert_msg_log(id, &follower.path).unwrap();
+            assert_eq!(log.timestamps(), &[Timestamp(100); 3]);
+            assert_eq!(log.get_index(0).unwrap().1.as_ref(), b"A");
+            assert_eq!(log.get_index(1).unwrap().1.as_ref(), b"B");
+            assert_eq!(log.get_index(2).unwrap().1.as_ref(), b"B");
+        });
+    }
+
+    #[test]
+    async fn test_follow_legacy_request_remains_timestamped() {
+        let (address, source) = setup_test_db().await.unwrap();
+        let id = impeller::types::msg_id("legacy_follow");
+        source.push_msg(Timestamp(100), id, b"A").unwrap();
+        source.push_msg(Timestamp(100), id, b"B").unwrap();
+        let mut client = Client::connect(address).await.unwrap();
+        client
+            .send(&FollowStream {
+                target_packet_size: 1500,
+            })
+            .await
+            .0
+            .unwrap();
+        for expected in [b"A", b"B"] {
+            let packet = futures_lite::future::race(client.rx.next_grow(vec![0; 128]), async {
+                sleep(Duration::from_secs(5)).await;
+                panic!("legacy follow request did not stream messages");
+            })
+            .await
+            .unwrap();
+            let impeller::types::OwnedPacket::Msg(message) = packet else {
+                panic!("expected a legacy timestamped message");
+            };
+            assert_eq!(message.id, id);
+            assert_eq!(message.timestamp, Some(Timestamp(100)));
+            assert_eq!(&*message.buf, expected);
+        }
+    }
+
+    #[test]
+    async fn test_follow_reopen_equal_occurrences_and_source_truncation() {
+        use stellarator::{
+            struc_con::{Joinable, ThreadBuilder},
+            util::CancelToken,
+        };
+        let (address, source) = setup_test_db().await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("follower");
+        let follower = Arc::new(DB::create(path.clone()).unwrap());
+        let id = impeller::types::msg_id("repeated_occurrences");
+        for _ in 0..600 {
+            source.push_msg(Timestamp(100), id, b"same").unwrap();
+        }
+        let start = |db: Arc<DB>, cancel: CancelToken| {
+            ThreadBuilder::default()
+                .cancel_token(cancel)
+                .stellar(move || {
+                    elodin_db::follow::run_follower(
+                        elodin_db::follow::FollowConfig {
+                            source_addr: address,
+                            reconnect_delay: Duration::from_millis(100),
+                            ..Default::default()
+                        },
+                        db,
+                    )
+                })
+        };
+        let cancel = CancelToken::default();
+        let task = start(follower.clone(), cancel.clone());
+        assert!(wait_for_msg_count(&follower, id, 600, Duration::from_secs(5)).await);
+        cancel.cancel();
+        assert!(task.join().await.unwrap().is_none());
+        follower.flush_all().unwrap();
+        drop(follower);
+
+        source.push_msg(Timestamp(100), id, b"same").unwrap();
+        source.push_msg(Timestamp(100), id, b"different").unwrap();
+        let follower = Arc::new(DB::open(path).unwrap());
+        let task = start(follower.clone(), CancelToken::default());
+        assert!(wait_for_msg_count(&follower, id, 602, Duration::from_secs(5)).await);
+        follower.with_state_mut(|state| {
+            let log = state.get_or_insert_msg_log(id, &follower.path).unwrap();
+            assert_eq!(log.timestamps(), &[Timestamp(100); 602]);
+            for index in 0..601 {
+                assert_eq!(log.get_index(index).unwrap().1.as_ref(), b"same");
+            }
+            assert_eq!(log.get_index(601).unwrap().1.as_ref(), b"different");
+        });
+
+        // An identical prefix after truncation is a different source history.
+        source.truncate_msg_log(id).unwrap();
+        for _ in 0..602 {
+            source.push_msg(Timestamp(100), id, b"same").unwrap();
+        }
+        let result = futures_lite::future::race(task.join(), async {
+            sleep(Duration::from_secs(5)).await;
+            panic!("follower did not report the truncated source");
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Some(Err(Error::FollowHistoryChanged { id: found })) if found == id)
+        );
+        assert_eq!(
+            follower.with_state_mut(|s| s
+                .get_or_insert_msg_log(id, &follower.path)
+                .unwrap()
+                .timestamps()
+                .len()),
+            602
+        );
+    }
+
+    #[test]
+    async fn test_follow_large_message_and_subsequent_message() {
+        let (_, source, _, follower) = setup_follow_pair(1500).await.unwrap();
+        let id = impeller::types::msg_id("large_follow_message");
+        let payload = vec![0xa5; 32 * 1024 * 1024];
+        source.push_msg(Timestamp(100), id, &payload).unwrap();
+        source
+            .push_msg(Timestamp(101), id, b"after large frame")
+            .unwrap();
+        assert!(wait_for_msg_count(&follower, id, 2, Duration::from_secs(30)).await);
+        follower.with_state_mut(|state| {
+            let log = state.get_or_insert_msg_log(id, &follower.path).unwrap();
+            assert!(
+                log.get_index(0).unwrap().1.as_ref() == payload.as_slice(),
+                "large replicated payload differs from the source"
+            );
+            assert_eq!(log.get_index(1).unwrap().1.as_ref(), b"after large frame");
+        });
     }
 
     /// Helper: register a VTable and send typed component samples over an
