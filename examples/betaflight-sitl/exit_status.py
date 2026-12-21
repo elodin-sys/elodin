@@ -61,6 +61,7 @@ def scenario_exit_code(
     course_exit_code: int | None = None,
     execution_exit_code: int | None = None,
     hold_exit_code: int | None = None,
+    shadow_exit_code: int | None = None,
     c0_passed: bool | None = None,
     referee_exit_code: int | None = None,
     axis_passed: bool | None = None,
@@ -79,6 +80,8 @@ def scenario_exit_code(
         return course_exit_code
     if hold_exit_code:
         return hold_exit_code
+    if shadow_exit_code:
+        return shadow_exit_code
     if c0_passed is False:
         return 1
     if referee_exit_code:

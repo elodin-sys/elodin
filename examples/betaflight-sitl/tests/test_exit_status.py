@@ -1,7 +1,6 @@
 """Pure exit-code regressions for independent B/C/D/E and baseline outcomes."""
 
 import pytest
-
 from exit_status import CallbackExecution, scenario_exit_code
 
 
@@ -33,6 +32,11 @@ from exit_status import CallbackExecution, scenario_exit_code
         ({"c0_passed": False, "recording_failed": True}, 1),
         ({"c0_passed": True, "recording_failed": True}, 1),
         ({"course_exit_code": 2, "recording_failed": True}, 2),
+        ({"shadow_exit_code": 0}, 0),
+        ({"shadow_exit_code": 1}, 1),
+        ({"hold_exit_code": 0, "shadow_exit_code": 1}, 1),
+        ({"hold_exit_code": 1, "shadow_exit_code": 0}, 1),
+        ({"execution_exit_code": 2, "shadow_exit_code": 1}, 2),
     ],
 )
 def test_scenario_exit_code_preserves_each_contract_and_combined_failures(

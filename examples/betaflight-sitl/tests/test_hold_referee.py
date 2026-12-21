@@ -271,3 +271,53 @@ def test_missing_qualification_is_explicit_failure_and_nonzero() -> None:
     assert "window=na" in result.format()
     assert "rms=na" in result.format()
     assert "control=armed:false,angle:false,lockstep:false,motor:false" in result.format()
+
+
+def _vision_grader(minimum: float = 0.90):
+    return StandoffHoldReferee(
+        _single_gate(),
+        duration_s=1.0,
+        threshold_m=0.50,
+        min_tracking_fraction=minimum,
+        result_label="J-HOLD",
+        guidance_input="GuidanceUpdate",
+    )
+
+
+def test_tracking_fraction_is_time_weighted_inside_the_window() -> None:
+    grader = _vision_grader(0.50)
+    grader.observe_truth(TARGET, 0.0, ELIGIBLE, tracking=True)
+    grader.observe_truth(TARGET, 0.5, ELIGIBLE, tracking=False)
+    grader.observe_truth(TARGET, 1.0, ELIGIBLE, tracking=False)
+    result = grader.result()
+
+    assert result.tracking_fraction == pytest.approx(0.5)
+    assert result.passed
+    assert result.format().startswith("[J-HOLD] status=PASS")
+    assert "tracking=0.500000" in result.format()
+    assert "guidance_input=GuidanceUpdate" in result.format()
+
+
+def test_tracking_below_the_fraction_fails_a_tight_position_hold() -> None:
+    grader = _vision_grader(0.90)
+    grader.observe_truth(TARGET, 0.0, ELIGIBLE, tracking=True)
+    grader.observe_truth(TARGET, 0.5, ELIGIBLE, tracking=False)
+    grader.observe_truth(TARGET, 1.0, ELIGIBLE, tracking=False)
+    result = grader.result()
+
+    assert not result.passed
+    assert result.reason == "tracking"
+    assert result.exit_code == 1
+    assert "status=FAIL" in result.format()
+
+
+def test_truth_hold_output_has_no_tracking_fields() -> None:
+    grader = StandoffHoldReferee(_single_gate(), duration_s=1.0)
+    grader.observe_truth(TARGET, 0.0, ELIGIBLE, tracking=False)
+    grader.observe_truth(TARGET, 1.0, ELIGIBLE, tracking=False)
+    result = grader.result()
+
+    assert result.passed
+    assert result.tracking_fraction is None
+    assert "tracking=" not in result.format()
+    assert "guidance_input=" not in result.format()
