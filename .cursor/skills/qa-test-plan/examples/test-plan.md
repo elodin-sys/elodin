@@ -395,28 +395,30 @@ nix develop --command bash .cursor/skills/qa-test-plan/examples/run_probe.sh exa
 #### - [ ] EX-011 — rc-jet: fixed-wing aero / turbine / servo
 
 - **Priority:** P2 | **Mode:** agent | **Requires:** SDK-001
-- **Description:** A 6DOF fixed-wing BDX jet (README: `elodin editor examples/rc-jet/main.py`): polynomial stability-derivative aero, turbine spool/thrust dynamics, rate-limited servo control surfaces, Death Valley terrain, an external Rust RC controller (s10 cargo recipe), and an FPV `sensor_camera`. Agent scope verifies the flight physics and that the controller recipe builds. RC gamepad/keyboard input and the FPV camera are Manual (hardware/GPU/display).
-- **Expected duration:** < 3 min (first run compiles the Rust controller)
+- **Description:** Fly the BDX over Mojave with stock ArduPlane SITL. A scripted Rust pilot requests one second of right bank after the FBWA handover. Check the pilot, autopilot output and rate-limited surface response in the same recording.
+- **Expected duration:** About 40 s once the [SITL runtime](../../../../examples/rc-jet/sitl/) is built. The first build downloads and compiles ArduPlane.
 
 **Steps**
 
 ```bash
-nix develop --command bash .cursor/skills/qa-test-plan/examples/run_probe.sh examples/rc-jet/main.py 35 bdx.world_pos bdx.world_vel bdx.mach
+nix develop --command bash -c '
+  bash examples/rc-jet/sitl/build.sh --if-missing &&
+  ELODIN_RC_JET_SCRIPT=roll bash .cursor/skills/qa-test-plan/examples/run_probe.sh examples/rc-jet/main.py 40 bdx.world_pos bdx.airspeed bdx.pilot bdx.status bdx.control_commands bdx.control_surfaces bdx.aero_valid'
 ```
 
 **Pass criteria**
 
-- [ ] `COMPONENTS` includes `bdx.aero_coefs`, `bdx.alpha`, `bdx.beta`, `bdx.mach`, `bdx.spool_speed`, `bdx.thrust`, `bdx.control_surfaces`, `bdx.control_commands`, plus `target.world_pos`
-- [ ] `bdx.world_pos SAMPLES` > 2000 and horizontal position advances hundreds of metres (jet flies forward)
-- [ ] `bdx.world_vel` forward speed is in a plausible cruise band (tens of m/s, not NaN/diverging)
-- [ ] No traceback / panic
-- [ ] Run log (`/tmp/qa-run-probe.log`) shows the Rust controller recipe compiling/launching (`Compiling …` / cargo output)
+- [ ] `COMPONENTS` includes `bdx.aero_coefs`, `bdx.alpha`, `bdx.beta`, `bdx.mach`, `bdx.spool_speed`, `bdx.thrust` and `target.world_pos`.
+- [ ] `bdx.world_pos` has over 2,000 samples and advances hundreds of metres in ECEF. True airspeed stays between 32 and 45 m/s and `bdx.aero_valid` remains 1.
+- [ ] `bdx.status LAST` starts with `[1, 1, 1]` (armed, FBWA, live) and its fourth value is at least 900 live ticks.
+- [ ] `bdx.pilot` roll peaks at +0.20 and returns to zero. The second elements of `bdx.control_commands` and `bdx.control_surfaces` show a positive aileron response.
+- [ ] The log confirms `ArduPlane armed in FBWA, controller ready` and contains no traceback or panic.
 
-**Manual visualization:** `elodin editor examples/rc-jet/main.py` with a gamepad (or keyboard) → fly the jet over Death Valley terrain; the FPV `sensor_view` tile shows the onboard camera.
+**Manual visualization:** Run `elodin editor examples/rc-jet/main.py` without the script. After handover, bank with a gamepad or keyboard and inspect the chase and FPV views over Mojave.
 
 **Result:**
 **Evidence:**
-**Notes:** AUTHOR-VALIDATED 2026-07-10 @822eb89a9: 24 components incl. aero_coefs/alpha/beta/mach/spool_speed/thrust/control_surfaces/control_commands + target; ~9200 samples; flew (0,0,4500)→(2024,1417,3854), cruise ~57–73 m/s; controller recipe observed compiling.
+**Notes:** Historical direct-control run, superseded by the FBWA checks above. AUTHOR-VALIDATED 2026-07-10 @822eb89a9: 24 components incl. aero_coefs/alpha/beta/mach/spool_speed/thrust/control_surfaces/control_commands + target; ~9200 samples; flew (0,0,4500)→(2024,1417,3854), cruise ~57–73 m/s; controller recipe observed compiling.
 
 ---
 

@@ -9,8 +9,7 @@ use tracing::info;
 /// Control module for sending commands to the simulation.
 ///
 /// This example uses wall time. A controller that needs simulation time can
-/// read the timestamp of the latest committed tick, as in
-/// `examples/rc-jet/controller`.
+/// read the timestamp of the latest committed tick.
 pub struct ControlSender {
     trim_vtable_id: [u8; 2],
     trim_component_id: ComponentId,

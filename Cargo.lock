@@ -12519,17 +12519,9 @@ dependencies = [
 name = "rc-jet-controller"
 version = "0.23.1-alpha.0"
 dependencies = [
- "anyhow",
- "clap 4.6.7",
- "colored",
  "device_query",
  "gilrs",
- "impeller",
- "impeller-stellar",
- "impeller-wkt",
- "stellarator",
- "tracing",
- "tracing-subscriber",
+ "libc",
 ]
 
 [[package]]
