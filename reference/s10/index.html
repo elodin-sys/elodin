@@ -712,7 +712,7 @@
 <span class="giallo-l"><span>        ready</span><span style="color: light-dark(#859900, #859900);">=</span><span>el</span><span>.</span><span>s10</span><span>.</span><span>Ready</span><span>.</span><span>delay</span><span>(</span><span style="color: light-dark(#D33682, #D33682);">100</span><span>)</span><span>,</span></span>
 <span class="giallo-l"><span>    )</span></span>
 <span class="giallo-l"><span>world</span><span>.</span><span>recipe</span><span>(</span><span>controller</span><span>)</span></span></code></pre>
-<p><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/falcon9">falcon9</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/apollo-lander">apollo-lander</a>, and <a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/rc-jet">rc-jet</a> all use this pattern.</p>
+<p><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/falcon9">falcon9</a> and <a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/apollo-lander">apollo-lander</a> use this pattern.</p>
 <h3 id="per-worker-ports">Per-worker ports</h3>
 <p>Parallel campaign runs can't share fixed ports. Declare named ports in <code>campaign.toml</code> under <code>[resources.ports]</code>. The runner gives each worker its own slot and exports it as <code>ELODIN_MC_PORT_&lt;NAME&gt;</code>. There are two ways to use it:</p>
 <p><strong>From Python</strong>, <code>el.monte_carlo.port("state", 9013)</code> returns the worker's port in a campaign and the default otherwise. Pass the value to the recipe through <code>env</code>:</p>
@@ -793,7 +793,6 @@
 <tr><td><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/betaflight-sitl">betaflight-sitl</a></td><td>Betaflight SITL firmware as a plain process recipe, plus an optional controller</td></tr>
 <tr><td><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/falcon9">falcon9</a></td><td>Rust flight software: cargo in the editor, prebuilt in campaigns, named ports</td></tr>
 <tr><td><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/apollo-lander">apollo-lander</a></td><td>The same split in a full Monte Carlo campaign (<a href="/home/apollo-lander">tutorial</a>)</td></tr>
-<tr><td><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/rc-jet">rc-jet</a></td><td>Controller with an override to a prebuilt binary and a long <code>ready_timeout</code></td></tr>
 <tr><td><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/monte-carlo">monte-carlo</a></td><td>Minimal Python controller recipe in a campaign</td></tr>
 <tr><td><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/video-stream">video-stream</a></td><td>Several shell-script recipes, including one that exits immediately when unused</td></tr>
 <tr><td><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/logstream">logstream</a></td><td>A C++ client built and run by a script recipe</td></tr>
