@@ -59,7 +59,6 @@ members = [
     "examples/betaflight-sitl/controller",
     "libs/bevy_geo_frames",
     "libs/bevy_mat3_material",
-    "libs/bevy_world_mesh",
     "libs/bevy_ai_skybox",
     "libs/cranelift-mlir",
     "libs/elodin-model",
@@ -73,6 +72,7 @@ exclude = ["fsw/sensor-fw", "fsw/blackbox", "docs/memserve"]
 version = "0.23.1-alpha.0"
 edition = "2024"
 repository = "https://github.com/elodin-sys/elodin"
+license = "MIT OR Apache-2.0"
 
 # At -O0 its C++ objects carry weak libstdc++ members that make the linker pull
 # them in beside bevy-cesium's own basisu, duplicating its symbols.

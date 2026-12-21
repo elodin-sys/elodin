@@ -29,7 +29,7 @@ remain available.
 
 | Mode | `terrain` | Display |
 | --- | --- | --- |
-| Legacy | `None` | The existing GLB or world mesh defined in your schematic. |
+| Legacy | `None` | The existing GLB defined in your schematic. |
 | Aerial | `el.Terrain.aerial()` | Streamed terrain with aerial images. |
 | Photo 3D | `el.Terrain()` | Streamed photogrammetry, including buildings where covered. |
 | Prepared assets | `el.Terrain.from_asset("terrain/Falcon9/tileset.json")` | Scenery served with the DB, in native and WASM editors. |

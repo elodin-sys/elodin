@@ -43,12 +43,6 @@ pub struct PyVectorArrow {
     pub(crate) inner: VectorArrow3d,
 }
 
-#[pyclass(name = "WorldMesh", module = "elodin.ui")]
-#[derive(Clone, Debug)]
-pub struct PyWorldMesh {
-    pub(crate) inner: WorldMesh,
-}
-
 #[pyclass(name = "Window", module = "elodin.ui")]
 #[derive(Clone, Debug)]
 pub struct PyWindow {
@@ -1609,27 +1603,6 @@ fn vector_arrow(
 }
 
 #[pyfunction]
-#[pyo3(signature = (region, lod_count=None, translate=None, frame=None, visible=true))]
-fn world_mesh(
-    region: &str,
-    lod_count: Option<u32>,
-    translate: Option<(f64, f64, f64)>,
-    frame: Option<&str>,
-    visible: bool,
-) -> PyResult<PyWorldMesh> {
-    Ok(PyWorldMesh {
-        inner: WorldMesh {
-            region: region.to_string(),
-            lod_count,
-            translate,
-            frame: frame.map(parse_frame).transpose()?,
-            visible,
-            node_id: NodeId::default(),
-        },
-    })
-}
-
-#[pyfunction]
 #[pyo3(signature = (*children, path=None, title=None, screen=None, rect=None))]
 fn window(
     _py: Python<'_>,
@@ -1709,7 +1682,6 @@ pub(super) fn register_builders(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(line_3d, module)?)?;
     module.add_function(wrap_pyfunction!(point_trails, module)?)?;
     module.add_function(wrap_pyfunction!(vector_arrow, module)?)?;
-    module.add_function(wrap_pyfunction!(world_mesh, module)?)?;
     module.add_function(wrap_pyfunction!(window, module)?)?;
     Ok(())
 }

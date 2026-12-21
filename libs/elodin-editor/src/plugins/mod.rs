@@ -35,7 +35,6 @@ pub(crate) mod wasm_shaders;
 mod web_asset;
 #[cfg(target_family = "wasm")]
 pub(crate) mod web_screenshot;
-pub(crate) mod world_mesh;
 
 pub use logical_key::{LogicalKeyPlugin, LogicalKeyState};
 pub use view_cube::{ViewCubeConfig, ViewCubeEvent, ViewCubePlugin};

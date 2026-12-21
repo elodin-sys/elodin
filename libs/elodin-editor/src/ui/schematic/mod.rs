@@ -26,7 +26,7 @@ use impeller_bevy::ComponentMetadataRegistry;
 use impeller_wkt::{
     ActionPane, ComponentMonitor, ComponentPath, GeoPositionGauge, HorizonGauge, Line3d,
     OrientationGauge, Panel, PointTrails, Schematic, SchematicElem, Split, VectorArrow3d,
-    VideoStream as WktVideoStream, Viewport, WindowSchematic, WorldMesh,
+    VideoStream as WktVideoStream, Viewport, WindowSchematic,
 };
 
 pub mod bindings;
@@ -76,7 +76,6 @@ pub struct SchematicParam<'w, 's> {
     pub objects_3d: Query<'w, 's, (Entity, &'static Object3DState)>,
     pub lines_3d: Query<'w, 's, (Entity, &'static Line3d)>,
     pub point_trails: Query<'w, 's, (Entity, &'static PointTrails)>,
-    pub world_meshes: Query<'w, 's, (Entity, &'static WorldMesh)>,
     pub vector_arrows: Query<
         'w,
         's,
@@ -622,16 +621,6 @@ pub fn tiles_to_schematic(
                 SchematicElem::VectorArrow(a)
             }),
     );
-
-    schematic
-        .elems
-        .extend(param.world_meshes.iter().map(|(entity, world_mesh)| {
-            let mut wm = world_mesh.clone();
-            let node_id = impeller_wkt::NodeId::next();
-            bindings.bind_ephemeral(node_id, entity);
-            wm.node_id = node_id;
-            SchematicElem::WorldMesh(wm)
-        }));
 
     window_schematics.0.clear();
     let mut window_elems = Vec::new();

@@ -50,7 +50,6 @@ host and an Unreal Engine project for Linux and macOS. See its README for build 
   - [KDL: line_3d](#kdl-line_3d)
   - [KDL: vector_arrow](#kdl-vector_arrow)
   - [KDL: thruster](#kdl-thruster)
-  - [KDL: world_mesh](#kdl-world_mesh)
   - [KDL: ellipsoid](#kdl-ellipsoid)
   - [sensor_camera / video_stream](#sensor_camera--video_stream)
   - [Gauges / monitors](#gauges--monitors)
@@ -143,7 +142,6 @@ An external flight-software process driven over UDP, alongside the sim.
 
 | Example | Description |
 | --- | --- |
-| [terrain](./terrain) | Planar `world_mesh` (Brienz atlas) |
 | [sensor-camera](./sensor-camera) | Bouncing balls carrying onboard RGB / thermal cameras |
 | [ellipsoid](./ellipsoid) | Frustum ∩ ellipsoid coverage and far-plane projection |
 | [covariance-ellipsoids](./covariance-ellipsoids) | Cholesky factor vs direct `P` covariance |
@@ -355,13 +353,6 @@ Alternatives to the default `World.run(...)` on the Cranelift backend.
 | --- | --- |
 | [apollo-lander](./apollo-lander) | DPS plume + 16 RCS puffs + ground dust |
 | [falcon9](./falcon9) | Merlin core, exhaust smoke, 8 RCS darts, pad / LZ smoke |
-
-### KDL: world_mesh
-
-| Example | Description |
-| --- | --- |
-| [terrain](./terrain) | Brienz planar atlas (`world_mesh "brienz"`) |
-| [rc-jet](./rc-jet) | Optional Mojave field terrain atlas |
 
 ### KDL: ellipsoid
 

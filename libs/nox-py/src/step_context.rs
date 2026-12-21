@@ -12,7 +12,7 @@ use numpy::{PyArray1, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use stellarator::util::CancelToken;
+use s10::CancellationToken;
 
 use crate::Error;
 use crate::prepared::CallbackCounters;
@@ -139,7 +139,7 @@ pub struct StepContext {
     timestamp: Timestamp,
     tick: u64,
     /// Optional cancel token to gracefully terminate s10-managed recipes
-    recipe_cancel_token: Option<CancelToken>,
+    recipe_cancel_token: Option<CancellationToken>,
     counters: Arc<CallbackCounters>,
     video_readers: VideoReaders,
 }
@@ -149,7 +149,7 @@ impl StepContext {
         db: Arc<DB>,
         timestamp: Timestamp,
         tick: u64,
-        recipe_cancel_token: Option<CancelToken>,
+        recipe_cancel_token: Option<CancellationToken>,
         counters: Arc<CallbackCounters>,
         video_readers: VideoReaders,
     ) -> Self {

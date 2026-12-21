@@ -247,7 +247,6 @@ fn schematic_elem_expr(elem: &SchematicElem) -> PyExpr {
         SchematicElem::Line3d(line) => line_expr(line),
         SchematicElem::PointTrails(trails) => point_trails_expr(trails),
         SchematicElem::VectorArrow(arrow) => vector_arrow_expr(arrow),
-        SchematicElem::WorldMesh(mesh) => world_mesh_expr(mesh),
         SchematicElem::Window(window) => window_expr(window),
         SchematicElem::Theme(theme) => theme_expr(theme),
         SchematicElem::Timeline(timeline) => timeline_expr(timeline),
@@ -810,18 +809,6 @@ fn vector_arrow_expr(arrow: &VectorArrow3d) -> PyExpr {
             "frame",
             arrow.frame.map(|frame| py_str(<&str>::from(frame))),
         )
-}
-
-fn world_mesh_expr(mesh: &WorldMesh) -> PyExpr {
-    PyExpr::call("world_mesh")
-        .arg(py_str(&mesh.region))
-        .kw_opt(
-            "lod_count",
-            mesh.lod_count.map(|value| PyExpr::atom(value.to_string())),
-        )
-        .kw_opt("translate", mesh.translate.map(py_vec3_f64))
-        .kw_opt("frame", mesh.frame.map(|frame| py_str(<&str>::from(frame))))
-        .kw("visible", py_bool(mesh.visible))
 }
 
 fn window_expr(window: &WindowSchematic) -> PyExpr {

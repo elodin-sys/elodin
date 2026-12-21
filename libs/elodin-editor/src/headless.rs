@@ -129,7 +129,6 @@ impl Plugin for HeadlessEditorPlugin {
             .add_plugins(bevy::dev_tools::infinite_grid::InfiniteGridPlugin)
             .add_plugins(bevy::pbr::wireframe::WireframePlugin::default())
             .add_plugins(bevy_mat3_material::Mat3MaterialPlugin)
-            .add_plugins(crate::plugins::world_mesh::EditorWorldMeshPlugin)
             .add_plugins(crate::rim_glow_material::RimGlowMaterialPlugin);
         app.add_plugins(crate::plugins::cesium::CesiumPlugin);
         app.add_plugins(crate::object_3d::Object3DAnimationPlugin);
@@ -402,7 +401,6 @@ fn load_headless_scene(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut mat3_materials: ResMut<Assets<Mat3Material>>,
-    mut world_mesh_materials: ResMut<Assets<bevy_world_mesh::prelude::WorldMeshMaterial>>,
     asset_server: Res<AssetServer>,
     connection_addr: Option<Res<ConnectionAddr>>,
     mut geo_context: ResMut<GeoContext>,
@@ -523,56 +521,41 @@ fn load_headless_scene(
 
     let mut entities = Vec::new();
     for elem in &schematic.elems {
-        match elem {
-            SchematicElem::Object3d(obj) => {
-                if !obj.sensor_visible {
-                    continue;
-                }
-                let mut obj = obj.clone();
-                if obj.frame.is_none() {
-                    obj.frame = fallback_frame;
-                }
-                let expr = if obj.kernel.is_some() {
-                    eql.0.parse_str("0").unwrap_or(eql::Expr::FloatLiteral(0.0))
-                } else {
-                    let Ok(expr) = eql.0.parse_str(&obj.eql) else {
-                        tracing::warn!("Failed to parse EQL for object_3d: {}", obj.eql);
-                        continue;
-                    };
-                    expr
-                };
-                if let Ok(entity) = create_object_3d_entity(
-                    &mut commands,
-                    obj,
-                    expr,
-                    &eql.0,
-                    &mut materials,
-                    &mut meshes,
-                    &mut mat3_materials,
-                    &asset_server,
-                    &geo_context,
-                    connection_addr,
-                    // Headless render server is always DB-driven; no --kdl
-                    // local-iteration override.
-                    None,
-                ) {
-                    entities.push(entity);
-                }
-            }
-            SchematicElem::WorldMesh(world_mesh) => {
-                let mut world_mesh = world_mesh.clone();
-                if world_mesh.frame.is_none() {
-                    world_mesh.frame = fallback_frame;
-                }
-                entities.push(crate::plugins::world_mesh::spawn_world_mesh_terrain(
-                    &mut commands,
-                    &mut meshes,
-                    &mut materials,
-                    &mut world_mesh_materials,
-                    &world_mesh,
-                ));
-            }
-            _ => {}
+        let SchematicElem::Object3d(obj) = elem else {
+            continue;
+        };
+        if !obj.sensor_visible {
+            continue;
+        }
+        let mut obj = obj.clone();
+        if obj.frame.is_none() {
+            obj.frame = fallback_frame;
+        }
+        let expr = if obj.kernel.is_some() {
+            eql.0.parse_str("0").unwrap_or(eql::Expr::FloatLiteral(0.0))
+        } else {
+            let Ok(expr) = eql.0.parse_str(&obj.eql) else {
+                tracing::warn!("Failed to parse EQL for object_3d: {}", obj.eql);
+                continue;
+            };
+            expr
+        };
+        if let Ok(entity) = create_object_3d_entity(
+            &mut commands,
+            obj,
+            expr,
+            &eql.0,
+            &mut materials,
+            &mut meshes,
+            &mut mat3_materials,
+            &asset_server,
+            &geo_context,
+            connection_addr,
+            // Headless render server is always DB-driven; no --kdl
+            // local-iteration override.
+            None,
+        ) {
+            entities.push(entity);
         }
     }
     tracing::debug!(

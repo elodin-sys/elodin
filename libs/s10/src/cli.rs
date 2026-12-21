@@ -1,3 +1,4 @@
+use crate::CancellationToken;
 use crate::admission::{self, AdmissionPermit};
 use crate::cgroup::CgroupScope;
 use crate::recipe::Recipe;
@@ -5,7 +6,6 @@ use clap::Parser;
 use miette::miette;
 use std::collections::HashMap;
 use std::sync::Arc;
-use stellarator::util::CancelToken;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecipeExecution {
@@ -40,21 +40,21 @@ impl Args {
     }
 }
 
-/// Run a recipe, creating an internal CancelToken that is cancelled when the recipe completes.
+/// Run a recipe, creating an internal CancellationToken that is cancelled when the recipe completes.
 pub async fn run_recipe(
     recipe_name: String,
     recipe: Recipe,
     watch: bool,
     release: bool,
 ) -> miette::Result<()> {
-    let cancel_token = CancelToken::new();
+    let cancel_token = CancellationToken::new();
     let result =
         run_recipe_with_token(recipe_name, recipe, watch, release, cancel_token.clone()).await;
     cancel_token.cancel();
     result
 }
 
-/// Run a recipe with an externally provided CancelToken.
+/// Run a recipe with an externally provided CancellationToken.
 ///
 /// This allows the caller to control when the recipe is cancelled,
 /// enabling graceful termination from outside the recipe's execution context.
@@ -65,7 +65,7 @@ pub async fn run_recipe_with_token(
     recipe: Recipe,
     watch: bool,
     release: bool,
-    cancel_token: CancelToken,
+    cancel_token: CancellationToken,
 ) -> miette::Result<()> {
     let admission_permit = admission::acquire_run_slot(admission::recipe_weight(&recipe)).await;
     run_recipe_with_token_admitted(
@@ -84,7 +84,7 @@ pub async fn run_recipe_with_token_admitted_in_cgroup(
     recipe: Recipe,
     watch: bool,
     release: bool,
-    cancel_token: CancelToken,
+    cancel_token: CancellationToken,
     admission_permit: Option<AdmissionPermit>,
     cgroup: Option<Arc<CgroupScope>>,
 ) -> miette::Result<()> {
@@ -105,7 +105,7 @@ pub async fn run_recipe_with_token_admitted(
     recipe: Recipe,
     watch: bool,
     release: bool,
-    cancel_token: CancelToken,
+    cancel_token: CancellationToken,
     admission_permit: Option<AdmissionPermit>,
 ) -> miette::Result<()> {
     run_recipe_with_token_admitted_inner(
@@ -125,7 +125,7 @@ async fn run_recipe_with_token_admitted_inner(
     recipe: Recipe,
     watch: bool,
     release: bool,
-    cancel_token: CancelToken,
+    cancel_token: CancellationToken,
     _admission_permit: Option<AdmissionPermit>,
     cgroup: Option<Arc<CgroupScope>>,
 ) -> miette::Result<()> {
@@ -156,7 +156,7 @@ pub async fn execute_recipe_with_token_in_cgroup(
     recipe: Recipe,
     execution: RecipeExecution,
     release: bool,
-    cancel_token: CancelToken,
+    cancel_token: CancellationToken,
     cgroup: Option<Arc<CgroupScope>>,
 ) -> miette::Result<()> {
     let result = match execution {
@@ -175,7 +175,7 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
-    use stellarator::util::CancelToken;
+    use crate::CancellationToken;
 
     use super::{RecipeExecution, execute_recipe_with_token_in_cgroup};
     use crate::{ProcessArgs, ProcessRecipe, Recipe, RestartPolicy};
@@ -213,7 +213,7 @@ mod tests {
                 recipe,
                 RecipeExecution::Once,
                 false,
-                CancelToken::new(),
+                CancellationToken::new(),
                 None,
             ),
         )

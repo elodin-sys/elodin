@@ -13,9 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use miette::{Context, IntoDiagnostic, Result, miette};
+use s10::CancellationToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use stellarator::util::CancelToken;
 use tokio::task::JoinSet;
 
 mod fs_util;
@@ -2058,7 +2058,7 @@ async fn release_ports_and_run_recipe(
     recipe: s10::Recipe,
     watch: bool,
     release: bool,
-    token: CancelToken,
+    token: CancellationToken,
     admission_permit: Option<s10::admission::AdmissionPermit>,
     run_cgroup: Option<Arc<s10::CgroupScope>>,
     port_guards: Vec<ports::PortGuard>,
@@ -2151,7 +2151,7 @@ async fn run_one(
     let started_at = Utc::now();
     let spawn_unix_ns = unix_now_ns();
     let start = Instant::now();
-    let token = CancelToken::new();
+    let token = CancellationToken::new();
     let run_cgroup = ctx.campaign_cgroup.and_then(|scope| {
         s10::CgroupScope::create_child(scope, &row.run_id)
             .ok()
