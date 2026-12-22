@@ -1,0 +1,14 @@
+{
+    "FileVersion": 3,
+    "EngineAssociation": "5.9",
+    "Category": "Simulation",
+    "Description": "Fly the Elodin BDX over the Mojave RC field",
+    "Modules": [{"Name": "RcJet", "Type": "Runtime", "LoadingPhase": "Default"}],
+    "Plugins": [
+        {"Name": "CesiumForUnreal", "Enabled": true},
+        {"Name": "ProceduralMeshComponent", "Enabled": true},
+        {"Name": "PythonScriptPlugin", "Enabled": true, "TargetAllowList": ["Editor"]},
+        {"Name": "ModelingToolsEditorMode", "Enabled": false},
+        {"Name": "OpenXR", "Enabled": false}
+    ]
+}

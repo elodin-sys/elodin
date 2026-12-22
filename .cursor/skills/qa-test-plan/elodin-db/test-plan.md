@@ -27,7 +27,7 @@ Synthetic one-component DBs don't stress the database the way real use does. Thi
 | `video-stream` | DB-102 | **H.264 video** message log (`test-video`) from the GStreamer `elodinsink` plugin |
 | `sensor-camera` | DB-103 | GPU-rendered **`sensor_camera` RGBA streams** (RGB + thermal) |
 | `apollo` | DB-104 | **SITL** (external Rust LGC over UDP), **pre-1970 timestamps** (Apollo epoch via `start_timestamp`) |
-| `rc-jet` | DB-105 | **SITL external-control component** written only by a Rust controller; 54k samples @ 300 Hz over the full 3 min flight |
+| `rc-jet` | DB-105 | Stock ArduPlane in lockstep with a 300 Hz aircraft, pilot commands and servo telemetry over three minutes |
 
 then runs the **whole `elodin-db` command surface** over them. Coverage map (every subcommand/mode → its case):
 
@@ -305,25 +305,38 @@ nix develop --command elodin-db query --eql "lander.thrust" --offset -2 --limit 
 #### - [ ] DB-105 — Generate: rc-jet SITL DB (full duration)
 
 - **Priority:** P2 | **Mode:** agent | **Requires:** SDK-001
-- **Description:** Runs the **entire 3-minute** rc-jet flight in real time (300 Hz fixed-wing 6DOF) with the external Rust RC controller (s10 cargo recipe) writing the `external_control` component `bdx.control_commands` over Impeller. Proves a long, dense, dual-writer recording: the sim writes physics, the external controller writes commands, both land in one DB.
-- **Expected duration:** ~4 min (compile + 180 s real-time flight)
+- **Description:** Record the full three-minute BDX flight. A native pre-commit hook exchanges sensor and control data with stock ArduPlane and the Rust pilot. The simulation records the pilot, mode, actuator commands and aircraft motion in a single database.
+- **Expected duration:** About four minutes once the SITL runtime is built.
 
 **Steps**
 
 ```bash
-nix develop --command sh -c 'rm -rf /tmp/qa-db/rc-jet; ELODIN_DB_PATH=/tmp/qa-db/rc-jet QA_RUN_LOG=/tmp/qa-db/rcjet-gen.log bash .cursor/skills/qa-test-plan/examples/run_probe.sh examples/rc-jet/main.py 205 bdx.world_pos bdx.control_commands bdx.mach'
+nix develop --command bash -ec '
+  bash examples/rc-jet/sitl/build.sh --if-missing
+  db=/tmp/qa-db/rc-jet
+  rm -rf "$db"
+  ELODIN_NON_INTERACTIVE=1 ELODIN_MAX_TICKS=54000 ELODIN_RC_JET_SCRIPT=roll \
+  ELODIN_DB_PATH="$db" uv run python examples/rc-jet/main.py run --no-s10
+  elodin-db query --sql "select count(*) as positions, max(bdx_world_pos[7]) - min(bdx_world_pos[7]) as z_span from bdx_world_pos" "$db"
+  elodin-db query --sql "select min(bdx_airspeed), max(bdx_airspeed) from bdx_airspeed" "$db"
+  elodin-db query --sql "select min(bdx_aero_valid), max(bdx_aero_valid) from bdx_aero_valid" "$db"
+  elodin-db query --sql "select max(bdx_control_commands[2]) as max_aileron from bdx_control_commands" "$db"
+  elodin-db query --eql bdx.pilot "$db"
+  elodin-db query --eql bdx.status --offset -1 --limit 1 "$db"'
 ```
+
+Read the saved DB after the bounded simulation exits. This case runs without the camera renderer and does not need a live client.
 
 **Pass criteria**
 
-- [ ] `bdx.world_pos SAMPLES` ≈ 54000 (300 Hz × 180 s — the full flight)
-- [ ] `bdx.control_commands SAMPLES` > 5000 — written **only by the external Rust controller** (`external_control: true`), proving the SITL write path; values stay at the idle default `[0,0,0,0.3]` without a gamepad, which is expected
-- [ ] `bdx.mach` reaches a plausible cruise band (MAX ≈ 0.2–0.35, no NaN) and the jet covers kilometres (world_pos x/y grow to thousands of metres)
-- [ ] No traceback / panic
+- [ ] The DB has approximately 54,000 positions (300 Hz for 180 s) and spans several kilometres in ECEF Z.
+- [ ] The final `bdx.status` starts with `[1, 1, 1]` and its live tick count exceeds 40,000. `bdx.pilot` roll peaks at +0.20, then returns to zero.
+- [ ] The second element of `bdx.control_commands` shows a positive aileron response.
+- [ ] Airspeed remains in the 32–45 m/s cruise band, `bdx.aero_valid` stays 1 and there is no traceback or panic.
 
 **Result:**
 **Evidence:**
-**Notes:** AUTHOR-VALIDATED 2026-07-11 @822eb89a9: `bdx.world_pos` 54002 samples, flew (0,0,4500) → (11559, 8094, 1680) m; `bdx.control_commands` 7368 samples, constant [0,0,0,0.3] (idle stick, external writer confirmed); `bdx.mach` max 0.2836.
+**Notes:** Historical direct-control run, superseded by the FBWA checks above. AUTHOR-VALIDATED 2026-07-11 @822eb89a9: `bdx.world_pos` 54002 samples, flew (0,0,4500) → (11559, 8094, 1680) m; `bdx.control_commands` 7368 samples, constant [0,0,0,0.3] (idle stick, external writer confirmed); `bdx.mach` max 0.2836.
 
 ---
 
