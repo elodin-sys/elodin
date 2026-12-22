@@ -1,0 +1,256 @@
+{# Examples gallery page template #}
+{% extends "base.html" %}
+
+{% import 'macros/header.html' as macros_header -%}
+{% import 'macros/javascript.html' as macros_js -%}
+{% import 'macros/docs-sidebar.html' as macros_sidebar -%}
+
+{% block seo %}
+  {{ super() }}
+  {% set title_addition = "" %}
+  {% if page.title and config.title %}
+    {% set title = page.title %}
+    {% set title_addition = title_separator ~ config.title %}
+  {% elif page.title %}
+    {% set title = page.title %}
+  {% else %}
+    {% set title = config.title %}
+  {% endif %}
+
+  {% if page.description %}
+    {% set description = page.description %}
+  {% else %}
+    {% set description = config.description %}
+  {% endif %}
+  {% set created_time = page.date %}
+  {% set updated_time = page.updated %}
+  {% if current_section %}
+    {% set page_section = current_section %}
+  {% else %}
+    {% set page_section = "" %}
+  {% endif %}
+
+  {{ macros_head::seo(title=title, title_addition=title_addition, description=description, type="article", is_page=true, created_time=created_time, updated_time=updated_time, page_section=page_section) }}
+{% endblock seo %}
+
+{% block body %}
+<body class="docs single examples-page">
+  {% if page.ancestors | last %}
+    {% set ancestor = get_section(path=page.ancestors | last, metadata_only=true) %}
+    {% set current_section = ancestor.extra.nav_section %}
+    {% set current_section_color = ancestor.extra.color %}
+  {% endif %}
+  {% block header %}
+    {{ macros_header::header(current_section=current_section) }}
+  {% endblock header %}
+  <div class="wrap container tom-{{current_section_color}}" role="document">
+    <div class="content">
+      <div class="row flex-xxl-nowrap justify-content-center">
+        {{ macros_sidebar::docs_sidebar(current_section=current_section) }}
+        <main class="docs-content docs-content-wide col-lg-11 col-xl-12">
+          <h1>{{ page.title }}</h1>
+          {% if page.extra.lead %}
+          <p class="lead">{{ page.extra.lead | safe }}</p>
+          {% endif %}
+          <div class="examples-intro">{{ page.content | safe }}</div>
+
+          {% set catalog = load_data(path="data/examples.toml") %}
+          {% set items = catalog.examples | default(value=[]) %}
+
+          {% set_global official_count = 0 %}
+          {% set_global community_count = 0 %}
+          {% for item in items %}
+            {% if item.url is starting_with("https://github.com/elodin-sys/elodin/") %}
+              {% set_global official_count = official_count + 1 %}
+            {% else %}
+              {% set_global community_count = community_count + 1 %}
+            {% endif %}
+          {% endfor %}
+
+          <div class="examples-tabs" role="tablist" aria-label="Filter examples by source">
+            <button type="button" class="examples-tab active" role="tab" aria-selected="true" data-filter="all">
+              All <span class="examples-tab-count">{{ items | length }}</span>
+            </button>
+            <button type="button" class="examples-tab" role="tab" aria-selected="false" data-filter="official">
+              Official <span class="examples-tab-count">{{ official_count }}</span>
+            </button>
+            <button type="button" class="examples-tab" role="tab" aria-selected="false" data-filter="community">
+              Community <span class="examples-tab-count">{{ community_count }}</span>
+            </button>
+          </div>
+
+          <div class="examples-grid" id="examples-grid">
+            {% for item in items %}
+              {% if item.url is starting_with("https://github.com/elodin-sys/elodin/") %}
+                {% set kind = "official" %}
+                {% set kind_label = "Official" %}
+                {% set source_label = item.url | replace(from="https://github.com/elodin-sys/elodin/blob/main/", to="") | replace(from="https://github.com/elodin-sys/elodin/tree/main/", to="") | replace(from="/README.md", to="") %}
+              {% else %}
+                {% set kind = "community" %}
+                {% set kind_label = "Community" %}
+                {% set trimmed = item.url | replace(from="https://", to="") | replace(from="http://", to="") %}
+                {% set parts = trimmed | split(pat="/") %}
+                {% if parts | length >= 3 and parts[0] == "github.com" %}
+                  {% set source_label = parts[1] ~ "/" ~ parts[2] %}
+                {% else %}
+                  {% set source_label = parts[0] %}
+                {% endif %}
+              {% endif %}
+
+              <a
+                class="example-card"
+                href="{{ item.url | safe }}"
+                target="_blank"
+                rel="noopener noreferrer"
+                data-kind="{{ kind }}"
+              >
+                <div class="example-card-media">
+                  {% if item.video %}
+                    {% if item.video is starting_with("http://") or item.video is starting_with("https://") %}
+                      {% set video_url = item.video %}
+                    {% else %}
+                      {% set video_url = get_url(path=item.video) %}
+                    {% endif %}
+                    {% if item.poster %}
+                      {% if item.poster is starting_with("http://") or item.poster is starting_with("https://") %}
+                        {% set poster_url = item.poster %}
+                      {% else %}
+                        {% set poster_url = get_url(path=item.poster) %}
+                      {% endif %}
+                    {% else %}
+                      {% set poster_url = "" %}
+                    {% endif %}
+                    <video
+                      class="example-card-video"
+                      loop
+                      muted
+                      playsinline
+                      preload="none"
+                      {% if poster_url %}poster="{{ poster_url | safe }}"{% endif %}
+                      aria-label="{{ item.title }} playback preview"
+                    >
+                      <source src="{{ video_url | safe }}" type='video/mp4; codecs="av01.0.04M.08"'>
+                    </video>
+                  {% elif item.image %}
+                    {% if item.image is starting_with("http://") or item.image is starting_with("https://") %}
+                      {% set image_url = item.image %}
+                    {% else %}
+                      {% set image_url = get_url(path=item.image) %}
+                    {% endif %}
+                    <img
+                      class="example-card-image"
+                      src="{{ image_url | safe }}"
+                      alt="{{ item.title }}"
+                      loading="lazy"
+                    />
+                  {% endif %}
+                  <span class="example-badge example-badge-{{ kind }}">{{ kind_label }}</span>
+                </div>
+                <div class="example-card-body">
+                  <h2 class="example-card-title">{{ item.title }}</h2>
+                  <p class="example-card-desc">{{ item.description }}</p>
+                </div>
+                <div class="example-card-footer">
+                  <span class="example-card-source">{{ source_label }}</span>
+                  <span class="example-card-cta">README &rarr;</span>
+                </div>
+              </a>
+            {% endfor %}
+          </div>
+
+          <div class="examples-empty" id="examples-empty" hidden>
+            <p class="examples-empty-title">No community examples listed yet.</p>
+            <p class="examples-empty-text">
+              Built a simulation or flight software project with Elodin? Show it off in the Elodin Editor and add your repository to
+              <a href="https://github.com/elodin-sys/elodin/blob/main/docs/public/data/examples.toml" target="_blank" rel="noopener noreferrer"><code>docs/public/data/examples.toml</code></a>
+              or share it in <a href="https://github.com/elodin-sys/elodin/discussions/categories/show-and-tell" target="_blank" rel="noopener noreferrer">GitHub Discussions</a>.
+            </p>
+          </div>
+
+          <div class="footer-line-padding"></div>
+          <div class="footer-line"></div>
+          <div class="docs-navigation d-flex justify-content-between">
+            <a href="{{ get_url(path='@/home/apollo-lander.md') | safe }}">
+              <div>
+                <div class="footer-card">&larr; Apollo Lander</div>
+              </div>
+            </a>
+          </div>
+        </main>
+      </div>
+    </div>
+  </div>
+  {{ macros_js::javascript() }}
+  <script>
+    (function () {
+      const tabs = Array.from(document.querySelectorAll(".examples-tab"));
+      const cards = Array.from(document.querySelectorAll(".example-card"));
+      const empty = document.getElementById("examples-empty");
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const visibleVideos = new Set();
+
+      function syncVideo(video) {
+        const card = video.closest(".example-card");
+        const shouldPlay = !reduceMotion && card && !card.hidden && visibleVideos.has(video);
+        if (shouldPlay) {
+          if (video.paused) {
+            video.play().catch(function () {});
+          }
+        } else if (!video.paused) {
+          video.pause();
+        }
+      }
+
+      if ("IntersectionObserver" in window) {
+        const observer = new IntersectionObserver(
+          function (entries) {
+            entries.forEach(function (entry) {
+              const video = entry.target;
+              if (entry.isIntersecting) {
+                visibleVideos.add(video);
+              } else {
+                visibleVideos.delete(video);
+              }
+              syncVideo(video);
+            });
+          },
+          { rootMargin: "160px 0px", threshold: 0.05 }
+        );
+        document.querySelectorAll(".example-card-video").forEach(function (video) {
+          observer.observe(video);
+        });
+      }
+
+      function applyFilter(filter) {
+        let shown = 0;
+        cards.forEach(function (card) {
+          const match = filter === "all" || card.dataset.kind === filter;
+          card.hidden = !match;
+          if (match) {
+            shown += 1;
+          }
+          const video = card.querySelector(".example-card-video");
+          if (video) {
+            syncVideo(video);
+          }
+        });
+        if (empty) {
+          empty.hidden = shown > 0;
+        }
+      }
+
+      tabs.forEach(function (tab) {
+        tab.addEventListener("click", function () {
+          const filter = tab.dataset.filter;
+          tabs.forEach(function (btn) {
+            const active = btn === tab;
+            btn.classList.toggle("active", active);
+            btn.setAttribute("aria-selected", active ? "true" : "false");
+          });
+          applyFilter(filter);
+        });
+      });
+    })();
+  </script>
+</body>
+{% endblock body %}
