@@ -89,7 +89,7 @@ The probes are integrated with `el.Integrator.Rk78` in one-hour steps.
 
 ## Chapter 1
 
-`chapter1.py` runs Voyager 1 from Feb 22 to Feb 28, 1979 using
+`chapter1.py` runs Voyager 1 from Feb 22 to March 5, 1979 using
 just the Sun and Jupiter's gravity. It starts from a SPICE state and
 compares the result with the SPICE trajectory.
 
@@ -104,10 +104,7 @@ Voyager is integrated with `el.Integrator.Rk78`, an eighth-order
 Runge-Kutta method, in one-hour steps. Each step's 13 stages evaluate
 gravity at different times, so Jupiter's position is interpolated to
 each stage's time (`el.StageTime`) with a cubic through its SPICE
-positions and velocities at the start and end of the step. The
-integration error over the six days is about 2 mm; interpolating
-Jupiter linearly would cost about 6.5 m, and holding it at the midpoint
-of each step about 650 m.
+positions and velocities at the start and end of the step.
 
 ## Chapter 2
 
@@ -120,26 +117,26 @@ From `examples/voyager`:
 python chapter2.py run
 ```
 
-The remaining error against SPICE, about 1 km, comes from the model
-(only the Sun and Jupiter), not the integration.
+## Chapter 3
 
-## Jupiter flyby check
+Chapter 2 treats the Jupiter system as one mass at its barycenter.
+`chapter3.py` applies the same gravity calculation separately to Jupiter,
+Io, Europa, Ganymede and Callisto. Each body pulls on both Voyager and the Sun.
 
-Compare point-mass Jupiter, Jupiter with its four Galilean moons, and
-the same model with Jupiter's J2 term. Each run starts all three models
-from the same SPICE state. Elodin then advances the probe without resets
-or course corrections. The script compares position and velocity against
-SPICE at the time of the real probe's closest approach and once more afterward.
-
-From `examples/voyager`:
+From `examples/voyager`, download the moon ephemerides once after the Chapter 1 setup.
 
 ```bash
-bash download_spice_data.sh --validation
-python validate_jupiter.py --short  # Start 1 and 5 days out, check again 1 hour later
-python validate_jupiter.py          # Start 3 and 8 days out, check again 3 days later
+bash download_spice_data.sh --moons
+python chapter3.py run
 ```
 
-Run this in the same Elodin Python environment as the chapter scripts.
-It uses Elodin RK4 with SPICE positions at each step's midpoint. Add
-`--max-step 15` to halve the default 30-second step. Set
-`VOYAGER_SPICE_DIR` to reuse downloaded kernels (about 1.3 GB).
+All three chapters start from the same Voyager 1 state and run for 264
+hourly steps. The window ends at 00:00 UTC on March 5, about 12 hours
+before closest approach. SPICE provides the reference trajectory for
+comparison without correcting the simulated probe.
+
+| Chapter | Final position error (km) | Mean position error (km) | Final velocity error (m/s) |
+| --- | ---: | ---: | ---: |
+| 1 | 86.400 | 31.587 | 0.513 |
+| 2 | 42.763 | 2.589 | 1.585 |
+| 3 | 9.304 | 1.770 | 0.390 |
