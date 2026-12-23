@@ -455,6 +455,12 @@ class MissionController:
             if gate is None or gate.track is TrackState.LOST:
                 self._enter_fault("lost_track", sim_time)
                 return self._fault_control(nav)
+            if self.phase is GuidancePhase.ARM and gate.track is not TrackState.TRACKING:
+                # A coast is not a lost track, but it is not enough to arm.
+                self._arm_requested = False
+                self._arm_requested_at = None
+                self._observe_pad(sim_time, nav)
+                return SemanticControl.safe()
             if gate.index == self._gate.index:
                 self._gate = gate
                 self._target = self._standoff_target(self._gate, self.config.standoff_distance_m)
@@ -560,6 +566,8 @@ class MissionController:
 
         if self.phase is GuidancePhase.ACQUIRE:
             if self._vision and self._gate.track is not TrackState.TRACKING:
+                # The seconds spent untracked are not part of the acquire dwell.
+                self._dwell_since = None
                 if self._untracked_since is None:
                     self._untracked_since = sim_time
                 elif sim_time - self._untracked_since >= VISION_TRACK_WAIT_S:

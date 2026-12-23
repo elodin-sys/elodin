@@ -228,6 +228,26 @@ def step(ns, ctx, tick):
     ns["_sitl_post_step"](tick, ctx)
 
 
+def test_failed_sensor_read_stops_vision_and_shadow_before_a_zero_imu_step():
+    ns, ctx = callback_namespace()
+    pipeline = Mock()
+    ns["shadow_pipeline"] = pipeline
+    ns["guidance_mode"] = GuidanceMode.VISION
+    source = Mock()
+    source.phase = GuidancePhase.ARM
+    source.tracking = False
+    source.update.return_value = SemanticControl.safe()
+    ns["command_source"] = source
+    ctx.fail_read = True
+
+    with pytest.raises(RuntimeError, match="refusing to integrate a fabricated IMU sample"):
+        step(ns, ctx, 10)
+
+    source.update.assert_not_called()
+    pipeline.observe.assert_not_called()
+    assert ctx.stopped
+
+
 def test_packet_clock_continues_from_warmup_into_simulation():
     ns, ctx = callback_namespace()
     bridge = ns["bridge"][0]

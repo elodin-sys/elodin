@@ -49,6 +49,7 @@ class _HoldSample:
     sim_time: float
     error: Vec3
     cumulative_squared_error_integral: float
+    cumulative_tracked_s: float = 0.0
     tracking: bool | None = None
 
     @property
@@ -62,6 +63,7 @@ class _HoldWindow:
     end_time: float
     rms_error_m: float
     sample_count: int
+    tracking_fraction: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,8 +198,6 @@ class StandoffHoldReferee:
         self._min_tracking_fraction = min_tracking_fraction
         self._result_label = result_label
         self._guidance_input = guidance_input
-        self._window_tracking: float | None = None
-        self._passed_tracking: float | None = None
 
     @property
     def gate_crossed(self) -> bool:
@@ -285,6 +285,7 @@ class StandoffHoldReferee:
             elif len(self._samples) >= self._max_samples:
                 self._reset_candidate("sample_capacity")
 
+        tracked = bool(tracking) if self._min_tracking_fraction is not None else None
         if self._samples:
             previous = self._samples[-1]
             delta_t = sim_time - previous.sim_time
@@ -295,14 +296,17 @@ class StandoffHoldReferee:
             if not math.isfinite(cumulative):
                 self._reset_candidate("invalid_truth")
                 return
+            tracked_s = previous.cumulative_tracked_s + (delta_t if previous.tracking else 0.0)
         else:
             cumulative = 0.0
+            tracked_s = 0.0
         self._samples.append(
             _HoldSample(
                 float(sim_time),
                 error,
                 cumulative,
-                bool(tracking) if self._min_tracking_fraction is not None else None,
+                tracked_s,
+                tracked,
             )
         )
         self._evaluate_latest_window()
@@ -340,16 +344,16 @@ class StandoffHoldReferee:
             )
         squared_error_integral = end.cumulative_squared_error_integral - start_integral
         rms = math.sqrt(max(0.0, squared_error_integral / self.duration_s))
+        fraction = None
+        if self._min_tracking_fraction is not None:
+            fraction = self._tracking_fraction(start_time, first, end)
         window = _HoldWindow(
             start_time=start_time,
             end_time=end.sim_time,
             rms_error_m=rms,
             sample_count=len(self._samples),
+            tracking_fraction=fraction,
         )
-        fraction = None
-        if self._min_tracking_fraction is not None:
-            fraction = self._tracking_fraction(start_time, end.sim_time)
-            self._window_tracking = fraction
         if self._best_window is None or rms < self._best_window.rms_error_m:
             self._best_window = window
         tracking_ok = self._min_tracking_fraction is None or (
@@ -357,7 +361,6 @@ class StandoffHoldReferee:
         )
         if rms <= self.threshold_m + 1.0e-12 and tracking_ok and self._passed_window is None:
             self._passed_window = window
-            self._passed_tracking = fraction
             self._reason = "qualified"
         elif (
             self._min_tracking_fraction is not None
@@ -391,31 +394,18 @@ class StandoffHoldReferee:
             eligible_samples=self._eligible_samples,
             reason=reason,
             label=self._result_label,
-            tracking_fraction=(
-                self._passed_tracking if self._passed_window is not None else self._window_tracking
-            ),
+            tracking_fraction=None if window is None else window.tracking_fraction,
             min_tracking_fraction=self._min_tracking_fraction,
             guidance_input=self._guidance_input,
         )
 
-    def _tracking_fraction(self, start_time: float, end_time: float) -> float:
-        total = 0.0
-        tracked = 0.0
-        previous_time: float | None = None
-        previous_flag = False
-        for sample in self._samples:
-            if previous_time is not None:
-                left = max(previous_time, start_time)
-                right = min(sample.sim_time, end_time)
-                if right > left:
-                    span = right - left
-                    total += span
-                    if previous_flag:
-                        tracked += span
-            previous_time = sample.sim_time
-            previous_flag = bool(sample.tracking)
-            if sample.sim_time >= end_time:
-                break
-        if total <= 0.0:
+    def _tracking_fraction(self, start_time: float, first: _HoldSample, end: _HoldSample) -> float:
+        """Time-weighted tracking share of ``[start_time, end]`` from the running integral."""
+
+        start_tracked = first.cumulative_tracked_s
+        if start_time > first.sim_time and first.tracking:
+            start_tracked += start_time - first.sim_time
+        duration = end.sim_time - start_time
+        if duration <= 0.0:
             return 0.0
-        return tracked / total
+        return (end.cumulative_tracked_s - start_tracked) / duration

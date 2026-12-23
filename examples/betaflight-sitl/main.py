@@ -724,6 +724,14 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
         if tick > 5:
             print(f"[SITL] Warning: Could not read sensor data: {e}")
         buf.timestamp = packet_time
+        if guidance_mode is GuidanceMode.VISION or shadow_pipeline is not None:
+            message = (
+                f"sensor read failed at tick {tick}: {e}; "
+                "refusing to integrate a fabricated IMU sample"
+            )
+            print(f"[SITL] {message}")
+            ctx.stop_recipes()
+            raise RuntimeError(message) from e
 
     # Send the command retained on the previous tick. A command change resets
     # all sixteen channels, including the ten unused channels, to deterministic

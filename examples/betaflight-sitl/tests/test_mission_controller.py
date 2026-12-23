@@ -361,6 +361,29 @@ def test_vision_arm_waits_again_when_the_pad_track_clears() -> None:
     assert not controller.on_pad
 
 
+def test_vision_arm_resets_when_tracking_drops_before_takeoff() -> None:
+    controller = MissionController(vision=True)
+    controller.update(1.0, nav(), gate())
+    armed = controller.update(5.0, nav(), gate())
+    assert armed.armed
+
+    coasting = controller.update(5.1, nav(), gate(track=TrackState.COASTING))
+    assert controller.phase is GuidancePhase.ARM
+    assert controller.on_pad
+    assert not coasting.armed
+    assert controller.failure_reason is None
+
+    still_waiting = controller.update(5.7, nav(), gate(track=TrackState.COASTING))
+    assert controller.phase is GuidancePhase.ARM
+    assert not still_waiting.armed
+
+    resumed = controller.update(5.8, nav(), gate())
+    assert resumed.armed
+    assert controller.phase is GuidancePhase.ARM
+    controller.update(6.4, nav(), gate())
+    assert controller.phase is GuidancePhase.TAKEOFF
+
+
 def test_vision_refreshes_the_same_gate_instead_of_latching_once() -> None:
     controller = MissionController(vision=True)
     controller.update(0.0, nav(), gate())
@@ -394,6 +417,25 @@ def test_vision_acquire_holds_then_faults_after_three_untracked_seconds() -> Non
     assert controller.phase is GuidancePhase.FAULT
     assert controller.failure_reason == "track_timeout"
     assert faulted.armed
+
+
+def test_vision_acquire_dwell_restarts_after_a_tracking_gap() -> None:
+    controller = _vision_acquire()
+    controller.update(8.0, nav((6.0, 0.0, 1.8)), gate())
+    controller.update(8.9, nav((6.0, 0.0, 1.8)), gate())
+    assert controller.phase is GuidancePhase.ACQUIRE
+
+    coasting = controller.update(9.1, nav((6.0, 0.0, 1.8)), gate(track=TrackState.COASTING))
+    assert controller.phase is GuidancePhase.ACQUIRE
+    assert controller.failure_reason is None
+    assert coasting.armed
+    assert controller._dwell_since is None
+
+    resumed = controller.update(9.2, nav((6.0, 0.0, 1.8)), gate())
+    assert controller.phase is GuidancePhase.ACQUIRE
+    assert resumed.armed
+    controller.update(10.2, nav((6.0, 0.0, 1.8)), gate())
+    assert controller.phase is GuidancePhase.HOLD
 
 
 def test_vision_lost_descends_to_the_pad_and_disarms() -> None:
