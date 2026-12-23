@@ -1,6 +1,8 @@
 use std::{net::SocketAddr, sync::Arc};
 
-use tonic::{Request, Status, codec::CompressionEncoding, service::interceptor::InterceptedService};
+use tonic::{
+    Request, Status, codec::CompressionEncoding, service::interceptor::InterceptedService,
+};
 
 use crate::DB;
 

@@ -2914,9 +2914,12 @@ mod tests {
         });
         let (tx, mut responses, accept) = open_transport_session(&mut client, req).await;
         let handle = accept.message_handles["TypedMessage"];
-        tx.send(batch_request(1, vec![typed_row(handle, 5_000_000, [true, false])]))
-            .await
-            .unwrap();
+        tx.send(batch_request(
+            1,
+            vec![typed_row(handle, 5_000_000, [true, false])],
+        ))
+        .await
+        .unwrap();
         assert_eq!(ack(&next_response(&mut responses).await), Some(1));
         drop(tx);
     }
