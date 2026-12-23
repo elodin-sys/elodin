@@ -14,4 +14,4 @@ order = 5
 icon = ""
 +++
 
-Built something with Elodin? Follow [CONTRIBUTING.md](https://github.com/elodin-sys/elodin/blob/main/CONTRIBUTING.md) to share your project with Elodin Editor visuals, or open a PR adding an entry to [`docs/public/data/examples.toml`](https://github.com/elodin-sys/elodin/blob/main/docs/public/data/examples.toml).
+Building something with Elodin? See [CONTRIBUTING.md](https://github.com/elodin-sys/elodin/blob/main/CONTRIBUTING.md); showcase your Elodin Editor visuals by opening a PR with an entry [`here`](https://github.com/elodin-sys/elodin/blob/main/docs/public/data/examples.toml).
