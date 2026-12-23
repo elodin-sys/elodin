@@ -114,3 +114,7 @@ You must register the key as a signing key even if it is already registered as a
 ### Verify
 
 Commit and push as usual. Your commits should now display the **Verified** badge on GitHub.
+
+## License
+
+By contributing to Elodin, you agree that your contributions will be licensed under the [Apache License, Version 2.0](./LICENSE-APACHE2) and [MIT License](./LICENSE-MIT).
