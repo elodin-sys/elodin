@@ -1191,7 +1191,15 @@ fn spawn_thermal_mask_proxies(
                 Name::new("thermal mask proxy"),
             ));
         }
-        inspected.insert(mesh_entity);
+        // Only permanently stop re-checking a mesh once its ancestor chain
+        // actually resolved to an Object3DState. If `object` is still
+        // `None` here, the entity's hierarchy may simply not be fully
+        // linked up yet on this frame (e.g. during initial GLB scene
+        // spawn), and should be retried on a later frame rather than
+        // blacklisted forever.
+        if object.is_some() {
+            inspected.insert(mesh_entity);
+        }
     }
 }
 
@@ -2526,5 +2534,118 @@ mod tests {
         update_auto_agc(&mut world, &[temp_map_frame(&[150; 1000], 0)]);
         let settings = world.get::<SensorOutputSettings>(camera).unwrap();
         assert!(settings.agc.y - settings.agc.x >= 2.0 - 1.0e-3);
+    }
+
+    fn object_3d_state(eql: &str) -> Object3DState {
+        Object3DState {
+            compiled_expr: None,
+            scale_expr: None,
+            scale_error: None,
+            error_covariance_cholesky_expr: None,
+            error_covariance_expr: None,
+            last_pose_kernel_input: None,
+            last_cov_kernel_input: None,
+            joint_animations: Vec::new(),
+            data: impeller_wkt::Object3D {
+                eql: eql.to_string(),
+                mesh: impeller_wkt::Object3DMesh::Mesh {
+                    mesh: impeller_wkt::Mesh::Sphere { radius: 0.1 },
+                    material: impeller_wkt::Material::with_color(impeller_wkt::Color::rgb(
+                        1.0, 1.0, 1.0,
+                    )),
+                },
+                frame: None,
+                frame_orientation: None,
+                orientation: Default::default(),
+                sensor_visible: true,
+                kernel: None,
+                icon: None,
+                thrusters: Vec::new(),
+                mesh_visibility_range: None,
+                node_id: impeller_wkt::NodeId::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn spawn_thermal_mask_proxies_retries_until_ancestor_object_state_attaches() {
+        let mut world = World::new();
+        world.insert_resource(ThermalTagConfigs(vec![ThermalTagConfig {
+            entity_name: "heat_source".to_string(),
+            temperature_c: 400.0,
+            emissivity: 0.9,
+        }]));
+        world.insert_resource(Assets::<StandardMaterial>::default());
+
+        let mut meshes = Assets::<Mesh>::default();
+        let mesh_handle =
+            meshes.add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
+        world.insert_resource(meshes);
+
+        let parent = world.spawn_empty().id();
+        world.spawn((Mesh3d(mesh_handle), ChildOf(parent)));
+
+        let system_id = world.register_system(spawn_thermal_mask_proxies);
+
+        // Frame 1: the mesh is observed before its ancestor has an
+        // Object3DState -- exactly what can happen on the first frame a
+        // GLB hierarchy spawns, if the components don't all land together.
+        world.run_system(system_id).expect("system runs");
+        assert_eq!(
+            world.query::<&ThermalMaskProxy>().iter(&world).count(),
+            0,
+            "no Object3DState yet, so correctly no proxy spawned this frame"
+        );
+
+        // Frame 2: the hierarchy catches up and the ancestor gets its
+        // Object3DState a frame late.
+        world
+            .entity_mut(parent)
+            .insert(object_3d_state("heat_source.world_pos"));
+        world.run_system(system_id).expect("system runs");
+
+        assert_eq!(
+            world.query::<&ThermalMaskProxy>().iter(&world).count(),
+            1,
+            "the mesh entity's ancestor only resolved to the heat_source tag \
+             on frame 2; the one-shot `inspected` cache must not permanently \
+             blacklist it on frame 1 just because the object chain wasn't \
+             ready yet"
+        );
+    }
+
+    #[test]
+    fn spawn_thermal_mask_proxies_does_not_reconsider_a_resolved_but_untagged_mesh() {
+        // A mesh whose ancestor resolves immediately but to an object with
+        // no matching thermal tag (e.g. the drone's own body) should be
+        // marked inspected right away and never re-checked -- confirming
+        // the fix only retries entities whose object chain genuinely
+        // wasn't resolved yet, not every non-matching mesh forever.
+        let mut world = World::new();
+        world.insert_resource(ThermalTagConfigs(vec![ThermalTagConfig {
+            entity_name: "heat_source".to_string(),
+            temperature_c: 400.0,
+            emissivity: 0.9,
+        }]));
+        world.insert_resource(Assets::<StandardMaterial>::default());
+
+        let mut meshes = Assets::<Mesh>::default();
+        let mesh_handle =
+            meshes.add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
+        world.insert_resource(meshes);
+
+        let parent = world.spawn(object_3d_state("drone.world_pos")).id();
+        world.spawn((Mesh3d(mesh_handle), ChildOf(parent)));
+
+        let system_id = world.register_system(spawn_thermal_mask_proxies);
+        world.run_system(system_id).expect("system runs");
+        world.run_system(system_id).expect("system runs");
+
+        assert_eq!(
+            world.query::<&ThermalMaskProxy>().iter(&world).count(),
+            0,
+            "an untagged mesh should stay untagged across frames, not \
+             suddenly match"
+        );
     }
 }
