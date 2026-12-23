@@ -1,6 +1,8 @@
 use std::{net::SocketAddr, sync::Arc};
 
-use tonic::{Request, Status, service::interceptor::InterceptedService};
+use tonic::{
+    Request, Status, codec::CompressionEncoding, service::interceptor::InterceptedService,
+};
 
 use crate::DB;
 
@@ -96,6 +98,8 @@ async fn router(
     let auth_token = Arc::new(auth_token);
     let authenticate = move |request: Request<()>| authorize(request, auth_token.as_deref());
     let ingest = IngestServiceServer::new(ingest::IngestServiceImpl::new(db.clone()))
+        .accept_compressed(CompressionEncoding::Zstd)
+        .send_compressed(CompressionEncoding::Zstd)
         .max_decoding_message_size(ingest::MAX_GRPC_MESSAGE_SIZE)
         .max_encoding_message_size(ingest::MAX_GRPC_MESSAGE_SIZE);
     let admin = AdminServiceServer::new(admin::AdminServiceImpl::new(db.clone()))

@@ -1,5 +1,5 @@
 # The URL the site will be built for
-base_url = "/"
+base_url = "https://docs.elodin.systems"
 title = "Elodin"
 description = "Documentation Resources for the Elodin Platform."
 
@@ -67,7 +67,11 @@ repo_branch = "main"
 [extra.open]
 enable = true
 # this image will be used as fallback if a page has no image of its own
-image = "logo.png"
+image = "og-image.png"
+image_width = 1200
+image_height = 630
+image_alt = "Elodin Docs — Aerospace simulation, 3D Editor, telemetry database, and flight software"
+site_name = "Elodin Docs"
 twitter_site = "elodinsystems"
 twitter_creator = "elodinsystems"
 # facebook_author = "?"

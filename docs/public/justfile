@@ -17,3 +17,17 @@ encode file_path:
     echo "Encoding {{file_path}} to $av1_path"
     rm -f $av1_path
     ffmpeg -i {{file_path}} -loglevel error -an -f yuv4mpegpipe - | rav1e - -o - | ffmpeg -loglevel error -f ivf -i - -c:v copy -strict experimental $av1_path
+
+encode-tile name file_path start="0" duration="8":
+    #!/usr/bin/env sh
+    set -eu
+    docs_dir="{{justfile_directory()}}"
+    out_dir="$docs_dir/static/assets/examples"
+    mkdir -p "$out_dir"
+    av1_path="$out_dir/{{name}}.av1.mp4"
+    poster_path="$out_dir/{{name}}.webp"
+    ffmpeg -y -loglevel error -ss {{start}} -t {{duration}} -i {{file_path}} \
+        -vf "scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2:color=#0f0e0d,fps=24" \
+        -c:v libsvtav1 -crf 36 -preset 6 -pix_fmt yuv420p -g 48 -movflags +faststart -an "$av1_path"
+    ffmpeg -y -loglevel error -ss 4 -i "$av1_path" -vframes 1 -c:v libwebp -quality 82 "$poster_path"
+    echo "Wrote $av1_path and $poster_path"

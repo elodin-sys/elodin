@@ -53,7 +53,9 @@ use impeller_wkt::{
 
 const SENSOR_CAMERA_CONFIG_WARMUP_CYCLES: usize = 600;
 const SENSOR_CAMERA_PRIME_CYCLES: usize = 60;
-const MAX_CADENCE_DEBT_TICKS: i64 = 30;
+// Bound debt replay below the 63 ms sensor-camera latency budget so brief GPU jitter
+// catches up without dropping frames, while larger stalls jump straight back to live.
+const MAX_CADENCE_DEBT_TICKS: i64 = 3;
 const GATE_STALL_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A headless Bevy app dedicated to sensor camera rendering.
@@ -1638,9 +1640,9 @@ mod tests {
             Some(Timestamp(t0.0 + interval))
         );
 
-        let horizon = Timestamp(t0.0 + 3 * interval + 100);
+        let horizon = Timestamp(t0.0 + MAX_CADENCE_DEBT_TICKS * interval + 100);
         let mut previous = t0;
-        for tick in 1..=3 {
+        for tick in 1..=MAX_CADENCE_DEBT_TICKS {
             let due = next_due_ts(Some(previous), horizon, interval).unwrap();
             assert_eq!(due, Timestamp(t0.0 + tick * interval));
             previous = due;

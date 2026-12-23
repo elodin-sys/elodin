@@ -37,5 +37,30 @@ Put that output into `content/reference/elodin-cli.md`, replacing everything bel
 ./justfile <path/to/video>
 ```
 
+### Examples Gallery
+
+Add a card to `/home/examples/` in two steps:
+
+1. Encode an 8-second looping AV1 clip and WebP poster from an Elodin Editor recording (or drop a static image under `static/assets/examples/`):
+
+```sh
+just encode-tile my-example path/to/recording.mov 0 8
+```
+
+This writes `static/assets/examples/my-example.av1.mp4` and `static/assets/examples/my-example.webp`.
+
+2. Append an entry to [`data/examples.toml`](./data/examples.toml):
+
+```toml
+[[examples]]
+title = "My Example"
+description = "Short 1-2 line summary of the simulation."
+video = "assets/examples/my-example.av1.mp4" # or use `image = "..."` instead
+poster = "assets/examples/my-example.webp"
+url = "https://github.com/owner/repo/blob/main/README.md"
+```
+
+Cards are tagged `Official` automatically when `url` starts with `https://github.com/elodin-sys/elodin/`, and `Community` otherwise. Run `zola serve` to preview.
+
 ### Deployment
 see [DEPLOYMENT.md](./DEPLOYMENT.md)
