@@ -1,0 +1,200 @@
+# Official and community examples displayed at /home/examples/.
+# Entries whose `url` starts with `https://github.com/elodin-sys/elodin/` are
+# tagged Official automatically; all other URLs are tagged Community.
+#
+# Each entry accepts:
+#   title       - Card heading
+#   description - Short 1-2 line summary
+#   url         - Link to the example's README.md (or repository)
+#   video       - Looping AV1 MP4 path under static/ (or https:// URL)
+#   poster      - Optional still frame shown before video loads
+#   image       - Alternative to video for static-image cards
+
+[[examples]]
+title = "Falcon 9 RTLS"
+description = "Full launch-to-landing 6-DOF booster in ECEF with Rust flight software, truth-replay ghost, and cinematic Earth."
+video = "assets/examples/falcon9.av1.mp4"
+poster = "assets/examples/falcon9.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/falcon9/README.md"
+
+[[examples]]
+title = "Apollo 11 Lunar Lander"
+description = "Powered descent SITL with an external Rust Lunar Guidance Computer, truth ghost, plumes, and Monte Carlo calibration."
+video = "assets/examples/apollo-lander.av1.mp4"
+poster = "assets/examples/apollo-lander.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/apollo-lander/README.md"
+
+[[examples]]
+title = "BDX RC Jet"
+description = "Turbine jet over Mojave driven by stock ArduPlane 4.7.1 SITL and a Rust pilot with onboard RGB and LWIR cameras."
+video = "assets/examples/rc-jet.av1.mp4"
+poster = "assets/examples/rc-jet.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/rc-jet/README.md"
+
+[[examples]]
+title = "Quadcopter & Quadplane"
+description = "6-DOF multirotor with motor mixing, cascaded PID control, realistic sensor models, and MEKF attitude estimation."
+video = "assets/examples/drone.av1.mp4"
+poster = "assets/examples/drone.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/drone/README.md"
+
+[[examples]]
+title = "Drone Throw-Recovery Policy"
+description = "PPO recovery policy trained with World.to_jax and deployed directly inside the Cranelift simulation graph."
+video = "assets/examples/drone-policy.av1.mp4"
+poster = "assets/examples/drone-policy.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/drone-policy/README.md"
+
+[[examples]]
+title = "Betaflight SITL"
+description = "Real Betaflight flight controller running in 8 kHz lockstep over UDP with multi-rate IMU and race-gate guidance."
+video = "assets/examples/betaflight-sitl.av1.mp4"
+poster = "assets/examples/betaflight-sitl.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/betaflight-sitl/README.md"
+
+[[examples]]
+title = "Crazyflie Educational Labs"
+description = "Quadcopter control labs where the same C flight controller runs unchanged in SITL and on Crazyflie hardware."
+video = "assets/examples/crazyflie-edu.av1.mp4"
+poster = "assets/examples/crazyflie-edu.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/crazyflie-edu/README.md"
+
+[[examples]]
+title = "Model Rocket"
+description = "6-DOF model rocket with thrust curves, aerodynamic lookup tables, PID fin stabilization, and EQL telemetry plots."
+video = "assets/examples/rocket.av1.mp4"
+poster = "assets/examples/rocket.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/rocket/README.md"
+
+[[examples]]
+title = "CubeSat ADCS"
+description = "Orbiting CubeSat under EGM08 spherical-harmonic gravity with sun sensors, magnetometer, MEKF, LQR, and reaction wheels."
+video = "assets/examples/cube-sat.av1.mp4"
+poster = "assets/examples/cube-sat.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/cube-sat/README.md"
+
+[[examples]]
+title = "Voyager 1 & 2"
+description = "Deep-space planetary gravity trajectories for Voyager 1 and 2 overlaid against NASA SPICE ephemeris truth."
+video = "assets/examples/voyager.av1.mp4"
+poster = "assets/examples/voyager.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/voyager/README.md"
+
+[[examples]]
+title = "Solar System N-Body"
+description = "All-pairs gravitational simulation of the solar system with GraphQuery edges and CSV ephemeris truth overlays."
+video = "assets/examples/n-body.av1.mp4"
+poster = "assets/examples/n-body.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/n-body/README.md"
+
+[[examples]]
+title = "Three-Body Orbit"
+description = "Stable periodic Broucke three-body orbit modeled with bidirectional GraphQuery gravity edges."
+video = "assets/examples/three-body.av1.mp4"
+poster = "assets/examples/three-body.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/three-body/README.md"
+
+[[examples]]
+title = "Many Agents (24x 1 kHz)"
+description = "24 autonomous agents at 1 kHz with compiled native controller hooks, an overhead sensor camera, and witness replay."
+video = "assets/examples/many-agents.av1.mp4"
+poster = "assets/examples/many-agents.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/many-agents/README.md"
+
+[[examples]]
+title = "Monte Carlo SITL"
+description = "Minimal plant-and-controller UDP SITL setup demonstrating sampling specs, worker port slots, and scoring hooks."
+video = "assets/examples/monte-carlo.av1.mp4"
+poster = "assets/examples/monte-carlo.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/monte-carlo/README.md"
+
+[[examples]]
+title = "Bouncing Ball"
+description = "Gravity, aerodynamic drag, wind gusts, and ground bounce in the smallest end-to-end 6-DOF Elodin simulation."
+video = "assets/examples/ball.av1.mp4"
+poster = "assets/examples/ball.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/ball/README.md"
+
+[[examples]]
+title = "Dzhanibekov Effect"
+description = "Tennis-racket theorem flip of a torque-free T-handle integrated with Dormand-Prince 5(4) and live step-error plots."
+video = "assets/examples/dzhanibekov-effect.av1.mp4"
+poster = "assets/examples/dzhanibekov-effect.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/dzhanibekov-effect/README.md"
+
+[[examples]]
+title = "Rotating Cube & Gauges"
+description = "Constant-spin rigid body demonstrating geodetic position gauges, NED/ECEF attitude gimbals, and component monitors."
+video = "assets/examples/rotating-cube.av1.mp4"
+poster = "assets/examples/rotating-cube.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/rotating-cube/README.md"
+
+[[examples]]
+title = "Geodetic Frames"
+description = "Earth-scale ECEF, NED, and ENU reference markers, orbital trails, and coordinate-axis arrows across multi-frame views."
+video = "assets/examples/geo-frames.av1.mp4"
+poster = "assets/examples/geo-frames.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/geo-frames/README.md"
+
+[[examples]]
+title = "Sensor Camera"
+description = "Bouncing spheres carrying onboard RGB and thermal sensor cameras rendered headless into synchronized video panels."
+video = "assets/examples/sensor-camera.av1.mp4"
+poster = "assets/examples/sensor-camera.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/sensor-camera/README.md"
+
+[[examples]]
+title = "Ellipsoid Frustum Coverage"
+description = "Quadcopter flying inside a 3D ellipsoid with live camera frustum intersection volume and far-plane projection."
+video = "assets/examples/ellipsoid.av1.mp4"
+poster = "assets/examples/ellipsoid.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/ellipsoid/README.md"
+
+[[examples]]
+title = "Covariance Ellipsoids"
+description = "3D uncertainty ellipsoids comparing direct covariance matrices and Cholesky factor representations in the Editor."
+video = "assets/examples/covariance-ellipsoids.av1.mp4"
+poster = "assets/examples/covariance-ellipsoids.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/covariance-ellipsoids/README.md"
+
+[[examples]]
+title = "Display Kernels"
+description = "Python schematic with JIT-compiled @ui.kernel expressions driving real-time ellipsoids and derived telemetry plots."
+video = "assets/examples/display-kernels.av1.mp4"
+poster = "assets/examples/display-kernels.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/display-kernels/README.md"
+
+[[examples]]
+title = "Video Stream"
+description = "Live GStreamer H.264 stream ingested into Elodin DB via elodinsink and played back inside Editor video panels."
+video = "assets/examples/video-stream.av1.mp4"
+poster = "assets/examples/video-stream.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/video-stream/README.md"
+
+[[examples]]
+title = "Video Sources"
+description = "Unified video_stream schematic panel switching seamlessly between sensor cameras, live H.264 streams, and imported MP4s."
+video = "assets/examples/video-sources.av1.mp4"
+poster = "assets/examples/video-sources.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/video-sources/README.md"
+
+[[examples]]
+title = "Read Video"
+description = "Reading synchronized RGBA and H.264 frames from sensor cameras and imported MP4 recordings via read_video_at."
+video = "assets/examples/read-video.av1.mp4"
+poster = "assets/examples/read-video.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/read-video/README.md"
+
+[[examples]]
+title = "Log Streaming"
+description = "Structured log streaming from an external C++ client into Elodin DB and the live Editor log panel."
+video = "assets/examples/logstream.av1.mp4"
+poster = "assets/examples/logstream.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/logstream/README.md"
+
+[[examples]]
+title = "Standalone elodin.db Client"
+description = "Plain Python client streaming a synthetic Crazyflie figure-8 with animated rotors and telemetry directly into Elodin DB."
+video = "assets/examples/db-client.av1.mp4"
+poster = "assets/examples/db-client.webp"
+url = "https://github.com/elodin-sys/elodin/blob/main/examples/db-client/README.md"
