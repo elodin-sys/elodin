@@ -77,14 +77,17 @@
   <meta name="twitter:card" content="summary_large_image">
   {% if page.extra.images %}
     {% for image in page.extra.images %}
-      <meta property="twitter:image" content="{{ get_url(path=image) | safe }}">
+      <meta name="twitter:image" content="{{ get_url(path=image) | safe }}">
     {% endfor %}
   {% elif section.extra.images %}
     {% for image in section.extra.images %}
-      <meta property="twitter:image" content="{{ get_url(path=image) | safe }}">
+      <meta name="twitter:image" content="{{ get_url(path=image) | safe }}">
     {% endfor %}
   {% elif config.extra.open.image %}
-    <meta name="twitter:image" content="{{ config.base_url | safe }}/{{ config.extra.open.image }}">
+    <meta name="twitter:image" content="{{ get_url(path=config.extra.open.image) | safe }}">
+    {% if config.extra.open.image_alt %}
+      <meta name="twitter:image:alt" content="{{ config.extra.open.image_alt }}">
+    {% endif %}
   {% endif %}
   <meta name="twitter:title" content="{{ title }}">
   <meta name="twitter:description" content="{{ description }}">
@@ -105,11 +108,22 @@
       <meta property="og:image" content="{{ get_url(path=image) | safe }}">
     {% endfor %}
   {% elif config.extra.open.image %}
-    <meta property="og:image" content="{{ config.base_url | safe }}/{{ config.extra.open.image }}">
+    <meta property="og:image" content="{{ get_url(path=config.extra.open.image) | safe }}">
+    {% if config.extra.open.image_width %}
+      <meta property="og:image:width" content="{{ config.extra.open.image_width }}">
+    {% endif %}
+    {% if config.extra.open.image_height %}
+      <meta property="og:image:height" content="{{ config.extra.open.image_height }}">
+    {% endif %}
+    {% if config.extra.open.image_alt %}
+      <meta property="og:image:alt" content="{{ config.extra.open.image_alt }}">
+    {% endif %}
   {% endif %}
 
-  <meta property="og:updated_time" content="{{ updated_time }}">
-  <meta property="og:site_name" content="{{ title }}">
+  {% if updated_time %}
+    <meta property="og:updated_time" content="{{ updated_time }}">
+  {% endif %}
+  <meta property="og:site_name" content="{{ config.extra.open.site_name | default(value=config.title) }}">
 
   {% if config.extra.open.audio %}
     <meta property="og:audio" content="{{ config.extra.open.audio }}">
