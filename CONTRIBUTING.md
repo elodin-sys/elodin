@@ -61,3 +61,60 @@ In practice, you have to convince us a human wrote your PR. Pull requests that r
 - We want small, clear, idiomatic changes rather than speculative wrappers and robotic prose.
 
 This policy is inspired by [Mycelium's AI Policy](https://github.com/hawkw/mycelium/commit/b77e854bcbbe7c64f644e4c6ceeaebb74c80c79a).
+
+## Signing Commits
+
+Contributors are encouraged to sign their commits so they appear as **Verified** on GitHub. 
+
+### Check SSH Key
+
+Check for an SSH key.
+
+```sh
+cat ~/.ssh/id_ed25519.pub
+```
+
+If you don't already have an SSH key, generate one:
+
+```sh
+ssh-keygen -t ed25519 -C "your-email@example.com"
+```
+
+> [!TIP]
+> If your SSH key is new, I encourage you to switch from HTTPS to SSH for git sources. It will obviate the repeated password requests that sometimes plague HTTPS git sources.
+
+### Configure Git
+
+Configure Git to automatically sign commits:
+
+```sh
+git config --global gpg.format ssh
+git config --global user.signingkey ~/.ssh/id_ed25519.pub
+git config --global commit.gpgsign true
+```
+
+### Register Your Signing Key
+
+Copy your public key to the clipboard using the appropriate command for your platform:
+
+| Platform | Command |
+|---|---|
+| Linux (Wayland) | `wl-copy < ~/.ssh/id_ed25519.pub` |
+| Linux (X11) | `xclip -selection clipboard < ~/.ssh/id_ed25519.pub` |
+| macOS | `pbcopy < ~/.ssh/id_ed25519.pub` |
+| Windows (PowerShell) | `Get-Content ~/.ssh/id_ed25519.pub \| Set-Clipboard` |
+
+> [!NOTE]
+> On Linux, you may need to install `wl-clipboard` or `xclip`.
+
+Go to [GitHub → SSH and GPG keys](https://github.com/settings/keys), select **New SSH key**, choose **Signing Key** as the key type, and paste your public key.
+
+You must register the key as a signing key even if it is already registered as an authentication key.
+
+### Verify
+
+Commit and push as usual. Your commits should now display the **Verified** badge on GitHub.
+
+## License
+
+By contributing to Elodin, you agree that your contributions will be licensed under the [Apache License, Version 2.0](./LICENSE-APACHE2) and [MIT License](./LICENSE-MIT).
