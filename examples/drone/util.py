@@ -60,7 +60,9 @@ def quat_to_axis_angle(q: el.Quaternion) -> jax.Array:
     axis = jnp.array([q0, q1, q2])
     axis = jax.lax.cond(
         len < 1e-6,
-        lambda _: axis,
+        # The vector part is the axis times sin(half-angle). Choose the short
+        # rotation for both q and -q near the identity.
+        lambda _: jnp.where(s < 0.0, -2.0, 2.0) * axis,
         lambda _: (axis / len) * normalize_angle(2.0 * jnp.atan2(len, s)),
         operand=None,
     )

@@ -81,6 +81,15 @@ def test_quat_to_axis_angle():
     assert jnp.all(jnp.isclose(axis_angle, jnp.array([0.0, 1.0, 0.0]) * jnp.pi / 2))
 
 
+def test_small_axis_angle_is_independent_of_quaternion_sign():
+    angle = 5e-7
+    axis = jnp.array([0.0, -1.0, 0.0])
+    q = el.Quaternion.from_axis_angle(axis, angle)
+    for sign in (1.0, -1.0):
+        actual = util.quat_to_axis_angle(el.Quaternion(sign * q.vector()))
+        assert jnp.allclose(actual, angle * axis, atol=1e-12)
+
+
 def test_angular_euler_rate_conversion():
     att = el.Quaternion.identity()
     angular_rate = jnp.array([1.0, 2.0, 3.0])
