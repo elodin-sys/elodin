@@ -384,6 +384,49 @@ def test_vision_arm_resets_when_tracking_drops_before_takeoff() -> None:
     assert controller.phase is GuidancePhase.TAKEOFF
 
 
+@pytest.mark.parametrize("interruption", ("coast", "clear"))
+def test_vision_arm_timeout_restarts_after_a_tracking_interruption(interruption: str) -> None:
+    controller = MissionController(vision=True)
+    controller.update(1.0, nav(), gate())
+    armed = controller.update(5.0, nav(), gate())
+    assert armed.armed
+
+    lost = None if interruption == "clear" else gate(track=TrackState.COASTING)
+    waiting = controller.update(5.1, nav(), lost)
+    assert controller.phase is GuidancePhase.ARM
+    assert not waiting.armed
+    # Stay interrupted past the original 12 s arm timeout from the first track.
+    still_waiting = controller.update(14.0, nav(), lost)
+    assert controller.phase is GuidancePhase.ARM
+    assert not still_waiting.armed
+    assert controller.failure_reason is None
+
+    resumed = controller.update(14.1, nav(), gate())
+    assert resumed.armed
+    assert controller.phase is GuidancePhase.ARM
+    assert controller.failure_reason is None
+    controller.update(14.7, nav(), gate())
+    assert controller.phase is GuidancePhase.TAKEOFF
+
+
+def test_repeated_vision_arm_coasts_do_not_consume_the_original_timeout() -> None:
+    controller = MissionController(vision=True)
+    controller.update(1.0, nav(), gate())
+    controller.update(5.0, nav(), gate())
+    controller.update(5.1, nav(), gate(track=TrackState.COASTING))
+    resumed = controller.update(8.0, nav(), gate())
+    assert resumed.armed
+
+    controller.update(8.1, nav(), gate(track=TrackState.COASTING))
+    controller.update(14.0, nav(), gate(track=TrackState.COASTING))
+    resumed = controller.update(14.1, nav(), gate())
+    assert resumed.armed
+    assert controller.phase is GuidancePhase.ARM
+    assert controller.failure_reason is None
+    controller.update(14.7, nav(), gate())
+    assert controller.phase is GuidancePhase.TAKEOFF
+
+
 def test_vision_refreshes_the_same_gate_instead_of_latching_once() -> None:
     controller = MissionController(vision=True)
     controller.update(0.0, nav(), gate())

@@ -351,6 +351,7 @@ class MissionController:
         self._race_gate_count: int | None = None
         self._pad_settle_since: float | None = None
         self._pad_altitude: float | None = None
+        self._arm_sequence_interrupted = False
         self._descent_started_at: float | None = None
         self._descent_start_altitude: float | None = None
         self._disarmed = False
@@ -450,6 +451,7 @@ class MissionController:
                 self._previous_gate_local_x = None
                 self._arm_requested = False
                 self._arm_requested_at = None
+                self._arm_sequence_interrupted = True
                 self._observe_pad(sim_time, nav)
                 return SemanticControl.safe()
             if gate is None or gate.track is TrackState.LOST:
@@ -459,12 +461,17 @@ class MissionController:
                 # A coast is not a lost track, but it is not enough to arm.
                 self._arm_requested = False
                 self._arm_requested_at = None
+                self._arm_sequence_interrupted = True
                 self._observe_pad(sim_time, nav)
                 return SemanticControl.safe()
             if gate.index == self._gate.index:
                 self._gate = gate
                 self._target = self._standoff_target(self._gate, self.config.standoff_distance_m)
                 self._target_altitude = self._gate.center[2]
+            if self.phase is GuidancePhase.ARM and self._arm_sequence_interrupted:
+                # Restart the arming timeout after a tracking interruption.
+                self.phase_started_at = sim_time
+                self._arm_sequence_interrupted = False
 
         if self.config.profile == "race":
             self._race_progress(sim_time, gate, last_gate_passed, next_gate_index, gate_count)

@@ -36,6 +36,7 @@ from exit_status import CallbackExecution, scenario_exit_code
         ({"shadow_exit_code": 1}, 1),
         ({"hold_exit_code": 0, "shadow_exit_code": 1}, 1),
         ({"hold_exit_code": 1, "shadow_exit_code": 0}, 1),
+        ({"execution_exit_code": 1, "hold_exit_code": 0, "shadow_exit_code": 0}, 1),
         ({"execution_exit_code": 2, "shadow_exit_code": 1}, 2),
     ],
 )

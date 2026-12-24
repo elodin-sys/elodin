@@ -384,7 +384,10 @@ class SITLState:
 
 # Calculate max ticks for completion detection
 MAX_TICKS = int(config.simulation_time / config.dt)
-callback_execution = CallbackExecution(MAX_TICKS) if truth_course_requested else None
+callback_tracking = (
+    truth_course_requested or guidance_mode is GuidanceMode.VISION or race_options.shadow
+)
+callback_execution = CallbackExecution(MAX_TICKS) if callback_tracking else None
 simulation_started = [False]
 
 # Shared state (using lists for mutable closure)
@@ -1109,7 +1112,10 @@ def sitl_post_step(tick: int, ctx: el.StepContext):
     """Keep fatal F callback evidence before the SDK can log/swallow PyErr.
 
     Mark normal completion only after every callback and final cleanup succeeds.
-    Other scenarios retain their existing grading and shutdown behavior.
+    Vision and shadow runs use the same sticky failure record, so a swallowed
+    callback error cannot exit 0 after a previously satisfied hold or shadow
+    qualification. Other scenarios retain their existing grading and shutdown
+    behavior.
     """
     simulation_started[0] = True
     try:
