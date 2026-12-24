@@ -2578,8 +2578,10 @@ mod tests {
         world.insert_resource(Assets::<StandardMaterial>::default());
 
         let mut meshes = Assets::<Mesh>::default();
-        let mesh_handle =
-            meshes.add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
+        let mesh_handle = meshes.add(Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        ));
         world.insert_resource(meshes);
 
         let parent = world.spawn_empty().id();
@@ -2630,8 +2632,10 @@ mod tests {
         world.insert_resource(Assets::<StandardMaterial>::default());
 
         let mut meshes = Assets::<Mesh>::default();
-        let mesh_handle =
-            meshes.add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
+        let mesh_handle = meshes.add(Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        ));
         world.insert_resource(meshes);
 
         let parent = world.spawn(object_3d_state("drone.world_pos")).id();
