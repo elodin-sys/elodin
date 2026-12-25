@@ -363,7 +363,11 @@ mod tests {
             "HORIZON (ADI)"
         );
         assert_eq!(
-            gauge_title("rocket.world_pos", &"Horizon Gauge".to_string(), "Horizon Gauge"),
+            gauge_title(
+                "rocket.world_pos",
+                &"Horizon Gauge".to_string(),
+                "Horizon Gauge"
+            ),
             "ROCKET.WORLD_POS"
         );
         assert_eq!(
@@ -371,7 +375,11 @@ mod tests {
             "HORIZON GAUGE"
         );
         assert_eq!(
-            gauge_title("rocket.world_pos", &"rocket.world_pos".to_string(), "Position Gauge"),
+            gauge_title(
+                "rocket.world_pos",
+                &"rocket.world_pos".to_string(),
+                "Position Gauge"
+            ),
             "ROCKET.WORLD_POS"
         );
     }
