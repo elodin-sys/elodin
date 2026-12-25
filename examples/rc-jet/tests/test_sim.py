@@ -250,3 +250,25 @@ def test_post_step_flight_sample(monkeypatch):
         assert column(df, "bdx.instruments")[i, 0] == pytest.approx(
             float(alt) - scenario.site.field_elevation_m, abs=1e-7
         )
+
+
+def test_target_camera_overlay_projection():
+    scenario = load_scenario(MODEL, FALLBACKS, name="demo")
+    sim = build_exec(scenario)
+    sim.run(5, show_progress=False)
+    df = sim.history(
+        [
+            "bdx.ir_target_pixel",
+            "bdx.ir_target_in_view",
+            "bdx.fpv_target_pixel",
+            "bdx.fpv_target_in_view",
+            "bdx.target_range",
+        ]
+    )
+    assert scalar_column(df, "bdx.ir_target_in_view")[1] == 1.0
+    assert scalar_column(df, "bdx.fpv_target_in_view")[1] == 1.0
+    ir_u, ir_v = column(df, "bdx.ir_target_pixel")[1]
+    fpv_u, fpv_v = column(df, "bdx.fpv_target_pixel")[1]
+    assert 200.0 < ir_u < 440.0 and 100.0 < ir_v < 420.0
+    assert 200.0 < fpv_u < 440.0 and 100.0 < fpv_v < 380.0
+    assert 340.0 < scalar_column(df, "bdx.target_range")[1] < 360.0

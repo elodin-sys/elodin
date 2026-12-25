@@ -1318,9 +1318,10 @@ Import while the database is stopped.
 * `--reencode` — Re-encode the video as importable H.264 without changing frame timestamps, including a variable frame rate. An odd width or height is padded to the next even size.
 * `--name <NAME>` — Component name for the video, and the name the panel uses. Defaults to the file name without its extension. Must be a single path segment.
 * `--offset <DURATION>` — Time from the database's playback start to the first frame, for example `5s`, `1500ms`, or `5000000us` (`µs` is the same as `us`, and `ns` is nanoseconds). A bare number is microseconds and prints a warning. The playback start is the recorded start time, or the first sample when none was recorded. Default: `0`.
-* `--start-timestamp <TIMESTAMP>` — Absolute timestamp of the first frame since the Unix epoch, for example `1764547200s` or `1764547200000000us` (`µs` is the same as `us`, and `ms` and `ns` are accepted). A bare number is microseconds, for example a value copied with the editor TIME field's **µs** button. Conflicts with `--offset`.
+* `--start-timestamp <TIMESTAMP>` — Absolute timestamp of the first frame since the Unix epoch, for example `1764547200s` or `1764547200000000us` (`µs` is the same as `us`, and `ms` and `ns` are accepted). A bare number is microseconds, for example a value copied with the editor TIME field's **µs** button. Conflicts with `--offset` and `--frame-timestamps`.
+* `--frame-timestamps <FILE>` — Path to a text file with one strictly increasing microsecond timestamp per MP4 frame, overriding container presentation times when frames have variable capture or pipeline latency. Conflicts with `--offset` and `--start-timestamp`.
 
-Later frames keep their spacing from the imported file, so frame `i` lands at the first frame's timestamp plus its presentation time. The stored value is the sample index, not the frame bytes. Without `--fps` or `--reencode`, the source file is copied unchanged.
+Later frames keep their spacing from the imported file when using `--offset` or `--start-timestamp`, so frame `i` lands at the first frame's timestamp plus its presentation time; `--frame-timestamps` assigns each frame its explicit timestamp instead. The stored value is the sample index, not the frame bytes. Without `--fps` or `--reencode`, the source file is copied unchanged.
 
 ###### **Requirements**
 
@@ -1354,4 +1355,7 @@ elodin-db import-video ./flight-db flight.mov --name drone.fpv --fps 16
 
 # Normalize the codec and container while preserving each frame's timestamp
 elodin-db import-video ./flight-db flight.mov --name drone.fpv --reencode
+
+# Assign explicit per-frame timestamps (one microsecond timestamp per line)
+elodin-db import-video ./flight-db flight.mp4 --name drone.fpv --frame-timestamps frame_ts_us.txt
 ```

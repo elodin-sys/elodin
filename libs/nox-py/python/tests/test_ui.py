@@ -610,3 +610,71 @@ def test_joint_interpolation_default_step_and_python_roundtrip():
 def test_wrapped_rotor_bindings_explicitly_hold_samples(example):
     schematic = _load_example(EXAMPLES / example / "schematic.py", "wrapped_rotors").build()
     assert schematic.emit_kdl().count("interpolation=step") == 4
+
+
+def test_video_stream_overlays_and_telemetry_panel_python_roundtrip():
+    schematic = ui.schematic(
+        ui.hsplit(
+            ui.video_stream(
+                "drone.cam",
+                name="Camera",
+                width=640,
+                height=512,
+                frame_time_eql="(drone.cam.ent,drone.cam.lat)",
+                overlays=[
+                    ui.overlay_ellipse(
+                        "(drone.prior.u,drone.prior.v)",
+                        "(drone.prior.puu,drone.prior.puv,drone.prior.pvv)",
+                        confidence=70.0,
+                        dashed=True,
+                        label="PRIOR",
+                        max_age_ms=200,
+                        color=ui.color(60, 145, 255),
+                    ),
+                    ui.overlay_marker(
+                        "drone.det.pixel",
+                        active="drone.det.conf",
+                        size="drone.det.size",
+                        shape="ring",
+                        radius=6.0,
+                        label="TGT",
+                        highlight_eql="drone.det.flags",
+                        highlight_mask=128,
+                        highlight_color=ui.color(255, 220, 40),
+                        group="track",
+                        filter_eql="drone.det.seq",
+                        max_age_ms=150,
+                        color=ui.color(255, 65, 65),
+                    ),
+                ],
+                share=1.5,
+            ),
+            ui.telemetry_panel(
+                ui.telemetry_section(
+                    "STATUS",
+                    ui.telemetry_field("NOW", "$now", precision=3, unit="s"),
+                    ui.telemetry_field("HOLD", "drone.det.pixel", format="age"),
+                    ui.telemetry_field(
+                        "MODE",
+                        "drone.mode",
+                        column=1,
+                        format="enum",
+                        enum_map="0=IDLE,1=ACTIVE",
+                        color=ui.color(255, 220, 40),
+                    ),
+                    columns=2,
+                    col_titles=["TIMING", "STATE"],
+                ),
+                name="Readout",
+                share=1.0,
+            ),
+        )
+    )
+    kdl = schematic.emit_kdl()
+    assert "overlay_ellipse" in kdl
+    assert "overlay_marker" in kdl
+    assert "telemetry_panel" in kdl
+    assert _canonical(ui.from_kdl(kdl)) == _canonical(schematic)
+    namespace = {}
+    exec(ui.to_python(kdl), namespace)
+    assert _canonical(namespace["build"]()) == _canonical(schematic)

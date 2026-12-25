@@ -138,6 +138,7 @@ fn panel(
         Panel::DataOverview(_) => icons.viewport,
         Panel::VideoStream(_) => icons.viewport,
         Panel::LogStream(_) => icons.viewport,
+        Panel::TelemetryPanel(_) => icons.viewport,
     };
     let children = p.children();
     let resolved_entity = p.node_id().and_then(|id| bindings.get(id));

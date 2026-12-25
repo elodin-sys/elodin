@@ -473,7 +473,7 @@ fn parse_schematic_elem(node: &KdlNode, src: &str) -> Result<SchematicElem, KdlS
         "tabs" | "hsplit" | "vsplit" | "viewport" | "graph" | "component_monitor"
         | "geo_position_gauge" | "orientation_gauge" | "horizon_gauge" | "action_pane"
         | "query_table" | "query_plot" | "inspector" | "hierarchy" | "schematic_tree"
-        | "data_overview" => Ok(SchematicElem::Panel(parse_panel(node, src)?)),
+        | "data_overview" | "telemetry_panel" => Ok(SchematicElem::Panel(parse_panel(node, src)?)),
         "window" => Ok(SchematicElem::Window(parse_window(node, src)?)),
         "theme" => Ok(SchematicElem::Theme(parse_theme(node, src)?)),
         "timeline" => Ok(SchematicElem::Timeline(parse_timeline(node, src)?)),
@@ -954,6 +954,7 @@ fn parse_panel(node: &KdlNode, kdl_src: &str) -> Result<Panel, KdlSchematicError
         "data_overview" => Ok(Panel::DataOverview(parse_name(node))),
         "video_stream" | "sensor_view" => parse_video_stream(node),
         "log_stream" => parse_log_stream(node),
+        "telemetry_panel" => parse_telemetry_panel(node),
         _ => Err(KdlSchematicError::UnknownNode {
             node_type: node.name().to_string(),
             src: kdl_src.to_string(),
@@ -1575,6 +1576,94 @@ fn parse_action_pane(node: &KdlNode, src: &str) -> Result<Panel, KdlSchematicErr
     Ok(Panel::ActionPane(ActionPane { name, lua }))
 }
 
+fn parse_overlay_shape(s: &str) -> OverlayShape {
+    match s.to_ascii_lowercase().as_str() {
+        "circle" | "dot" => OverlayShape::Circle,
+        "cross" | "x" => OverlayShape::Cross,
+        "plus" | "+" => OverlayShape::Plus,
+        "diamond" => OverlayShape::Diamond,
+        "box" | "rect" => OverlayShape::Box,
+        _ => OverlayShape::Ring,
+    }
+}
+
+fn prop_str(node: &KdlNode, key: &str) -> Option<String> {
+    node.get(key)
+        .and_then(|v| v.as_string())
+        .map(ToString::to_string)
+}
+
+fn prop_f64(node: &KdlNode, key: &str) -> Option<f64> {
+    node.get(key)
+        .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+}
+
+fn prop_u64(node: &KdlNode, key: &str) -> Option<u64> {
+    node.get(key)
+        .and_then(|v| v.as_integer())
+        .and_then(|i| u64::try_from(i).ok())
+}
+
+fn parse_video_overlay(child: &KdlNode) -> Option<VideoOverlay> {
+    let first_pos = child
+        .entries()
+        .iter()
+        .find(|e| e.name().is_none())
+        .and_then(|e| e.value().as_string())
+        .map(ToString::to_string);
+
+    match child.name().value() {
+        "overlay_marker" => {
+            let pos = first_pos.or_else(|| prop_str(child, "pos"))?;
+            let color =
+                parse_color_from_node_or_children(child, Some("color")).unwrap_or(Color::WHITE);
+            let highlight_color = parse_color_prop(child, "highlight_color");
+            Some(VideoOverlay::Marker {
+                pos,
+                active: prop_str(child, "active"),
+                size: prop_str(child, "size"),
+                shape: prop_str(child, "shape")
+                    .as_deref()
+                    .map(parse_overlay_shape)
+                    .unwrap_or_default(),
+                radius: prop_f64(child, "radius").map(|v| v as f32),
+                color,
+                line_width: prop_f64(child, "line_width").map(|v| v as f32),
+                label: prop_str(child, "label"),
+                label_eql: prop_str(child, "label_eql"),
+                highlight_eql: prop_str(child, "highlight_eql"),
+                highlight_mask: prop_u64(child, "highlight_mask"),
+                highlight_color,
+                group: prop_str(child, "group"),
+                filter_eql: prop_str(child, "filter_eql"),
+                max_age_ms: prop_u64(child, "max_age_ms"),
+            })
+        }
+        "overlay_ellipse" => {
+            let center = first_pos.or_else(|| prop_str(child, "center"))?;
+            let covariance = prop_str(child, "covariance")?;
+            let color =
+                parse_color_from_node_or_children(child, Some("color")).unwrap_or(Color::WHITE);
+            let dashed = child
+                .get("dashed")
+                .and_then(parse_bool_value)
+                .unwrap_or(false);
+            Some(VideoOverlay::Ellipse {
+                center,
+                covariance,
+                active: prop_str(child, "active"),
+                confidence: prop_f64(child, "confidence"),
+                color,
+                line_width: prop_f64(child, "line_width").map(|v| v as f32),
+                dashed,
+                label: prop_str(child, "label"),
+                max_age_ms: prop_u64(child, "max_age_ms"),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn parse_video_stream(node: &KdlNode) -> Result<Panel, KdlSchematicError> {
     let msg_name = node
         .entries()
@@ -1585,8 +1674,22 @@ fn parse_video_stream(node: &KdlNode) -> Result<Panel, KdlSchematicError> {
         .to_string();
 
     let name = parse_name(node);
+    let width = prop_u64(node, "width").and_then(|v| u32::try_from(v).ok());
+    let height = prop_u64(node, "height").and_then(|v| u32::try_from(v).ok());
+    let frame_time_eql = prop_str(node, "frame_time_eql");
+    let overlays = node
+        .children()
+        .map(|doc| doc.nodes().iter().filter_map(parse_video_overlay).collect())
+        .unwrap_or_default();
 
-    Ok(Panel::VideoStream(VideoStream { msg_name, name }))
+    Ok(Panel::VideoStream(VideoStream {
+        msg_name,
+        name,
+        width,
+        height,
+        frame_time_eql,
+        overlays,
+    }))
 }
 
 fn parse_log_stream(node: &KdlNode) -> Result<Panel, KdlSchematicError> {
@@ -1601,6 +1704,119 @@ fn parse_log_stream(node: &KdlNode) -> Result<Panel, KdlSchematicError> {
     let name = parse_name(node);
 
     Ok(Panel::LogStream(LogStream { msg_name, name }))
+}
+
+fn parse_cam_params(s: &str) -> Option<[f64; 9]> {
+    let vals: Vec<f64> = s
+        .split(',')
+        .map(|part| part.trim().parse::<f64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    vals.try_into().ok()
+}
+
+fn parse_telemetry_field(child: &KdlNode) -> Option<TelemetryField> {
+    if child.name().value() != "field" {
+        return None;
+    }
+    let mut pos = child
+        .entries()
+        .iter()
+        .filter(|e| e.name().is_none())
+        .filter_map(|e| e.value().as_string());
+    let label = pos
+        .next()
+        .map(ToString::to_string)
+        .or_else(|| prop_str(child, "label"))?;
+    let eql = pos
+        .next()
+        .map(ToString::to_string)
+        .or_else(|| prop_str(child, "eql"))?;
+    let format = prop_str(child, "format")
+        .as_deref()
+        .and_then(TelemetryFormat::from_str_ci)
+        .unwrap_or_default();
+    let signed = child
+        .get("signed")
+        .and_then(parse_bool_value)
+        .unwrap_or(false);
+    Some(TelemetryField {
+        label,
+        eql,
+        column: prop_u64(child, "column").unwrap_or(0) as u8,
+        format,
+        scale: prop_f64(child, "scale"),
+        offset: prop_f64(child, "offset"),
+        precision: prop_u64(child, "precision").map(|v| v as u8),
+        unit: prop_str(child, "unit"),
+        signed,
+        enum_map: prop_str(child, "enum_map"),
+        bitmask: prop_u64(child, "bitmask"),
+        filter_eql: prop_str(child, "filter_eql"),
+        index_eql: prop_str(child, "index_eql"),
+        max_age_ms: prop_u64(child, "max_age_ms"),
+        cam_params: prop_str(child, "cam_params")
+            .as_deref()
+            .and_then(parse_cam_params),
+        geoid_undulation_m: prop_f64(child, "geoid_undulation_m"),
+        color: parse_color_prop(child, "color"),
+    })
+}
+
+fn parse_telemetry_section(child: &KdlNode) -> Option<TelemetrySection> {
+    if child.name().value() != "section" {
+        return None;
+    }
+    let title = child
+        .entries()
+        .iter()
+        .find(|e| e.name().is_none())
+        .and_then(|e| e.value().as_string())
+        .map(ToString::to_string)
+        .or_else(|| prop_str(child, "title"))
+        .unwrap_or_default();
+    let columns = prop_u64(child, "columns").unwrap_or(1).clamp(1, 3) as u8;
+    let col_titles = prop_str(child, "col_titles")
+        .map(|s| s.split('|').map(ToString::to_string).collect())
+        .unwrap_or_default();
+    let fields = child
+        .children()
+        .map(|doc| {
+            doc.nodes()
+                .iter()
+                .filter_map(parse_telemetry_field)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(TelemetrySection {
+        title,
+        columns,
+        col_titles,
+        fields,
+    })
+}
+
+fn parse_telemetry_panel(node: &KdlNode) -> Result<Panel, KdlSchematicError> {
+    let name = parse_name(node);
+    let font_size = prop_f64(node, "font_size").map(|v| v as f32);
+    let hide_empty = node
+        .get("hide_empty")
+        .and_then(parse_bool_value)
+        .unwrap_or(true);
+    let sections = node
+        .children()
+        .map(|doc| {
+            doc.nodes()
+                .iter()
+                .filter_map(parse_telemetry_section)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Panel::TelemetryPanel(TelemetryPanel {
+        name,
+        font_size,
+        hide_empty,
+        sections,
+    }))
 }
 
 fn parse_query_table(node: &KdlNode) -> Result<Panel, KdlSchematicError> {
@@ -2778,6 +2994,50 @@ fn parse_named_color(name: &str) -> Option<Color> {
     color_from_name(name)
 }
 
+fn parse_color_str(color_value: &str) -> Option<Color> {
+    if color_value.starts_with('(') && color_value.ends_with(')') {
+        let values: Vec<&str> = color_value[1..color_value.len() - 1]
+            .split(',')
+            .map(|s| s.trim())
+            .collect();
+
+        if values.len() >= 3
+            && let (Some(r), Some(g), Some(b)) = (
+                parse_color_component_str(values[0]),
+                parse_color_component_str(values[1]),
+                parse_color_component_str(values[2]),
+            )
+        {
+            let a = values
+                .get(3)
+                .and_then(|v| parse_color_component_str(v))
+                .unwrap_or(1.0);
+
+            return Some(Color::rgba(r, g, b, a));
+        }
+    }
+
+    parse_named_color(color_value)
+}
+
+fn parse_color_prop(node: &KdlNode, prop: &str) -> Option<Color> {
+    if let Some(color_value) = node.get(prop).and_then(|v| v.as_string())
+        && let Some(color) = parse_color_str(color_value)
+    {
+        return Some(color);
+    }
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            if child.name().value() == prop
+                && let Some(color) = parse_color_from_node(child)
+            {
+                return Some(color);
+            }
+        }
+    }
+    None
+}
+
 fn parse_color_from_node(node: &KdlNode) -> Option<Color> {
     // First try to read from positional arguments (0,1,2,3)
     let entries = node.entries();
@@ -2810,34 +3070,9 @@ fn parse_color_from_node(node: &KdlNode) -> Option<Color> {
         return Some(color);
     }
 
-    if let Some(color_value) = node.get("color").and_then(|v| v.as_string()) {
-        if color_value.starts_with('(') && color_value.ends_with(')') {
-            let values: Vec<&str> = color_value[1..color_value.len() - 1]
-                .split(',')
-                .map(|s| s.trim())
-                .collect();
-
-            if values.len() >= 3
-                && let (Some(r), Some(g), Some(b)) = (
-                    parse_color_component_str(values[0]),
-                    parse_color_component_str(values[1]),
-                    parse_color_component_str(values[2]),
-                )
-            {
-                let a = values
-                    .get(3)
-                    .and_then(|v| parse_color_component_str(v))
-                    .unwrap_or(1.0);
-
-                return Some(Color::rgba(r, g, b, a));
-            }
-        }
-
-        // Fall back to named colors
-        parse_named_color(color_value)
-    } else {
-        None
-    }
+    node.get("color")
+        .and_then(|v| v.as_string())
+        .and_then(parse_color_str)
 }
 
 fn parse_color_children_from_node(node: &KdlNode) -> impl Iterator<Item = Color> {
@@ -5343,5 +5578,84 @@ mod terrain_tests {
         ] {
             assert!(parse_schematic(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn video_stream_overlays_parse_distinct_highlight_color_and_roundtrip() {
+        let src = r#"
+hsplit {
+    video_stream drone.cam name="Camera" width=640 height=512 frame_time_eql="(d.cam.ent,d.cam.lat)" {
+        overlay_ellipse "(d.prior.u,d.prior.v)" covariance="(d.prior.puu,d.prior.puv,d.prior.pvv)" confidence=70.0 line_width=1.8 dashed=#true label="PRIOR" max_age_ms=200 color="(60,145,255)"
+        overlay_marker "(d.trk.u,d.trk.v)" active="d.trk.alive" label_eql="d.trk.id" highlight_eql="d.trk.flags" highlight_mask=128 shape="circle" radius=4.5 group="track" filter_eql="d.det.seq_time" max_age_ms=250 color="(165,125,245)" highlight_color="(255,220,40)"
+    }
+}
+"#;
+        let parsed = parse_schematic(src).unwrap();
+        let serialized = crate::ser::serialize_schematic(&parsed);
+        let reparsed = parse_schematic(&serialized).unwrap();
+        assert_eq!(parsed, reparsed);
+
+        let SchematicElem::Panel(Panel::HSplit(split)) = &parsed.elems[0] else {
+            panic!("expected HSplit panel");
+        };
+        let Panel::VideoStream(vs) = &split.panels[0] else {
+            panic!("expected VideoStream panel");
+        };
+        assert_eq!(vs.width, Some(640));
+        assert_eq!(vs.height, Some(512));
+        assert_eq!(vs.frame_time_eql.as_deref(), Some("(d.cam.ent,d.cam.lat)"));
+        assert_eq!(vs.overlays.len(), 2);
+        let VideoOverlay::Marker {
+            color,
+            highlight_color,
+            highlight_mask,
+            filter_eql,
+            ..
+        } = &vs.overlays[1]
+        else {
+            panic!("expected Marker overlay");
+        };
+        assert_eq!(highlight_mask, &Some(128));
+        assert_eq!(filter_eql.as_deref(), Some("d.det.seq_time"));
+        assert!(color.b > 0.9 && color.r < 0.7);
+        let hl = highlight_color.expect("highlight_color parsed");
+        assert!(hl.r > 0.95 && hl.g > 0.8 && hl.b < 0.25);
+    }
+
+    #[test]
+    fn telemetry_panel_roundtrips_sections_and_formats() {
+        let src = r#"
+hsplit {
+    telemetry_panel name="Frame Telemetry" {
+        section "TIMING" columns=3 col_titles="SENSOR TIMING|TARGET TIMING|ASSOCIATION" {
+            field "NOW" "d.det.seq_time" column=0 format="scalar" scale=1e-9 precision=3 unit="s" filter_eql="d.det.seq_time"
+            field "HOLD" "d.det.seq_time" column=0 format="age" filter_eql="d.det.seq_time"
+            field "STATE" "d.trk.state" column=2 format="enum" enum_map="0=SEARCH,1=LOCKED" color="(255,220,40)"
+        }
+        section "GEOMETRY" columns=1 {
+            field "COV" "(d.res.s_uu,d.res.s_uv,d.res.s_vv)" format="cov2d_axes"
+            field "CAM" "(d.nav.pos,d.nav.q,d.tgt.pos)" format="cam_geom" cam_params="2000,2000,320,256,640,512,180,-97,0"
+        }
+    }
+}
+"#;
+        let parsed = parse_schematic(src).unwrap();
+        let serialized = crate::ser::serialize_schematic(&parsed);
+        let reparsed = parse_schematic(&serialized).unwrap();
+        assert_eq!(parsed, reparsed);
+
+        let SchematicElem::Panel(Panel::HSplit(split)) = &parsed.elems[0] else {
+            panic!("expected HSplit");
+        };
+        let Panel::TelemetryPanel(tp) = &split.panels[0] else {
+            panic!("expected TelemetryPanel");
+        };
+        assert_eq!(tp.name.as_deref(), Some("Frame Telemetry"));
+        assert!(tp.hide_empty);
+        assert_eq!(tp.sections.len(), 2);
+        assert_eq!(tp.sections[0].columns, 3);
+        assert_eq!(tp.sections[0].col_titles.len(), 3);
+        assert_eq!(tp.sections[1].fields[1].format, TelemetryFormat::CamGeom);
+        assert_eq!(tp.sections[1].fields[1].cam_params.unwrap()[7], -97.0);
     }
 }

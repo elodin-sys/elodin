@@ -1732,7 +1732,8 @@ impl<'a> LayoutBuilder<'a> {
             | Panel::DataOverview(_)
             | Panel::GeoPositionGauge(_)
             | Panel::OrientationGauge(_)
-            | Panel::HorizonGauge(_) => None,
+            | Panel::HorizonGauge(_)
+            | Panel::TelemetryPanel(_) => None,
         }
     }
 

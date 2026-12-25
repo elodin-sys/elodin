@@ -693,6 +693,7 @@ pub enum Panel {
     DataOverview(Option<String>),
     VideoStream(VideoStream),
     LogStream(LogStream),
+    TelemetryPanel(TelemetryPanel),
 }
 
 impl Panel {
@@ -718,6 +719,7 @@ impl Panel {
             Panel::DataOverview(name) => name.as_deref().unwrap_or("Data Overview"),
             Panel::VideoStream(v) => v.name.as_deref().unwrap_or("Video Stream"),
             Panel::LogStream(l) => l.name.as_deref().unwrap_or("Log Stream"),
+            Panel::TelemetryPanel(t) => t.name.as_deref().unwrap_or("Telemetry"),
         }
     }
 
@@ -2112,6 +2114,74 @@ impl DisplayFrame {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayShape {
+    #[default]
+    Ring,
+    Circle,
+    Cross,
+    Plus,
+    Diamond,
+    Box,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub enum VideoOverlay {
+    Marker {
+        pos: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<String>,
+        #[serde(default)]
+        shape: OverlayShape,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radius: Option<f32>,
+        #[serde(default = "default_overlay_color")]
+        color: Color,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_width: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label_eql: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        highlight_eql: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        highlight_mask: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        highlight_color: Option<Color>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter_eql: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_age_ms: Option<u64>,
+    },
+    Ellipse {
+        center: String,
+        covariance: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confidence: Option<f64>,
+        #[serde(default = "default_overlay_color")]
+        color: Color,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_width: Option<f32>,
+        #[serde(default)]
+        dashed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_age_ms: Option<u64>,
+    },
+}
+
+fn default_overlay_color() -> Color {
+    Color::WHITE
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct VideoStream {
     /// Message name of the frames: H.264 access units, or raw pixels when a
@@ -2119,6 +2189,18 @@ pub struct VideoStream {
     pub msg_name: String,
     /// Display name for the tile
     pub name: Option<String>,
+    /// Optional nominal pixel dimensions when rendering overlays before video arrives
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// Optional EQL `(capture_or_entrance_ns, latency_ns)` or `capture_ns` aligning
+    /// raw sensor frames to a delayed capture timestamp at `db_time`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_time_eql: Option<String>,
+    /// Declarative 2D telemetry overlays drawn in source-image pixel space
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlays: Vec<VideoOverlay>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -2127,6 +2209,130 @@ pub struct LogStream {
     pub msg_name: String,
     /// Display name for the tile
     pub name: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryFormat {
+    #[default]
+    Scalar,
+    Enum,
+    Age,
+    LatencyAge,
+    Uv,
+    Size2d,
+    Vec3,
+    CountPositive,
+    Cov2dAxes,
+    AltEcef,
+    AttCovNed,
+    AttErrNed,
+    CamGeom,
+    CamProjUv,
+}
+
+impl TelemetryFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Enum => "enum",
+            Self::Age => "age",
+            Self::LatencyAge => "latency_age",
+            Self::Uv => "uv",
+            Self::Size2d => "size2d",
+            Self::Vec3 => "vec3",
+            Self::CountPositive => "count_positive",
+            Self::Cov2dAxes => "cov2d_axes",
+            Self::AltEcef => "alt_ecef",
+            Self::AttCovNed => "att_cov_ned",
+            Self::AttErrNed => "att_err_ned",
+            Self::CamGeom => "cam_geom",
+            Self::CamProjUv => "cam_proj_uv",
+        }
+    }
+
+    pub fn from_str_ci(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "scalar" => Some(Self::Scalar),
+            "enum" => Some(Self::Enum),
+            "age" => Some(Self::Age),
+            "latency_age" => Some(Self::LatencyAge),
+            "uv" => Some(Self::Uv),
+            "size2d" => Some(Self::Size2d),
+            "vec3" => Some(Self::Vec3),
+            "count_positive" => Some(Self::CountPositive),
+            "cov2d_axes" => Some(Self::Cov2dAxes),
+            "alt_ecef" => Some(Self::AltEcef),
+            "att_cov_ned" => Some(Self::AttCovNed),
+            "att_err_ned" => Some(Self::AttErrNed),
+            "cam_geom" => Some(Self::CamGeom),
+            "cam_proj_uv" => Some(Self::CamProjUv),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+pub struct TelemetryField {
+    pub label: String,
+    pub eql: String,
+    #[serde(default)]
+    pub column: u8,
+    #[serde(default)]
+    pub format: TelemetryFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub signed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enum_map: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitmask: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_eql: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_eql: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_ms: Option<u64>,
+    /// Optional `[fx, fy, cx, cy, width, height, yaw_c2b_deg, pitch_c2b_deg, roll_c2b_deg]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cam_params: Option<[f64; 9]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoid_undulation_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Color>,
+}
+
+fn default_section_columns() -> u8 {
+    1
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct TelemetrySection {
+    pub title: String,
+    #[serde(default = "default_section_columns")]
+    pub columns: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub col_titles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<TelemetryField>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct TelemetryPanel {
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
+    #[serde(default = "default_true")]
+    pub hide_empty: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<TelemetrySection>,
 }
 
 fn default_format() -> String {

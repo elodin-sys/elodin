@@ -143,7 +143,7 @@ The playhead's UTC timestamp aims the sun. Pin it with `sun direction="(x, y, z)
 - `viewport`: `fov` (default 45.0), optional `near`/`far` frustum-presentation distances (defaults `near=0.05`, `far=5.0`; used by `create_frustum`, coverage, and projection overlays; `near` additionally pins the real camera near clip, while perspective rendering and zoom have no far limit), optional `aspect` (if omitted, ratio is derived from viewport size), `active` (bool, default false), `show_grid` (default false), `show_arrows` (default true), `create_frustum` (default false; creates that viewport camera frustum), `show_frustums` (default false; shows frustums created by other viewports on this viewport), `frustums_color` (default `yellow`), `projection_color` (default `white`; colors this viewport's source frustum 2D projection in target viewports), `frustums_thickness` (default `0.006` world units), `frustums_up_marker` (`none` default or `highlight`; marks which frustum edge is the top of the camera image, so the image orientation can be read off the frustum drawn in another viewport — `highlight` thickens the far-plane top edge, keeping `frustums_color`, and puts a white ball on the corner holding the image origin (pixel 0,0, top-left as seen through the camera), using the complement of `frustums_color` when that color is near-white), `frustums_up_marker_overlay` (default false; repeats the marker along the top of this viewport's own pane, off by default since several panes carrying it at once read as clutter — the equivalent Python `sensor_camera` argument defaults to true, that pane existing only to show the camera image), `show_view_cube` (default true), `view_cube_frame` (optional; `ENU`, `NED`, or `ECEF`; selects which shared ViewCube mesh/labels this viewport shows — falls back to the viewport's `frame`, then ENU), `effects` (bool, default true; when true the viewport camera includes the thruster-particle render layer so KDL `thruster` jets are visible — set `effects=#false` to hide particles in that pane without cloning emitters), `hdr` (default false; enables the HDR render path and is required for bloom; mutually exclusive with `cinematic`), `cinematic` (default false; owns the cinematic Earth camera: inserts HDR, zeros Bevy ambient light, defaults `ev100` to 13.5 and bloom to the old-school preset at intensity 0.365, attaches atmosphere and the Milky Way skybox, and includes the Earth render layer — required when `environment { earth }` is set, forbidden alongside any `hdr=#true` viewport, and at most one per schematic), `ev100` (optional camera exposure in EV100; sunny daylight is ~13-15 — required to balance an [`environment`](#environment) sun, since the default physical-camera exposure is ~EV 8.6), `name` (optional label), `frame` (optional; `ENU`, `NED`, or `ECEF`; inherits from global `coordinate` if omitted), camera `pos` (optional EQL; a 7-vector pose, since a viewport without `look_at` rides its attitude), `look_at` (optional EQL; a bare 3-vector position or a 7-vector pose whose tail 3 elements are the position — aiming only needs a point), `smoothing` (optional, default 0; low-pass time constant in seconds for the follow camera — with `0` the camera pose is applied straight from telemetry, with e.g. `smoothing=0.3` it eases toward its `pos`/`look_at` targets, which cancels high-frequency noise from jittery data; the camera still snaps instantly on seeks or jumps larger than the framing distance, so genuine motion has no lag, and the lag is bounded to a few percent of the framing distance, which also makes the filter fade out as the subject speeds up — full strength while it is slow or parked, all but transparent in flight, so a climbing subject stays centred instead of sliding toward the edge of frame). Note that the smoothed camera steadies the *world* in frame — the followed entity is still drawn from raw telemetry, so its own noise becomes visible against that steady background rather than disappearing. Smoothing relocates the shake rather than removing it, and that trade is what makes a `line_3d` trail readable: the trail is a *history* of world positions while the camera follows the *newest* sample, so only its tip shares the camera's noise. A jittery follow input therefore slides the entire trail, the grid and the terrain across the screen every frame even though their geometry is exactly right, and smoothing is the only thing that can stop that sliding — it never alters the trail's shape, which is data. Measured on a degraded-sensor recording at 35 m framing, static world geometry travels ~23 px per frame at `smoothing=0` versus ~1 px at `smoothing=1` while the vehicle is parked, in exchange for ~1.3 degrees of wobble on the followed entity — which is just the sensor noise over the framing distance, and is therefore the floor rather than a tuning artifact. Once it is flying the filter has largely faded out by design, so the two settings converge: steadying the background there would cost framing accuracy, and a subject drifting off centre is far more objectionable than shimmer in a scene that is already streaming past. With an already-clean follow input it does nothing, which is why the default is `0`. Vector arrows can also be declared directly inside the viewport node; those arrows are treated as part of that viewport’s layer and respect its `show_arrows`/`show_grid` settings, allowing you to build a local triad tied to the viewport camera. An `up` (default depends on frame: `(0,0,1)` for ENU, `(0,0,-1)` for NED) specifies a direction vector in the frame coordinates for the camera. When `frame` is set, the ViewCube and grid axis colors adjust to match the coordinate system (e.g., NED swaps X/Z axis colors) unless `view_cube_frame` overrides the cube. An optional `bloom` child node tunes the glow post-process — see [viewport bloom](#viewport-bloom).
   When `near` is omitted, the camera controller derives it from the current anchor distance and the inspector shows that live value; editing it pins the displayed value.
 - `graph`: positional `eql` (required), `name` (optional), `type` (`line`/`point`/`bar`, default `line`), `lock` (default false), `auto_y_range` (default true), `y_min`/`y_max` (default `0.0..1.0`), child `color` nodes (optional list; otherwise palette).
-- `component_monitor`: `component_name` (required), `name` (optional).
+- `component_monitor`: `component_name` (required), `name` (optional). Cards lay out top-down and auto-fit monospace label and value font sizes to the pane width without clipping; scalar monitors display `name` when set.
 - `geo_position_gauge`: positional `eql` (required; a 3-vector position, or a 7-vector pose whose tail 3 elements are the position; named `eql=` also accepted), `name` (optional), `source` (`ECEF`/`NED`/`ENU`; inherits from global `coordinate` if omitted, else `ENU`), `display` (`ECEF`/`NED`/`ENU`/`LLA`, default `NED`). Reads a position in `source` and shows it converted to `display` as three labelled values.
 - `orientation_gauge`: positional `eql` (required; a 4-vector `[x,y,z,w]` quaternion, or a 7-vector pose whose head 4 elements are the quaternion; named `eql=` also accepted), `name` (optional), `source` (`ECEF`/`NED`/`ENU`; inherits from global `coordinate` if omitted, else `ENU`), `display` (`ECEF`/`NED`/`ENU`, default `NED`; the triad the gimbal draws), optional `reference x y z w` child (body→`source` quaternion shown as neutral by the gimbal; identity when omitted). Renders the attitude as a 3D gimbal.
 - `action_pane`: `name` (required pane title), `lua` script (required).
@@ -151,7 +151,13 @@ The playhead's UTC timestamp aims the sun. Pin it with `sun direction="(x, y, z)
 - `query_plot`: `name` (required pane title), `query` (required), `refresh_interval` in ms (default 1000), `auto_refresh` (default false), `color` (default white), `type` (`eql` default, or `sql`), `mode` (`timeseries` default, or `xy` for numeric X-axis labels), `x_label` (optional X-axis label for XY mode), `y_label` (optional Y-axis label).
 - `data_overview`: `name` (optional pane title).
 - `schematic_tree`: `name` (optional pane title). (Hierarchy/Inspector sidebars are implicit and not serialized.)
-- `video_stream`: positional `msg_name` (required; the name the video is stored under in Elodin DB), `name` (optional display label; defaults to `"Video Stream <msg_name>"`). Plays the video stored under `msg_name` whatever wrote it, so one schematic serves a simulation, a bench test, and a flight. When a sensor camera registered via `world.sensor_camera()` has that full `"entity.camera"` name (e.g. `"drone.scene_cam"`), the panel shows the frames the headless render server renders at the camera's `fps`, its tab carries the camera's frustum color, and the inspector shows the camera. Otherwise, a component of that name whose metadata `video.asset` names an MP4 under `assets/` is played from that file: the component is a frame index, and the editor range-reads the samples near the playhead. Otherwise the panel decodes H.264 written by a GStreamer pipeline ending in `elodinsink` (its `msg-name` property), an OBS Studio SRT stream via a receiver pipeline, or `rtsp-streamer`; see the [OBS Studio Integration](#obs-studio-integration) section below. `elodin-db import-video` writes the asset and the frame index. Sensor cameras registered with `create_frustum=True` are also available as frustum sources in 3D viewports with `show_frustums=#true`, including coverage and 2D projection overlays. Ellipsoid debug objects are hidden from sensor cameras by default; pass `show_ellipsoids=True` to `world.sensor_camera()` to render them. With `world.sensor_camera(render_local=True)`, the pane instead renders the replayed scene directly in the editor, including WebGL browsers. Particles appear on desktop and WebGPU. It shares the schematic environment and records no video; the atmosphere remains on the primary cinematic viewport. `sensor_view` is accepted as an alias.
+- `video_stream`: positional `msg_name` (required; the name the video is stored under in Elodin DB), `name` (optional display label; defaults to `"Video Stream <msg_name>"`), optional `width`/`height` (nominal source pixel dimensions when drawing overlays before video arrives), and optional `frame_time_eql` (EQL evaluating to `(entrance_ns, latency_ns)` or `capture_ns` to align raw sensor-camera frames with delayed perception timestamps). Plays the video stored under `msg_name` whatever wrote it, so one schematic serves a simulation, a bench test, and a flight. When a sensor camera registered via `world.sensor_camera()` has that full `"entity.camera"` name (e.g. `"drone.scene_cam"`), the panel shows the frames the headless render server renders at the camera's `fps`, its tab carries the camera's frustum color, and the inspector shows the camera. Otherwise, a component of that name whose metadata `video.asset` names an MP4 under `assets/` is played from that file: the component is a frame index, and the editor range-reads the samples near the playhead. Otherwise the panel decodes H.264 written by a GStreamer pipeline ending in `elodinsink` (its `msg-name` property), an OBS Studio SRT stream via a receiver pipeline, or `rtsp-streamer`; see the [OBS Studio Integration](#obs-studio-integration) section below. `elodin-db import-video` writes the asset and the frame index. Sensor cameras registered with `create_frustum=True` are also available as frustum sources in 3D viewports with `show_frustums=#true`, including coverage and 2D projection overlays. Ellipsoid debug objects are hidden from sensor cameras by default; pass `show_ellipsoids=True` to `world.sensor_camera()` to render them. With `world.sensor_camera(render_local=True)`, the pane instead renders the replayed scene directly in the editor, including WebGL browsers. Particles appear on desktop and WebGPU. It shares the schematic environment and records no video; the atmosphere remains on the primary cinematic viewport. `sensor_view` is accepted as an alias.
+  - Declarative 2D pixel-space overlays (optional child nodes, drawn in source-image pixel coordinates synchronized to the displayed frame timestamp):
+    - `overlay_marker`: positional `pos` (EQL `(u, v)` in pixels; named `pos=` also accepted), optional `active` (EQL > 0 gates visibility), `size` (EQL `(w, h)` bounding box in pixels), `shape` (`ring` default, `circle`, `cross`, `plus`, `diamond`, `box`), `radius` (px), `color`, `line_width`, `label` (static prefix), `label_eql` (integer EQL label), `highlight_eql` / `highlight_mask` / `highlight_color` (promotes matching markers to a bold reticle), `group` (`"det"` or `"track"` for badge counts), `filter_eql` (EQL > 0 selects the latest valid sample at or before the frame timestamp), `max_age_ms` (freshness window in ms).
+    - `overlay_ellipse`: positional `center` (EQL `(u, v)` in pixels; named `center=` also accepted), `covariance` (required EQL `(p_uu, p_uv, p_vv)` in px²), optional `active` (EQL > 0), `confidence` (percent, default `70.0`), `color`, `line_width`, `dashed` (bool, default `#false`), `label`, `max_age_ms`.
+- `telemetry_panel`: dense, boxed monospace readout panel for inspecting structured per-frame telemetry alongside video or 3D views. Properties: `name` (optional), `font_size` (optional fixed pt; when omitted, automatically picks the largest font in `7.5–12.5 pt` that fits the pane width and height without clipping, falling back to vertical scrolling below `7.5 pt`), `hide_empty` (bool, default `#true`; omits rows without finite data and collapses empty columns/sections).
+  - Child `section` nodes: positional `title` (required), `columns` (`1`–`3`, default `1`), `col_titles` (optional `"Title A|Title B|..."` pipe-separated per-column headers).
+  - Child `field` nodes inside `section`: positional `label` and `eql` (or `"$now"` for playhead seconds), optional `column` (0-based, default `0`), `format` (`scalar` default, `enum`, `age`, `latency_age`, `uv`, `size2d`, `vec3`, `count_positive`, `cov2d_axes`, `alt_ecef`, `att_cov_ned`, `att_err_ned`, `cam_geom`, `cam_proj_uv`), `scale`, `offset`, `precision`, `unit`, `signed` (bool), `enum_map` (`"0=IDLE,1=ACTIVE,..."`), `bitmask`, `filter_eql` (latest sample where filter > 0), `index_eql` (dynamic 0-based index into a tuple of scalars, `(u, v)` pairs, or `(w, h)` sizes), `max_age_ms`, `cam_params` (`"fx,fy,cx,cy,w,h,yaw_c2b,pitch_c2b,roll_c2b"` for `cam_geom` / `cam_proj_uv`), `geoid_undulation_m` (enables MSL alongside HAE/AGL in `alt_ecef`), and `color`. Supports cached EQL arithmetic (`+`, `-`, `*`, `/`) directly against `TelemetryCache`.
 - `dashboard`: layout node (Bevy UI style). Key properties: `name` (optional), `display` (`flex` default, or `grid`/`block`/`none`), `box_sizing` (`border-box` default or `content-box`), `position_type` (`relative` default or `absolute`), `overflow` (per-axis; defaults visible), `overflow_clip_margin` (visual_box + margin, defaults content-box / 0), sizing (`left`/`right`/`top`/`bottom`/`width`/`height`/`min_*`/`max_*` accept `auto`, `px`, `%`, `vw`, `vh`, `vmin`, `vmax`; default `auto`), `aspect_ratio` (optional f32), alignment (`align_items`/`justify_items`/`align_self`/`justify_self`/`align_content`/`justify_content`, all default to `default` variants), flex (`flex_direction`, `flex_wrap`, `flex_grow` default 0, `flex_shrink` default 1, `flex_basis` default `auto`, `row_gap`/`column_gap` default `auto`), `children` (nested dashboard nodes), colors via `bg`/`background` child (default transparent), `text` (optional), `font_size` (default 16), `text_color` child (default white), spacing via `margin`/`padding`/`border` children with `left`/`right`/`top`/`bottom`.
 
 ### viewport bloom
@@ -405,6 +411,7 @@ panel =
   | data_overview
   | schematic_tree
   | video_stream
+  | telemetry_panel
   | dashboard
   | split
   | tabs
@@ -494,6 +501,64 @@ schematic_tree = "schematic_tree"
 
 video_stream = ("video_stream" | "sensor_view") <msg_name>
              [name=string]
+             [width=int]
+             [height=int]
+             [frame_time_eql=eql]
+             { overlay_marker | overlay_ellipse }*
+
+overlay_marker = "overlay_marker" <pos_eql>
+               [active=eql]
+               [size=eql]
+               [shape=ring|circle|cross|plus|diamond|box]
+               [radius=float]
+               [line_width=float]
+               [label=string]
+               [label_eql=eql]
+               [highlight_eql=eql]
+               [highlight_mask=int]
+               [highlight_color=color_name_or_tuple]
+               [group=string]
+               [filter_eql=eql]
+               [max_age_ms=int]
+               [color=color_name_or_tuple]
+
+overlay_ellipse = "overlay_ellipse" <center_eql>
+                covariance=eql
+                [active=eql]
+                [confidence=float]
+                [line_width=float]
+                [dashed=bool]
+                [label=string]
+                [max_age_ms=int]
+                [color=color_name_or_tuple]
+
+telemetry_panel = "telemetry_panel"
+                [name=string]
+                [font_size=float]
+                [hide_empty=bool]
+                { telemetry_section }*
+
+telemetry_section = "section" <title>
+                  [columns=1|2|3]
+                  [col_titles=string]
+                  { telemetry_field }*
+
+telemetry_field = "field" <label> <eql>
+                [column=int]
+                [format=scalar|enum|age|latency_age|uv|size2d|vec3|count_positive|cov2d_axes|alt_ecef|att_cov_ned|att_err_ned|cam_geom|cam_proj_uv]
+                [scale=float]
+                [offset=float]
+                [precision=int]
+                [unit=string]
+                [signed=bool]
+                [enum_map=string]
+                [bitmask=int]
+                [filter_eql=eql]
+                [index_eql=eql]
+                [max_age_ms=int]
+                [cam_params=string]
+                [geoid_undulation_m=float]
+                [color=color_name_or_tuple]
 
 dashboard      = "dashboard" { dashboard_node }+
 
@@ -715,6 +780,31 @@ Viewport + video stream side by side:
 hsplit {
     viewport name="3D View" show_grid=#true share=0.6
     video_stream "obs-camera" name="OBS Camera" share=0.4
+}
+```
+
+Video stream with 2D pixel-space overlays alongside an auto-fitting telemetry panel:
+
+```kdl
+hsplit {
+    video_stream "drone.scene_cam" name="Camera + Overlays" width=640 height=512 share=1.6 {
+        overlay_ellipse "(drone.prior.u,drone.prior.v)" covariance="(drone.prior.p_uu,drone.prior.p_uv,drone.prior.p_vv)" confidence=70.0 label="PRIOR" max_age_ms=200 color="(60,145,255)"
+        overlay_marker "drone.det_0.pixel" active="drone.det_0.confidence" size="drone.det_0.size" shape="ring" radius=5.5 label="0" group="det" max_age_ms=150 color="(255,65,65)"
+        overlay_marker "(drone.track_0.u,drone.track_0.v)" active="drone.track_0.alive" label_eql="drone.track_0.id" highlight_eql="drone.track_0.flags" highlight_mask=128 shape="circle" group="track" color="(165,125,245)" highlight_color="(255,220,40)"
+    }
+    telemetry_panel name="Frame Telemetry" share=1.2 {
+        section "STATUS" columns=2 col_titles="TIMING|STATE" {
+            field "NOW" "$now" column=0 format="scalar" precision=3 unit="s"
+            field "HOLD" "drone.det_0.pixel" column=0 format="age"
+            field "MODE" "drone.mode" column=1 format="enum" enum_map="0=IDLE,1=TRACK,2=ACTIVE"
+            field "CONF" "drone.det_0.confidence" column=1 format="scalar" scale=100.0 precision=1 unit="%"
+        }
+        section "IMAGE" columns=2 col_titles="PIXELS|COVARIANCE (70%)" {
+            field "PRIOR" "(drone.prior.u,drone.prior.v)" column=0 format="uv" color="(60,145,255)"
+            field "DET" "drone.det_0.pixel" column=0 format="uv" color="(255,65,65)"
+            field "PRIOR Ø" "(drone.prior.p_uu,drone.prior.p_uv,drone.prior.p_vv)" column=1 format="cov2d_axes"
+        }
+    }
 }
 ```
 

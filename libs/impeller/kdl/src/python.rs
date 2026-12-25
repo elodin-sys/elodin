@@ -366,15 +366,163 @@ fn panel_expr(panel: &Panel, share: Option<f32>) -> PyExpr {
         Panel::DataOverview(name) => PyExpr::call("data_overview")
             .kw_opt("name", name.as_deref().map(py_str))
             .kw_opt("share", share.map(py_f32)),
-        Panel::VideoStream(stream) => PyExpr::call("video_stream")
-            .arg(py_str(&stream.msg_name))
-            .kw_opt("name", stream.name.as_deref().map(py_str))
-            .kw_opt("share", share.map(py_f32)),
+        Panel::VideoStream(stream) => video_stream_expr(stream, share),
         Panel::LogStream(stream) => PyExpr::call("log_stream")
             .arg(py_str(&stream.msg_name))
             .kw_opt("name", stream.name.as_deref().map(py_str))
             .kw_opt("share", share.map(py_f32)),
+        Panel::TelemetryPanel(panel) => telemetry_panel_expr(panel, share),
     }
+}
+
+fn overlay_shape_str(shape: OverlayShape) -> &'static str {
+    match shape {
+        OverlayShape::Ring => "ring",
+        OverlayShape::Circle => "circle",
+        OverlayShape::Cross => "cross",
+        OverlayShape::Plus => "plus",
+        OverlayShape::Diamond => "diamond",
+        OverlayShape::Box => "box",
+    }
+}
+
+fn video_overlay_expr(overlay: &VideoOverlay) -> PyExpr {
+    match overlay {
+        VideoOverlay::Marker {
+            pos,
+            active,
+            size,
+            shape,
+            radius,
+            color,
+            line_width,
+            label,
+            label_eql,
+            highlight_eql,
+            highlight_mask,
+            highlight_color,
+            group,
+            filter_eql,
+            max_age_ms,
+        } => {
+            let mut call = PyExpr::call("overlay_marker")
+                .arg(py_str(pos))
+                .kw_opt("active", active.as_deref().map(py_str))
+                .kw_opt("size", size.as_deref().map(py_str));
+            if *shape != OverlayShape::Ring {
+                call = call.kw("shape", py_str(overlay_shape_str(*shape)));
+            }
+            call.kw_opt("radius", radius.map(py_f32))
+                .kw("color", py_color(*color))
+                .kw_opt("line_width", line_width.map(py_f32))
+                .kw_opt("label", label.as_deref().map(py_str))
+                .kw_opt("label_eql", label_eql.as_deref().map(py_str))
+                .kw_opt("highlight_eql", highlight_eql.as_deref().map(py_str))
+                .kw_opt("highlight_mask", highlight_mask.map(|m| PyExpr::Atom(m.to_string())))
+                .kw_opt("highlight_color", highlight_color.map(py_color))
+                .kw_opt("group", group.as_deref().map(py_str))
+                .kw_opt("filter_eql", filter_eql.as_deref().map(py_str))
+                .kw_opt("max_age_ms", max_age_ms.map(|m| PyExpr::Atom(m.to_string())))
+        }
+        VideoOverlay::Ellipse {
+            center,
+            covariance,
+            active,
+            confidence,
+            color,
+            line_width,
+            dashed,
+            label,
+            max_age_ms,
+        } => {
+            let mut call = PyExpr::call("overlay_ellipse")
+                .arg(py_str(center))
+                .arg(py_str(covariance))
+                .kw_opt("active", active.as_deref().map(py_str))
+                .kw_opt("confidence", confidence.map(py_f64))
+                .kw("color", py_color(*color))
+                .kw_opt("line_width", line_width.map(py_f32));
+            if *dashed {
+                call = call.kw("dashed", py_bool(true));
+            }
+            call.kw_opt("label", label.as_deref().map(py_str))
+                .kw_opt("max_age_ms", max_age_ms.map(|m| PyExpr::Atom(m.to_string())))
+        }
+    }
+}
+
+fn video_stream_expr(stream: &VideoStream, share: Option<f32>) -> PyExpr {
+    let mut call = PyExpr::call("video_stream")
+        .arg(py_str(&stream.msg_name))
+        .kw_opt("name", stream.name.as_deref().map(py_str))
+        .kw_opt("width", stream.width.map(|w| PyExpr::Atom(w.to_string())))
+        .kw_opt("height", stream.height.map(|h| PyExpr::Atom(h.to_string())))
+        .kw_opt("frame_time_eql", stream.frame_time_eql.as_deref().map(py_str));
+    if !stream.overlays.is_empty() {
+        call = call.kw(
+            "overlays",
+            PyExpr::List(stream.overlays.iter().map(video_overlay_expr).collect()),
+        );
+    }
+    call.kw_opt("share", share.map(py_f32))
+}
+
+fn telemetry_field_expr(field: &TelemetryField) -> PyExpr {
+    let mut call = PyExpr::call("telemetry_field")
+        .arg(py_str(&field.label))
+        .arg(py_str(&field.eql));
+    if field.column != 0 {
+        call = call.kw("column", PyExpr::Atom(field.column.to_string()));
+    }
+    if field.format != TelemetryFormat::Scalar {
+        call = call.kw("format", py_str(field.format.as_str()));
+    }
+    call = call
+        .kw_opt("scale", field.scale.map(py_f64))
+        .kw_opt("offset", field.offset.map(py_f64))
+        .kw_opt("precision", field.precision.map(|p| PyExpr::Atom(p.to_string())))
+        .kw_opt("unit", field.unit.as_deref().map(py_str));
+    if field.signed {
+        call = call.kw("signed", py_bool(true));
+    }
+    call = call
+        .kw_opt("enum_map", field.enum_map.as_deref().map(py_str))
+        .kw_opt("bitmask", field.bitmask.map(|m| PyExpr::Atom(m.to_string())))
+        .kw_opt("filter_eql", field.filter_eql.as_deref().map(py_str))
+        .kw_opt("index_eql", field.index_eql.as_deref().map(py_str))
+        .kw_opt("max_age_ms", field.max_age_ms.map(|m| PyExpr::Atom(m.to_string())));
+    if let Some(cp) = field.cam_params {
+        call = call.kw("cam_params", PyExpr::List(cp.into_iter().map(py_f64).collect()));
+    }
+    call.kw_opt("geoid_undulation_m", field.geoid_undulation_m.map(py_f64))
+        .kw_opt("color", field.color.map(py_color))
+}
+
+fn telemetry_panel_expr(panel: &TelemetryPanel, share: Option<f32>) -> PyExpr {
+    let mut call = PyExpr::call("telemetry_panel");
+    for sec in &panel.sections {
+        let mut s = PyExpr::call("telemetry_section").arg(py_str(&sec.title));
+        for f in &sec.fields {
+            s = s.arg(telemetry_field_expr(f));
+        }
+        if sec.columns > 1 {
+            s = s.kw("columns", PyExpr::Atom(sec.columns.to_string()));
+        }
+        if !sec.col_titles.is_empty() {
+            s = s.kw(
+                "col_titles",
+                PyExpr::List(sec.col_titles.iter().map(|t| py_str(t)).collect()),
+            );
+        }
+        call = call.arg(s);
+    }
+    call = call
+        .kw_opt("name", panel.name.as_deref().map(py_str))
+        .kw_opt("font_size", panel.font_size.map(py_f32));
+    if !panel.hide_empty {
+        call = call.kw("hide_empty", py_bool(false));
+    }
+    call.kw_opt("share", share.map(py_f32))
 }
 
 fn split_expr(function: &'static str, split: &Split, share: Option<f32>) -> PyExpr {

@@ -1038,12 +1038,17 @@ fn compile_frame_conversion(
     Ok(CompiledExpr::closure(
         move |entity_map, component_values, sample| {
             let val = receiver_compiled.execute_sampled(entity_map, component_values, sample)?;
-            let ComponentValue::F64(array) = val else {
-                return Err(ComponentError::Message(
-                    "frame conversion expects an f64 array".into(),
-                ));
+            let data: Vec<f64> = match val {
+                ComponentValue::F64(array) => array.buf.as_buf().to_vec(),
+                ComponentValue::F32(array) => {
+                    array.buf.as_buf().iter().map(|&x| f64::from(x)).collect()
+                }
+                _ => {
+                    return Err(ComponentError::Message(
+                        "frame conversion expects an f32 or f64 array".into(),
+                    ));
+                }
             };
-            let data = array.buf.as_buf();
             match (conv.kind, data.len()) {
                 (FrameConvertKind::Direction, 3) => {
                     let v = DVec3::new(data[0], data[1], data[2]);

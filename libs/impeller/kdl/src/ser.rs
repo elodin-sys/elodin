@@ -365,6 +365,7 @@ fn serialize_panel(panel: &Panel) -> KdlNode {
         }
         Panel::VideoStream(video_stream) => serialize_video_stream(video_stream),
         Panel::LogStream(log_stream) => serialize_log_stream(log_stream),
+        Panel::TelemetryPanel(panel) => serialize_telemetry_panel(panel),
     }
 }
 
@@ -421,11 +422,161 @@ fn color_to_kdl_string(color: &Color) -> String {
     }
 }
 
+fn overlay_shape_str(shape: OverlayShape) -> &'static str {
+    match shape {
+        OverlayShape::Ring => "ring",
+        OverlayShape::Circle => "circle",
+        OverlayShape::Cross => "cross",
+        OverlayShape::Plus => "plus",
+        OverlayShape::Diamond => "diamond",
+        OverlayShape::Box => "box",
+    }
+}
+
+fn serialize_video_overlay(overlay: &VideoOverlay) -> KdlNode {
+    match overlay {
+        VideoOverlay::Marker {
+            pos,
+            active,
+            size,
+            shape,
+            radius,
+            color,
+            line_width,
+            label,
+            label_eql,
+            highlight_eql,
+            highlight_mask,
+            highlight_color,
+            group,
+            filter_eql,
+            max_age_ms,
+        } => {
+            let mut n = KdlNode::new("overlay_marker");
+            n.entries_mut().push(KdlEntry::new(pos.as_str()));
+            if let Some(a) = active {
+                n.entries_mut()
+                    .push(KdlEntry::new_prop("active", a.as_str()));
+            }
+            if let Some(sz) = size {
+                n.entries_mut()
+                    .push(KdlEntry::new_prop("size", sz.as_str()));
+            }
+            if *shape != OverlayShape::Ring {
+                n.entries_mut()
+                    .push(KdlEntry::new_prop("shape", overlay_shape_str(*shape)));
+            }
+            if let Some(r) = radius {
+                push_rounded_float_prop(&mut n, "radius", f64::from(*r));
+            }
+            if let Some(lw) = line_width {
+                push_rounded_float_prop(&mut n, "line_width", f64::from(*lw));
+            }
+            if let Some(lbl) = label {
+                n.entries_mut()
+                    .push(KdlEntry::new_prop("label", lbl.as_str()));
+            }
+            if let Some(le) = label_eql {
+                n.entries_mut()
+                    .push(KdlEntry::new_prop("label_eql", le.as_str()));
+            }
+            if let Some(he) = highlight_eql {
+                n.entries_mut()
+                    .push(KdlEntry::new_prop("highlight_eql", he.as_str()));
+            }
+            if let Some(hm) = highlight_mask {
+                n.entries_mut()
+                    .push(KdlEntry::new_prop("highlight_mask", *hm as i128));
+            }
+            if let Some(g) = group {
+                n.entries_mut()
+                    .push(KdlEntry::new_prop("group", g.as_str()));
+            }
+            if let Some(fe) = filter_eql {
+                n.entries_mut()
+                    .push(KdlEntry::new_prop("filter_eql", fe.as_str()));
+            }
+            if let Some(ma) = max_age_ms {
+                n.entries_mut()
+                    .push(KdlEntry::new_prop("max_age_ms", *ma as i128));
+            }
+            n.entries_mut()
+                .push(KdlEntry::new_prop("color", color_to_kdl_string(color)));
+            if let Some(hc) = highlight_color {
+                n.entries_mut().push(KdlEntry::new_prop(
+                    "highlight_color",
+                    color_to_kdl_string(hc),
+                ));
+            }
+            n
+        }
+        VideoOverlay::Ellipse {
+            center,
+            covariance,
+            active,
+            confidence,
+            color,
+            line_width,
+            dashed,
+            label,
+            max_age_ms,
+        } => {
+            let mut n = KdlNode::new("overlay_ellipse");
+            n.entries_mut().push(KdlEntry::new(center.as_str()));
+            n.entries_mut()
+                .push(KdlEntry::new_prop("covariance", covariance.as_str()));
+            if let Some(a) = active {
+                n.entries_mut()
+                    .push(KdlEntry::new_prop("active", a.as_str()));
+            }
+            if let Some(conf) = confidence {
+                push_rounded_float_prop(&mut n, "confidence", *conf);
+            }
+            if let Some(lw) = line_width {
+                push_rounded_float_prop(&mut n, "line_width", f64::from(*lw));
+            }
+            if *dashed {
+                n.entries_mut().push(KdlEntry::new_prop("dashed", true));
+            }
+            if let Some(lbl) = label {
+                n.entries_mut()
+                    .push(KdlEntry::new_prop("label", lbl.as_str()));
+            }
+            if let Some(ma) = max_age_ms {
+                n.entries_mut()
+                    .push(KdlEntry::new_prop("max_age_ms", *ma as i128));
+            }
+            n.entries_mut()
+                .push(KdlEntry::new_prop("color", color_to_kdl_string(color)));
+            n
+        }
+    }
+}
+
 fn serialize_video_stream(video_stream: &VideoStream) -> KdlNode {
     let mut node = KdlNode::new("video_stream");
     node.entries_mut()
         .push(KdlEntry::new(video_stream.msg_name.as_str()));
     push_optional_name_prop(&mut node, video_stream.name.as_deref());
+    if let Some(w) = video_stream.width {
+        node.entries_mut()
+            .push(KdlEntry::new_prop("width", w as i128));
+    }
+    if let Some(h) = video_stream.height {
+        node.entries_mut()
+            .push(KdlEntry::new_prop("height", h as i128));
+    }
+    if let Some(ft) = &video_stream.frame_time_eql {
+        node.entries_mut()
+            .push(KdlEntry::new_prop("frame_time_eql", ft.as_str()));
+    }
+    if !video_stream.overlays.is_empty() {
+        let mut children = KdlDocument::new();
+        for overlay in &video_stream.overlays {
+            children.nodes_mut().push(serialize_video_overlay(overlay));
+        }
+        node.set_children(children);
+    }
     node
 }
 
@@ -434,6 +585,113 @@ fn serialize_log_stream(log_stream: &LogStream) -> KdlNode {
     node.entries_mut()
         .push(KdlEntry::new(log_stream.msg_name.as_str()));
     push_optional_name_prop(&mut node, log_stream.name.as_deref());
+    node
+}
+
+fn serialize_telemetry_field(field: &TelemetryField) -> KdlNode {
+    let mut n = KdlNode::new("field");
+    n.entries_mut().push(KdlEntry::new(field.label.as_str()));
+    n.entries_mut().push(KdlEntry::new(field.eql.as_str()));
+    if field.column != 0 {
+        n.entries_mut()
+            .push(KdlEntry::new_prop("column", field.column as i128));
+    }
+    if field.format != TelemetryFormat::Scalar {
+        n.entries_mut()
+            .push(KdlEntry::new_prop("format", field.format.as_str()));
+    }
+    if let Some(scale) = field.scale {
+        n.entries_mut().push(KdlEntry::new_prop("scale", scale));
+    }
+    if let Some(offset) = field.offset {
+        n.entries_mut().push(KdlEntry::new_prop("offset", offset));
+    }
+    if let Some(prec) = field.precision {
+        n.entries_mut()
+            .push(KdlEntry::new_prop("precision", prec as i128));
+    }
+    if let Some(unit) = &field.unit {
+        n.entries_mut()
+            .push(KdlEntry::new_prop("unit", unit.as_str()));
+    }
+    if field.signed {
+        n.entries_mut().push(KdlEntry::new_prop("signed", true));
+    }
+    if let Some(em) = &field.enum_map {
+        n.entries_mut()
+            .push(KdlEntry::new_prop("enum_map", em.as_str()));
+    }
+    if let Some(mask) = field.bitmask {
+        n.entries_mut()
+            .push(KdlEntry::new_prop("bitmask", mask as i128));
+    }
+    if let Some(flt) = &field.filter_eql {
+        n.entries_mut()
+            .push(KdlEntry::new_prop("filter_eql", flt.as_str()));
+    }
+    if let Some(idx) = &field.index_eql {
+        n.entries_mut()
+            .push(KdlEntry::new_prop("index_eql", idx.as_str()));
+    }
+    if let Some(ma) = field.max_age_ms {
+        n.entries_mut()
+            .push(KdlEntry::new_prop("max_age_ms", ma as i128));
+    }
+    if let Some(cp) = field.cam_params {
+        let s = cp
+            .iter()
+            .map(|v| format!("{v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        n.entries_mut().push(KdlEntry::new_prop("cam_params", s));
+    }
+    if let Some(gu) = field.geoid_undulation_m {
+        n.entries_mut()
+            .push(KdlEntry::new_prop("geoid_undulation_m", gu));
+    }
+    if let Some(color) = &field.color {
+        n.entries_mut()
+            .push(KdlEntry::new_prop("color", color_to_kdl_string(color)));
+    }
+    n
+}
+
+fn serialize_telemetry_panel(panel: &TelemetryPanel) -> KdlNode {
+    let mut node = KdlNode::new("telemetry_panel");
+    push_optional_name_prop(&mut node, panel.name.as_deref());
+    if let Some(fs) = panel.font_size {
+        push_rounded_float_prop(&mut node, "font_size", f64::from(fs));
+    }
+    if !panel.hide_empty {
+        node.entries_mut()
+            .push(KdlEntry::new_prop("hide_empty", false));
+    }
+    if !panel.sections.is_empty() {
+        let mut children = KdlDocument::new();
+        for sec in &panel.sections {
+            let mut snode = KdlNode::new("section");
+            snode.entries_mut().push(KdlEntry::new(sec.title.as_str()));
+            if sec.columns > 1 {
+                snode
+                    .entries_mut()
+                    .push(KdlEntry::new_prop("columns", sec.columns as i128));
+            }
+            if !sec.col_titles.is_empty() {
+                snode
+                    .entries_mut()
+                    .push(KdlEntry::new_prop("col_titles", sec.col_titles.join("|")));
+            }
+            if !sec.fields.is_empty() {
+                let mut fdoc = KdlDocument::new();
+                for f in &sec.fields {
+                    fdoc.nodes_mut().push(serialize_telemetry_field(f));
+                }
+                snode.set_children(fdoc);
+            }
+            children.nodes_mut().push(snode);
+        }
+        node.set_children(children);
+    }
     node
 }
 

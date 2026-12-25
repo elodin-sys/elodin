@@ -18,6 +18,16 @@ def test_flight_instruments_show_arduplane_mode_and_aero_limit():
     assert "0 = outside envelope" in kdl
 
 
+def test_sensor_cameras_carry_target_overlays_and_telemetry_panel():
+    kdl = bdx_schematic.build().emit_kdl()
+    assert "overlay_marker bdx.ir_target_pixel" in kdl
+    assert "active=bdx.ir_target_in_view" in kdl
+    assert "overlay_marker bdx.fpv_target_pixel" in kdl
+    assert "active=bdx.fpv_target_in_view" in kdl
+    assert 'telemetry_panel name=Readout' in kdl or 'telemetry_panel name="Readout"' in kdl
+    assert "bdx.target_range" in kdl
+
+
 @pytest.mark.parametrize("schematic", SCHEMATICS)
 def test_static_terrain_glb(schematic):
     kdl = schematic.build().emit_kdl()

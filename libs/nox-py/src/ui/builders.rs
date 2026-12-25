@@ -145,6 +145,24 @@ pub struct PyThrusterThermal {
     pub(crate) inner: ThrusterThermal,
 }
 
+#[pyclass(name = "VideoOverlay", module = "elodin.ui")]
+#[derive(Clone, Debug)]
+pub struct PyVideoOverlay {
+    pub(crate) inner: VideoOverlay,
+}
+
+#[pyclass(name = "TelemetryField", module = "elodin.ui")]
+#[derive(Clone, Debug)]
+pub struct PyTelemetryField {
+    pub(crate) inner: TelemetryField,
+}
+
+#[pyclass(name = "TelemetrySection", module = "elodin.ui")]
+#[derive(Clone, Debug)]
+pub struct PyTelemetrySection {
+    pub(crate) inner: TelemetrySection,
+}
+
 pub(crate) fn extract_coordinate(obj: &Bound<'_, PyAny>) -> PyResult<CoordinateConfig> {
     Ok(obj.extract::<PyRef<'_, PyCoordinate>>()?.inner)
 }
@@ -915,13 +933,266 @@ fn data_overview(name: Option<String>, share: Option<f32>) -> PyPanel {
     }
 }
 
+fn parse_overlay_shape(shape: &str) -> PyResult<OverlayShape> {
+    match shape.to_ascii_lowercase().as_str() {
+        "ring" => Ok(OverlayShape::Ring),
+        "circle" | "dot" => Ok(OverlayShape::Circle),
+        "cross" | "x" => Ok(OverlayShape::Cross),
+        "plus" | "+" => Ok(OverlayShape::Plus),
+        "diamond" => Ok(OverlayShape::Diamond),
+        "box" | "rect" => Ok(OverlayShape::Box),
+        _ => Err(PyValueError::new_err(format!(
+            "unknown overlay shape {shape:?}; expected ring, circle, cross, plus, diamond, or box"
+        ))),
+    }
+}
+
 #[pyfunction]
-#[pyo3(signature = (msg_name, name=None, share=None))]
-fn video_stream(msg_name: &str, name: Option<String>, share: Option<f32>) -> PyPanel {
-    PyPanel {
+#[pyo3(signature = (
+    pos,
+    *,
+    active=None,
+    size=None,
+    shape="ring",
+    radius=None,
+    color=None,
+    line_width=None,
+    label=None,
+    label_eql=None,
+    highlight_eql=None,
+    highlight_mask=None,
+    highlight_color=None,
+    group=None,
+    filter_eql=None,
+    max_age_ms=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn overlay_marker(
+    pos: &Bound<'_, PyAny>,
+    active: Option<&Bound<'_, PyAny>>,
+    size: Option<&Bound<'_, PyAny>>,
+    shape: &str,
+    radius: Option<f32>,
+    color: Option<&Bound<'_, PyAny>>,
+    line_width: Option<f32>,
+    label: Option<String>,
+    label_eql: Option<&Bound<'_, PyAny>>,
+    highlight_eql: Option<&Bound<'_, PyAny>>,
+    highlight_mask: Option<u64>,
+    highlight_color: Option<&Bound<'_, PyAny>>,
+    group: Option<String>,
+    filter_eql: Option<&Bound<'_, PyAny>>,
+    max_age_ms: Option<u64>,
+) -> PyResult<PyVideoOverlay> {
+    let opt_eql = |o: Option<&Bound<'_, PyAny>>| -> PyResult<Option<String>> {
+        o.filter(|v| !v.is_none()).map(extract_eql).transpose()
+    };
+    Ok(PyVideoOverlay {
+        inner: VideoOverlay::Marker {
+            pos: extract_eql(pos)?,
+            active: opt_eql(active)?,
+            size: opt_eql(size)?,
+            shape: parse_overlay_shape(shape)?,
+            radius,
+            color: extract_optional_color(color)?.unwrap_or(Color::WHITE),
+            line_width,
+            label,
+            label_eql: opt_eql(label_eql)?,
+            highlight_eql: opt_eql(highlight_eql)?,
+            highlight_mask,
+            highlight_color: extract_optional_color(highlight_color)?,
+            group,
+            filter_eql: opt_eql(filter_eql)?,
+            max_age_ms,
+        },
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    center,
+    covariance,
+    *,
+    active=None,
+    confidence=None,
+    color=None,
+    line_width=None,
+    dashed=false,
+    label=None,
+    max_age_ms=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn overlay_ellipse(
+    center: &Bound<'_, PyAny>,
+    covariance: &Bound<'_, PyAny>,
+    active: Option<&Bound<'_, PyAny>>,
+    confidence: Option<f64>,
+    color: Option<&Bound<'_, PyAny>>,
+    line_width: Option<f32>,
+    dashed: bool,
+    label: Option<String>,
+    max_age_ms: Option<u64>,
+) -> PyResult<PyVideoOverlay> {
+    let active = active
+        .filter(|v| !v.is_none())
+        .map(extract_eql)
+        .transpose()?;
+    Ok(PyVideoOverlay {
+        inner: VideoOverlay::Ellipse {
+            center: extract_eql(center)?,
+            covariance: extract_eql(covariance)?,
+            active,
+            confidence,
+            color: extract_optional_color(color)?.unwrap_or(Color::WHITE),
+            line_width,
+            dashed,
+            label,
+            max_age_ms,
+        },
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    msg_name,
+    name=None,
+    share=None,
+    width=None,
+    height=None,
+    frame_time_eql=None,
+    overlays=None,
+))]
+fn video_stream(
+    msg_name: &str,
+    name: Option<String>,
+    share: Option<f32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    frame_time_eql: Option<&Bound<'_, PyAny>>,
+    overlays: Option<Vec<PyRef<'_, PyVideoOverlay>>>,
+) -> PyResult<PyPanel> {
+    let frame_time_eql = frame_time_eql
+        .filter(|v| !v.is_none())
+        .map(extract_eql)
+        .transpose()?;
+    let overlays = overlays
+        .map(|items| items.into_iter().map(|o| o.inner.clone()).collect())
+        .unwrap_or_default();
+    Ok(PyPanel {
         inner: Panel::VideoStream(VideoStream {
             msg_name: msg_name.to_string(),
             name,
+            width,
+            height,
+            frame_time_eql,
+            overlays,
+        }),
+        share,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    label,
+    eql,
+    *,
+    column=0,
+    format="scalar",
+    scale=None,
+    offset=None,
+    precision=None,
+    unit=None,
+    signed=false,
+    enum_map=None,
+    bitmask=None,
+    filter_eql=None,
+    index_eql=None,
+    max_age_ms=None,
+    cam_params=None,
+    geoid_undulation_m=None,
+    color=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn telemetry_field(
+    label: String,
+    eql: &Bound<'_, PyAny>,
+    column: u8,
+    format: &str,
+    scale: Option<f64>,
+    offset: Option<f64>,
+    precision: Option<u8>,
+    unit: Option<String>,
+    signed: bool,
+    enum_map: Option<String>,
+    bitmask: Option<u64>,
+    filter_eql: Option<&Bound<'_, PyAny>>,
+    index_eql: Option<&Bound<'_, PyAny>>,
+    max_age_ms: Option<u64>,
+    cam_params: Option<[f64; 9]>,
+    geoid_undulation_m: Option<f64>,
+    color: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyTelemetryField> {
+    let format = TelemetryFormat::from_str_ci(format)
+        .ok_or_else(|| PyValueError::new_err(format!("unknown telemetry format {format:?}")))?;
+    let opt_eql = |o: Option<&Bound<'_, PyAny>>| -> PyResult<Option<String>> {
+        o.filter(|v| !v.is_none()).map(extract_eql).transpose()
+    };
+    Ok(PyTelemetryField {
+        inner: TelemetryField {
+            label,
+            eql: extract_eql(eql)?,
+            column,
+            format,
+            scale,
+            offset,
+            precision,
+            unit,
+            signed,
+            enum_map,
+            bitmask,
+            filter_eql: opt_eql(filter_eql)?,
+            index_eql: opt_eql(index_eql)?,
+            max_age_ms,
+            cam_params,
+            geoid_undulation_m,
+            color: extract_optional_color(color)?,
+        },
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (title, *fields, columns=1, col_titles=None))]
+fn telemetry_section(
+    title: String,
+    fields: Vec<PyRef<'_, PyTelemetryField>>,
+    columns: u8,
+    col_titles: Option<Vec<String>>,
+) -> PyTelemetrySection {
+    PyTelemetrySection {
+        inner: TelemetrySection {
+            title,
+            columns: columns.clamp(1, 3),
+            col_titles: col_titles.unwrap_or_default(),
+            fields: fields.into_iter().map(|f| f.inner.clone()).collect(),
+        },
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (*sections, name=None, font_size=None, hide_empty=true, share=None))]
+fn telemetry_panel(
+    sections: Vec<PyRef<'_, PyTelemetrySection>>,
+    name: Option<String>,
+    font_size: Option<f32>,
+    hide_empty: bool,
+    share: Option<f32>,
+) -> PyPanel {
+    PyPanel {
+        inner: Panel::TelemetryPanel(TelemetryPanel {
+            name,
+            font_size,
+            hide_empty,
+            sections: sections.into_iter().map(|s| s.inner.clone()).collect(),
         }),
         share,
     }
@@ -1661,7 +1932,12 @@ pub(super) fn register_builders(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(hierarchy, module)?)?;
     module.add_function(wrap_pyfunction!(schematic_tree, module)?)?;
     module.add_function(wrap_pyfunction!(data_overview, module)?)?;
+    module.add_function(wrap_pyfunction!(overlay_marker, module)?)?;
+    module.add_function(wrap_pyfunction!(overlay_ellipse, module)?)?;
     module.add_function(wrap_pyfunction!(video_stream, module)?)?;
+    module.add_function(wrap_pyfunction!(telemetry_field, module)?)?;
+    module.add_function(wrap_pyfunction!(telemetry_section, module)?)?;
+    module.add_function(wrap_pyfunction!(telemetry_panel, module)?)?;
     module.add_function(wrap_pyfunction!(log_stream, module)?)?;
     module.add_function(wrap_pyfunction!(action_pane, module)?)?;
     module.add_function(wrap_pyfunction!(query_table, module)?)?;

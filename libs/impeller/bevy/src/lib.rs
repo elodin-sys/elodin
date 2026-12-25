@@ -1277,6 +1277,9 @@ fn send_backfill_page(commands: &mut Commands, component_id: ComponentId, start:
             let mut last_ts = start;
 
             for (i, &timestamp) in timestamps.iter().enumerate() {
+                if timestamps.get(i + 1) == Some(&timestamp) {
+                    continue;
+                }
                 let offset = i * elem_size;
                 if offset + elem_size > data.len() {
                     break;

@@ -43,6 +43,9 @@ VisibilityRange = _native.VisibilityRange
 Thruster = _native.Thruster
 ThrusterLight = _native.ThrusterLight
 ThrusterThermal = _native.ThrusterThermal
+VideoOverlay = _native.VideoOverlay
+TelemetryField = _native.TelemetryField
+TelemetrySection = _native.TelemetrySection
 
 schematic = _native.schematic
 from_kdl = _native.from_kdl
@@ -80,8 +83,13 @@ inspector = _native.inspector
 hierarchy = _native.hierarchy
 schematic_tree = _native.schematic_tree
 data_overview = _native.data_overview
+overlay_marker = _native.overlay_marker
+overlay_ellipse = _native.overlay_ellipse
 video_stream = _native.video_stream
 sensor_view = video_stream
+telemetry_field = _native.telemetry_field
+telemetry_section = _native.telemetry_section
+telemetry_panel = _native.telemetry_panel
 log_stream = _native.log_stream
 action_pane = _native.action_pane
 query_table = _native.query_table
@@ -132,6 +140,9 @@ __all__ = [
     "Thruster",
     "ThrusterLight",
     "ThrusterThermal",
+    "VideoOverlay",
+    "TelemetryField",
+    "TelemetrySection",
     "Expr",
     "ExprError",
     "ComponentHandle",
@@ -175,8 +186,13 @@ __all__ = [
     "hierarchy",
     "schematic_tree",
     "data_overview",
+    "overlay_marker",
+    "overlay_ellipse",
     "video_stream",
     "sensor_view",
+    "telemetry_field",
+    "telemetry_section",
+    "telemetry_panel",
     "log_stream",
     "action_pane",
     "query_table",

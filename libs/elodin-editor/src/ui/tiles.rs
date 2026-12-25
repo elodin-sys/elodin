@@ -912,6 +912,7 @@ impl TileState {
                             Pane::ActionTile(action) => ("Action", action.name.as_str()),
                             Pane::VideoStream(video) => ("VideoStream", video.name.as_str()),
                             Pane::LogStream(ls) => ("LogStream", ls.name.as_str()),
+                            Pane::TelemetryPanel(tp) => ("TelemetryPanel", tp.name.as_str()),
                             Pane::SchematicTree(pane) => ("SchematicTree", pane.name.as_str()),
                             Pane::DataOverview(pane) => ("DataOverview", pane.name.as_str()),
                         };
@@ -1061,6 +1062,7 @@ pub enum Pane {
     ActionTile(ActionTilePane),
     VideoStream(super::video_stream::VideoStreamPane),
     LogStream(super::log_stream::LogStreamPane),
+    TelemetryPanel(super::telemetry_panel::TelemetryPanelPane),
     SchematicTree(TreePane),
     DataOverview(DataOverviewPane),
 }
@@ -1092,6 +1094,7 @@ impl Pane {
             | Pane::QueryTable(_)
             | Pane::ActionTile(_)
             | Pane::LogStream(_)
+            | Pane::TelemetryPanel(_)
             | Pane::SchematicTree(_)
             | Pane::DataOverview(_) => {}
         }
@@ -1117,6 +1120,7 @@ impl Pane {
             Pane::ActionTile(pane) => try_despawn(commands, pane.entity),
             Pane::VideoStream(pane) => try_despawn(commands, pane.entity),
             Pane::LogStream(pane) => try_despawn(commands, pane.entity),
+            Pane::TelemetryPanel(pane) => try_despawn(commands, pane.entity),
             Pane::SchematicTree(pane) => try_despawn(commands, pane.entity),
             Pane::DataOverview(_) => {}
         }
@@ -1145,6 +1149,7 @@ impl Pane {
             Pane::ActionTile(action) => action.name.to_string(),
             Pane::VideoStream(video_stream) => video_stream.name.to_string(),
             Pane::LogStream(ls) => ls.name.to_string(),
+            Pane::TelemetryPanel(tp) => tp.name.to_string(),
             Pane::SchematicTree(pane) => pane.name.to_string(),
             Pane::DataOverview(pane) => pane.name.to_string(),
         }
@@ -1185,6 +1190,9 @@ impl Pane {
             }
             Pane::LogStream(ls) => {
                 ls.name = title.to_string();
+            }
+            Pane::TelemetryPanel(tp) => {
+                tp.name = title.to_string();
             }
             Pane::SchematicTree(tree) => {
                 tree.name = title.to_string();
@@ -1605,6 +1613,22 @@ impl Pane {
                     super::log_stream::LogStreamWidgetArgs {
                         entity: pane.entity,
                     },
+                );
+                egui_tiles::UiResponse::None
+            }
+            Pane::TelemetryPanel(pane) => {
+                register_ui_blocker(
+                    world,
+                    ui,
+                    target_window,
+                    content_rect,
+                    UiBlocker::OtherPanel,
+                    PointerOwnerPriority::Panel,
+                );
+                ui.add_widget_with::<super::telemetry_panel::TelemetryPanelWidget>(
+                    world,
+                    "telemetry_panel",
+                    pane.clone(),
                 );
                 egui_tiles::UiResponse::None
             }
@@ -3821,7 +3845,7 @@ impl WidgetSystem for TileLayout<'_, '_> {
                             cam.try_insert(ViewportRect(None));
                         }
                     }
-                    Pane::ActionTile(_) | Pane::LogStream(_) => {}
+                    Pane::ActionTile(_) | Pane::LogStream(_) | Pane::TelemetryPanel(_) => {}
                     Pane::VideoStream(stream) => {
                         if let Ok(mut stream) = state_mut.commands.get_entity(stream.entity) {
                             stream.try_insert(IsTileVisible(visible));
