@@ -117,7 +117,7 @@ impl WidgetSystem for OrientationGaugeWidget<'_, '_> {
 
         let ts = current_timestamp.0;
         let value = binding.resolve(&entity_map, &values, &telemetry_cache, ts);
-        let title = gauge_title(&binding.eql, &pane.name);
+        let title = gauge_title(&binding.eql, &pane.name, "Orientation Gauge");
         // Keep inherit (`source = None`) live against `Coordinate` changes.
         let source = data.effective_source(coordinate.0);
         let combo_id = egui::Id::new(("orientation_gauge_display", pane.entity));
