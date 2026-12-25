@@ -334,6 +334,11 @@
             <ul>
                 
                 <li>
+                    <a href="https://docs.elodin.systems/releases/changelog/#unreleased">Unreleased</a>
+                    
+                </li>
+                
+                <li>
                     <a href="https://docs.elodin.systems/releases/changelog/#v0-23-0">v0.23.0</a>
                     
                 </li>
@@ -821,7 +826,15 @@
  
               <main class="docs-content col-lg-11 col-xxl-10">
                   <h1>Changelog</h1>
-                   <h2 id="v0-23-0">v0.23.0</h2>
+                   <h2 id="unreleased">Unreleased</h2>
+<ul>
+<li><strong>(feat)</strong> Add declarative 2D pixel-space overlays (<code>overlay_marker</code>, <code>overlay_ellipse</code>) and <code>width</code>/<code>height</code>/<code>frame_time_eql</code> options to <code>video_stream</code> panels (KDL and <code>elodin.ui</code>), plus <code>elodin-db import-video --frame-timestamps</code> for explicit per-frame timestamps.</li>
+<li><strong>(feat)</strong> Add <code>telemetry_panel</code> (KDL and <code>elodin.ui</code>) for multi-column boxed monospace telemetry readouts with automatic font-size fitting and empty-row hiding.</li>
+<li><strong>(feat:examples)</strong> Add truth target pixel-space overlays to <code>rc-jet</code> sensor camera panels and a compact <code>telemetry_panel</code> flight/target readout.</li>
+<li><strong>(fix)</strong> Auto-fit label and value font sizes inside <code>component_monitor</code> cards so long labels no longer clip across card borders, and include monitor components in visible-window prefetch.</li>
+<li><strong>(fix)</strong> Show a signal's current value in live sessions when it changes on the first tick and then holds still; the editor kept showing its initial value.</li>
+</ul>
+<h2 id="v0-23-0">v0.23.0</h2>
 <ul>
 <li><strong>(breaking)</strong> Remove the unused whole-database <code>truncate</code> feature (<code>elodin-db truncate</code>, <code>DB::truncate()</code>, and <code>StepContext.truncate()</code>). Single-log <code>truncate_msg_log</code> for camera overflow is unchanged. Removing whole-DB truncate also removes <code>DbSync</code>/<code>WriteBehind</code>'s <code>vtable_gen</code> check, fixing silent commit drops and <code>copy_db_to_world</code> world-state rewinds when external clients register tables (<a rel="external" href="https://github.com/elodin-sys/elodin/issues/1053">#1053</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/pull/1054">#1054</a>).</li>
 <li><strong>(feat)</strong> Add <code>elodin runs list</code>, <code>get</code>, and <code>rename</code> for inspecting and renaming cloud runs by UUID or name, plus <code>elodin upload --name</code> to set a run's display name on upload (<a rel="external" href="https://github.com/elodin-sys/elodin/pull/1058">#1058</a>).</li>
