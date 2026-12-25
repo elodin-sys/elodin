@@ -1,7 +1,7 @@
 use crate::color_names::{color_to_ints, name_from_color};
 use bevy_geo_frames::RotationKind;
 use impeller_wkt::*;
-use kdl::{KdlDocument, KdlEntry, KdlNode};
+use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 
 // Default precision for float properties emitted to KDL.
 const KDL_FLOAT_PRECISION: u32 = 6;
@@ -365,6 +365,7 @@ fn serialize_panel(panel: &Panel) -> KdlNode {
         }
         Panel::VideoStream(video_stream) => serialize_video_stream(video_stream),
         Panel::LogStream(log_stream) => serialize_log_stream(log_stream),
+        Panel::TelemetryPanel(panel) => serialize_telemetry_panel(panel),
     }
 }
 
@@ -421,11 +422,123 @@ fn color_to_kdl_string(color: &Color) -> String {
     }
 }
 
+/// Pushes the properties that have a value.
+fn push_props<const N: usize>(node: &mut KdlNode, props: [(&str, Option<KdlValue>); N]) {
+    for (name, value) in props {
+        if let Some(value) = value {
+            node.entries_mut().push(KdlEntry::new_prop(name, value));
+        }
+    }
+}
+
+fn text(value: &Option<String>) -> Option<KdlValue> {
+    value.as_deref().map(KdlValue::from)
+}
+
+fn integer(value: Option<impl Into<i128>>) -> Option<KdlValue> {
+    value.map(|v| KdlValue::from(v.into()))
+}
+
+fn rounded(value: Option<impl Into<f64>>) -> Option<KdlValue> {
+    value.map(|v| KdlValue::from(round_float_default(v.into())))
+}
+
+fn color(value: Option<Color>) -> Option<KdlValue> {
+    value.map(|v| KdlValue::from(color_to_kdl_string(&v)))
+}
+
+fn flag(value: bool) -> Option<KdlValue> {
+    value.then(|| KdlValue::from(true))
+}
+
+fn serialize_video_overlay(overlay: &VideoOverlay) -> KdlNode {
+    match overlay {
+        VideoOverlay::Marker {
+            pos,
+            active,
+            size,
+            shape,
+            radius,
+            color: marker_color,
+            line_width,
+            label,
+            label_eql,
+            highlight_eql,
+            highlight_mask,
+            highlight_color,
+            group,
+            filter_eql,
+            max_age_ms,
+        } => {
+            let mut node = KdlNode::new("overlay_marker");
+            node.entries_mut().push(KdlEntry::new(pos.as_str()));
+            let shape = (*shape != OverlayShape::Ring).then(|| shape.as_str().into());
+            push_props(
+                &mut node,
+                [
+                    ("active", text(active)),
+                    ("size", text(size)),
+                    ("shape", shape),
+                    ("radius", rounded(*radius)),
+                    ("line_width", rounded(*line_width)),
+                    ("label", text(label)),
+                    ("label_eql", text(label_eql)),
+                    ("highlight_eql", text(highlight_eql)),
+                    ("highlight_mask", integer(*highlight_mask)),
+                    ("group", text(group)),
+                    ("filter_eql", text(filter_eql)),
+                    ("max_age_ms", integer(*max_age_ms)),
+                    ("color", color(Some(*marker_color))),
+                    ("highlight_color", color(*highlight_color)),
+                ],
+            );
+            node
+        }
+        VideoOverlay::Ellipse {
+            center,
+            covariance,
+            active,
+            confidence,
+            color: ellipse_color,
+            line_width,
+            dashed,
+            label,
+            max_age_ms,
+        } => {
+            let mut node = KdlNode::new("overlay_ellipse");
+            node.entries_mut().push(KdlEntry::new(center.as_str()));
+            push_props(
+                &mut node,
+                [
+                    ("covariance", Some(covariance.as_str().into())),
+                    ("active", text(active)),
+                    ("confidence", rounded(*confidence)),
+                    ("line_width", rounded(*line_width)),
+                    ("dashed", flag(*dashed)),
+                    ("label", text(label)),
+                    ("max_age_ms", integer(*max_age_ms)),
+                    ("color", color(Some(*ellipse_color))),
+                ],
+            );
+            node
+        }
+    }
+}
+
 fn serialize_video_stream(video_stream: &VideoStream) -> KdlNode {
     let mut node = KdlNode::new("video_stream");
     node.entries_mut()
         .push(KdlEntry::new(video_stream.msg_name.as_str()));
     push_optional_name_prop(&mut node, video_stream.name.as_deref());
+    push_props(
+        &mut node,
+        [
+            ("width", integer(video_stream.width)),
+            ("height", integer(video_stream.height)),
+            ("frame_time_eql", text(&video_stream.frame_time_eql)),
+        ],
+    );
+    set_children(&mut node, &video_stream.overlays, serialize_video_overlay);
     node
 }
 
@@ -434,6 +547,80 @@ fn serialize_log_stream(log_stream: &LogStream) -> KdlNode {
     node.entries_mut()
         .push(KdlEntry::new(log_stream.msg_name.as_str()));
     push_optional_name_prop(&mut node, log_stream.name.as_deref());
+    node
+}
+
+fn set_children<T>(node: &mut KdlNode, items: &[T], serialize: impl Fn(&T) -> KdlNode) {
+    if !items.is_empty() {
+        let mut children = KdlDocument::new();
+        children.nodes_mut().extend(items.iter().map(serialize));
+        node.set_children(children);
+    }
+}
+
+fn serialize_telemetry_field(field: &TelemetryField) -> KdlNode {
+    let mut node = KdlNode::new("field");
+    node.entries_mut().push(KdlEntry::new(field.label.as_str()));
+    node.entries_mut().push(KdlEntry::new(field.eql.as_str()));
+    let format = (field.format != TelemetryFormat::Scalar).then(|| field.format.as_str().into());
+    let cam_params = field.cam_params.map(|params| {
+        let params = params.map(|v| v.to_string());
+        params.join(",").into()
+    });
+    push_props(
+        &mut node,
+        [
+            (
+                "column",
+                integer((field.column != 0).then_some(field.column)),
+            ),
+            ("format", format),
+            ("scale", field.scale.map(Into::into)),
+            ("offset", field.offset.map(Into::into)),
+            ("precision", integer(field.precision)),
+            ("unit", text(&field.unit)),
+            ("signed", flag(field.signed)),
+            ("enum_map", text(&field.enum_map)),
+            ("bitmask", integer(field.bitmask)),
+            ("filter_eql", text(&field.filter_eql)),
+            ("index_eql", text(&field.index_eql)),
+            ("max_age_ms", integer(field.max_age_ms)),
+            ("cam_params", cam_params),
+            (
+                "geoid_undulation_m",
+                field.geoid_undulation_m.map(Into::into),
+            ),
+            ("color", color(field.color)),
+        ],
+    );
+    node
+}
+
+fn serialize_telemetry_section(section: &TelemetrySection) -> KdlNode {
+    let mut node = KdlNode::new("section");
+    node.entries_mut()
+        .push(KdlEntry::new(section.title.as_str()));
+    let columns = (section.columns > 1).then_some(section.columns);
+    let titles = (!section.col_titles.is_empty()).then(|| section.col_titles.join("|").into());
+    push_props(
+        &mut node,
+        [("columns", integer(columns)), ("col_titles", titles)],
+    );
+    set_children(&mut node, &section.fields, serialize_telemetry_field);
+    node
+}
+
+fn serialize_telemetry_panel(panel: &TelemetryPanel) -> KdlNode {
+    let mut node = KdlNode::new("telemetry_panel");
+    push_optional_name_prop(&mut node, panel.name.as_deref());
+    push_props(
+        &mut node,
+        [
+            ("font_size", rounded(panel.font_size)),
+            ("hide_empty", (!panel.hide_empty).then(|| false.into())),
+        ],
+    );
+    set_children(&mut node, &panel.sections, serialize_telemetry_section);
     node
 }
 

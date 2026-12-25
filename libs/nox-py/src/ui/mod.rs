@@ -550,6 +550,9 @@ pub fn register(parent_module: &Bound<'_, PyModule>) -> PyResult<()> {
     child.add_class::<PyThruster>()?;
     child.add_class::<PyThrusterLight>()?;
     child.add_class::<PyThrusterThermal>()?;
+    child.add_class::<PyVideoOverlay>()?;
+    child.add_class::<PyTelemetryField>()?;
+    child.add_class::<PyTelemetrySection>()?;
     child.add_function(wrap_pyfunction!(schematic, &child)?)?;
     child.add_function(wrap_pyfunction!(from_kdl, &child)?)?;
     child.add_function(wrap_pyfunction!(to_python, &child)?)?;

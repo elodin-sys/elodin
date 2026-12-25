@@ -1537,6 +1537,12 @@ impl LoadSchematicParams<'_, '_> {
                         },
                         crate::ui::video_stream::VideoDecoderHandle::default(),
                         crate::ui::video_stream::VideoFrameCache::default(),
+                        crate::ui::video_overlay::VideoOverlays::new(
+                            video_stream.overlays.clone(),
+                            video_stream.width,
+                            video_stream.height,
+                            video_stream.frame_time_eql.clone(),
+                        ),
                     ))
                     .id();
 
@@ -1570,6 +1576,23 @@ impl LoadSchematicParams<'_, '_> {
                     name: label,
                 };
                 tile_state.insert_tile(Tile::Pane(Pane::LogStream(pane)), parent_id, false)
+            }
+            Panel::TelemetryPanel(panel) => {
+                let label = panel
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "Telemetry".to_string());
+                let entity = self
+                    .commands
+                    .spawn(crate::ui::telemetry_panel::TelemetryPanelData::new(
+                        panel.clone(),
+                    ))
+                    .id();
+                let pane = crate::ui::telemetry_panel::TelemetryPanelPane {
+                    entity,
+                    name: label,
+                };
+                tile_state.insert_tile(Tile::Pane(Pane::TelemetryPanel(pane)), parent_id, false)
             }
             // Inspector and Hierarchy are now fixed sidebars, not tile panels.
             // Set the corresponding sidebar visibility flags so they appear.

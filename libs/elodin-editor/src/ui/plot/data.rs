@@ -618,6 +618,35 @@ pub fn setup_pkt_handler(mut packet_handlers: ResMut<PacketHandlers>, mut comman
     packet_handlers.0.push(sys);
 }
 
+/// Panes that sample `TelemetryCache` themselves, at times other than the playhead.
+#[derive(SystemParam)]
+pub struct CachePanes<'w, 's> {
+    video_assets: Query<'w, 's, &'static crate::ui::video_asset::VideoAsset>,
+    video_overlays: Query<'w, 's, &'static crate::ui::video_overlay::VideoOverlays>,
+    telemetry_panels: Query<'w, 's, &'static crate::ui::telemetry_panel::TelemetryPanelData>,
+}
+
+impl CachePanes<'_, '_> {
+    fn collect_component_ids(
+        &self,
+        eql_ctx: &EqlContext,
+        eql_ids: &mut EqlComponentIds,
+        out: &mut HashSet<ComponentId>,
+    ) {
+        out.extend(self.video_assets.iter().map(|asset| asset.component_id));
+        for vo in self.video_overlays.iter() {
+            for eql in vo.eql_strings() {
+                eql_ids.collect(eql, eql_ctx, out);
+            }
+        }
+        for tp in self.telemetry_panels.iter() {
+            for eql in tp.eql_strings() {
+                eql_ids.collect(eql, eql_ctx, out);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn queue_timestamp_read(
     selected_range: Res<SelectedTimeRange>,
@@ -626,9 +655,13 @@ pub fn queue_timestamp_read(
     mut lines: ResMut<Assets<Line>>,
     (earliest_timestamp, last_updated): (Res<EarliestTimestamp>, Res<impeller_wkt::LastUpdated>),
     graph_states: Query<&GraphState>,
-    line_3ds: Query<&Line3d>,
-    point_trails: Query<&PointTrails>,
-    object_3ds: Query<&Object3DState>,
+    (line_3ds, point_trails, object_3ds, monitors): (
+        Query<&Line3d>,
+        Query<&PointTrails>,
+        Query<&Object3DState>,
+        Query<&MonitorData>,
+    ),
+    cache_panes: CachePanes,
     eql_ctx: Res<EqlContext>,
     series_store: Res<TelemetryCache>,
     mut sync_state: ResMut<PlotSyncState>,
@@ -650,16 +683,22 @@ pub fn queue_timestamp_read(
         &eql_ctx,
         &mut eql_ids,
     );
+    let mut prefetch_ids = fetch_ids.clone();
+    for monitor in monitors.iter() {
+        if !monitor.component_name.trim().is_empty() {
+            prefetch_ids.insert(ComponentId::new(&monitor.component_name));
+        }
+    }
+    cache_panes.collect_component_ids(&eql_ctx, &mut eql_ids, &mut prefetch_ids);
 
-    // Fill the visible window ASAP for enabled plots while full begin→end
-    // backfill continues in the background, without prefetching future time
-    // past the selected/recorded tip.
+    // Fill the visible window ASAP for enabled plots and video overlays while
+    // full begin→end backfill continues in the background.
     let prefetch_range = visible_prefetch_range(&sync_range, &selected_range, last_updated.0);
     if let Some(prefetch_range) = prefetch_range.as_ref() {
         prefetch_visible_window(
             prefetch_range,
             range_key,
-            &fetch_ids,
+            &prefetch_ids,
             &series_store,
             &schema_reg,
             &mut prefetch,
@@ -1330,12 +1369,12 @@ pub fn update_series_fetch_priority(
     vector_arrows: Query<&VectorArrow3d>,
     eql_ctx: Res<EqlContext>,
     // Grouped to stay within Bevy's 16-parameter system limit.
-    (path_reg, adapters, mut eql_ids, video_assets): (
+    (path_reg, adapters, mut eql_ids): (
         Res<ComponentPathRegistry>,
         Res<ComponentAdapters>,
         Local<EqlComponentIds>,
-        Query<&crate::ui::video_asset::VideoAsset>,
     ),
+    cache_panes: CachePanes,
     (sensor_cameras, headless): (
         Res<SensorCameraConfigs>,
         Option<Res<crate::sensor_camera::HeadlessMode>>,
@@ -1343,9 +1382,11 @@ pub fn update_series_fetch_priority(
     inspected: InspectedComponents,
     mut priority: ResMut<SeriesFetchPriority>,
     mut cache: ResMut<TelemetryCache>,
-    mut backfill: ResMut<BackfillState>,
-    // Present in the interactive editor; absent in headless render-server.
-    mut prefetch: Option<ResMut<VisiblePrefetchState>>,
+    (mut backfill, mut prefetch): (
+        ResMut<BackfillState>,
+        // Present in the interactive editor; absent in headless render-server.
+        Option<ResMut<VisiblePrefetchState>>,
+    ),
 ) {
     eql_ids.sync(&eql_ctx);
     let adapter_leaves: HashSet<ComponentId> = adapters.keys().copied().collect();
@@ -1355,7 +1396,7 @@ pub fn update_series_fetch_priority(
         extras.insert(crate::sensor_camera::SIM_TICK_ID);
     }
     extras.extend(inspected.component_ids());
-    extras.extend(video_assets.iter().map(|asset| asset.component_id));
+    cache_panes.collect_component_ids(&eql_ctx, &mut eql_ids, &mut extras);
     let next = build_series_store_allowlist(
         enabled_fetch_component_ids(
             &graph_states,

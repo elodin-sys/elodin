@@ -22,11 +22,46 @@ def build() -> ui.Schematic:
                         share=2.4,
                     ),
                     # Telemetry mode hides singleton tab titles. Pair the
-                    # live cards with history so the mode key stays visible.
+                    # live cards with history and a compact readout panel.
                     ui.tabs(
                         ui.component_monitor(
                             "bdx.flight_mode",
                             name="5 FBWA · 4 ACRO · 0 MANUAL",
+                        ),
+                        ui.telemetry_panel(
+                            ui.telemetry_section(
+                                "FLIGHT & TARGET",
+                                ui.telemetry_field("NOW", "$now", precision=2, unit="s"),
+                                ui.telemetry_field("TAS", "bdx.airspeed", precision=1, unit="m/s"),
+                                ui.telemetry_field("Mach", "bdx.mach", precision=2),
+                                ui.telemetry_field(
+                                    "Alt", "bdx.geodetic.alt_m", precision=1, unit="m"
+                                ),
+                                ui.telemetry_field(
+                                    "Range",
+                                    "bdx.target_range",
+                                    column=1,
+                                    precision=1,
+                                    unit="m",
+                                    color=ui.color(255, 220, 40),
+                                ),
+                                ui.telemetry_field(
+                                    "IR px",
+                                    "bdx.ir_target_pixel",
+                                    column=1,
+                                    format="uv",
+                                    color=ui.color(255, 220, 40),
+                                ),
+                                ui.telemetry_field(
+                                    "FPV px",
+                                    "bdx.fpv_target_pixel",
+                                    column=1,
+                                    format="uv",
+                                ),
+                                columns=2,
+                                col_titles=["FLIGHT", "TARGET"],
+                            ),
+                            name="Readout",
                         ),
                         ui.graph("bdx.flight_mode", name="History"),
                         # Keep all three cards visible on a 1280 × 800 display.
@@ -106,10 +141,36 @@ def build() -> ui.Schematic:
                     ui.video_stream(
                         "bdx.fpv_cam",
                         name="FPV (sensor_camera)",
+                        width=640,
+                        height=480,
+                        overlays=[
+                            ui.overlay_marker(
+                                "bdx.fpv_target_pixel",
+                                active="bdx.fpv_target_in_view",
+                                shape="ring",
+                                radius=8.0,
+                                line_width=1.8,
+                                label="TGT",
+                                color=ui.color(255, 220, 40),
+                            ),
+                        ],
                     ),
                     ui.video_stream(
                         "bdx.ir_cam",
                         name="LWIR (Boson+ 640)",
+                        width=640,
+                        height=512,
+                        overlays=[
+                            ui.overlay_marker(
+                                "bdx.ir_target_pixel",
+                                active="bdx.ir_target_in_view",
+                                shape="ring",
+                                radius=8.0,
+                                line_width=1.8,
+                                label="TGT",
+                                color=ui.color(255, 220, 40),
+                            ),
+                        ],
                     ),
                     share=0.4,
                 ),

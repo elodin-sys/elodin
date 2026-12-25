@@ -15018,7 +15018,7 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
- "webpki-roots 1.0.10",
+ "webpki-roots",
  "zstd 0.13.3",
 ]
 

@@ -678,7 +678,7 @@ impl WidgetSystem for HorizonGaugeWidget<'_, '_> {
 
         let ts = current_timestamp.0;
         let value = binding.resolve(&entity_map, &values, &telemetry_cache, ts);
-        let title = gauge_title(&binding.eql, &pane.name);
+        let title = gauge_title(&binding.eql, &pane.name, "Horizon Gauge");
         // Keep inherit (`source = None`) live against `Coordinate` changes.
         let source = data.effective_source(coordinate.0);
         let solved = solve_attitude(value.as_ref(), source, data.reference, &geo_context);

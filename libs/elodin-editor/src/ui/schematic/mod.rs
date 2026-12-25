@@ -88,8 +88,16 @@ pub struct SchematicParam<'w, 's> {
     pub windows_state: Query<'w, 's, (&'static tiles::WindowState, &'static tiles::WindowId)>,
     pub primary_window: Single<'w, 's, Entity, With<PrimaryWindow>>,
     pub current_document: Res<'w, CurrentDocument>,
-    pub video_streams: Query<'w, 's, &'static super::video_stream::VideoStream>,
+    pub video_streams: Query<
+        'w,
+        's,
+        (
+            &'static super::video_stream::VideoStream,
+            Option<&'static super::video_overlay::VideoOverlays>,
+        ),
+    >,
     pub log_streams: Query<'w, 's, &'static super::log_stream::LogStreamState>,
+    pub telemetry_panels: Query<'w, 's, &'static super::telemetry_panel::TelemetryPanelData>,
     pub hdr_enabled: Res<'w, HdrEnabled>,
     pub timeline_settings: Res<'w, TimelineSettings>,
     pub time_range_behavior: Res<'w, TimeRangeBehavior>,
@@ -131,6 +139,7 @@ impl SchematicParam<'_, '_> {
             Pane::DataOverview(pane) => Some(pane.name.clone()),
             Pane::VideoStream(pane) => Some(pane.name.clone()),
             Pane::LogStream(pane) => Some(pane.name.clone()),
+            Pane::TelemetryPanel(pane) => Some(pane.name.clone()),
         }
     }
 
@@ -446,10 +455,15 @@ impl SchematicParam<'_, '_> {
                     }
 
                     Pane::VideoStream(video_pane) => {
-                        let video_stream = self.video_streams.get(video_pane.entity).ok()?;
+                        let (video_stream, overlays) =
+                            self.video_streams.get(video_pane.entity).ok()?;
                         Some(Panel::VideoStream(WktVideoStream {
                             msg_name: video_stream.msg_name.clone(),
                             name: pane_name,
+                            width: overlays.and_then(|o| o.width),
+                            height: overlays.and_then(|o| o.height),
+                            frame_time_eql: overlays.and_then(|o| o.frame_time_eql.clone()),
+                            overlays: overlays.map(|o| o.specs.clone()).unwrap_or_default(),
                         }))
                     }
                     Pane::LogStream(ls_pane) => {
@@ -458,6 +472,12 @@ impl SchematicParam<'_, '_> {
                             msg_name: log_state.msg_name.clone(),
                             name: pane_name,
                         }))
+                    }
+                    Pane::TelemetryPanel(tp_pane) => {
+                        let tp = self.telemetry_panels.get(tp_pane.entity).ok()?;
+                        let mut spec = tp.spec.clone();
+                        spec.name = pane_name;
+                        Some(Panel::TelemetryPanel(spec))
                     }
                     Pane::DataOverview(_) => Some(Panel::DataOverview(pane_name)),
 

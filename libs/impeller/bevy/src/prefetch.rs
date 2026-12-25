@@ -613,6 +613,9 @@ fn apply_visible_prefetch_payload_inner(
         return VisiblePageOutcome::Invalid;
     }
     for (i, &timestamp) in timestamps.iter().enumerate() {
+        if timestamps.get(i + 1) == Some(&timestamp) {
+            continue;
+        }
         let offset = i * elem_size;
         let Ok(view) = ComponentView::try_from_bytes_shape(
             &buf[offset..offset + elem_size],
@@ -1097,5 +1100,38 @@ mod coverage_tests {
         cache.mark_covered(id, Timestamp(40), Timestamp(41));
         assert!(cache.has_covered_hold(&id, Timestamp(40)));
         assert!(!cache.has_covered_hold(&id, Timestamp(i64::MAX)));
+    }
+
+    #[test]
+    fn duplicate_timestamp_within_page_keeps_latest_sample() {
+        use nox::ArrayBuf;
+        let id = ComponentId(982);
+        let mut cache = TelemetryCache::default();
+        let mut schemas = ComponentSchemaRegistry::default();
+        schemas.0.insert(
+            id,
+            impeller::schema::Schema::new(impeller::types::PrimType::F64, [0usize; 0]).unwrap(),
+        );
+        let ts = [Timestamp(100), Timestamp(100), Timestamp(200)];
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0.0_f64.to_le_bytes());
+        buf.extend_from_slice(&42.0_f64.to_le_bytes());
+        buf.extend_from_slice(&99.0_f64.to_le_bytes());
+        let outcome = apply_visible_prefetch_payload(
+            &ts,
+            &buf,
+            id,
+            Timestamp(0),
+            Timestamp(300),
+            100,
+            &mut cache,
+            &schemas,
+        );
+        assert_eq!(outcome, VisiblePageOutcome::Complete);
+        let val = cache.get_at_or_before(&id, Timestamp(100)).unwrap();
+        let ComponentValue::F64(arr) = val else {
+            panic!("expected F64");
+        };
+        assert_eq!(arr.buf.as_buf()[0], 42.0);
     }
 }

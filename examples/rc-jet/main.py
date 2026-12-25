@@ -25,15 +25,21 @@ from pathlib import Path
 
 import elodin as el
 import jax.numpy as jnp
-import numpy as np
 
 import bdx_model
 from bdx_schematic import build as build_schematic
 from boson640p import BOSON_640P
 from class_d_fallbacks import FALLBACKS
-from frames import enu_basis, level_attitude_ecef, quaternion_xyzw_from_matrix
+from frames import level_attitude_ecef, quaternion_xyzw_from_matrix
 from scenario import Numerics, Scenario, load_scenario
 from sim import build, flight_batch
+from telemetry import (
+    CAMERA_POS_OFFSET_BODY,
+    FPV_CAM_HEIGHT,
+    FPV_CAM_VFOV_DEG,
+    FPV_CAM_WIDTH,
+    default_target_pos_ecef,
+)
 
 
 @el.dataclass
@@ -45,17 +51,12 @@ class StaticMarker(el.Archetype):
 
 def setup_world(scenario: Scenario, numerics: Numerics) -> tuple[el.World, el.System, el.EntityId]:
     world, system, jet = build(MODEL, FALLBACKS, scenario, numerics)
-    init = scenario.initial
-
     site = scenario.site
     lat = math.radians(site.lat_deg)
     lon = math.radians(site.lon_deg)
-    basis = np.asarray(enu_basis(lat, lon))
-    heading = math.radians(scenario.heading_deg)
-    forward = math.sin(heading) * basis[0] + math.cos(heading) * basis[1]
 
     # Target drone ~9 s ahead; local-level attitude so the mesh is not ECEF-tilted.
-    target_pos = init.pos_ecef + 350.0 * forward + 5.0 * basis[2]
+    target_pos = default_target_pos_ecef(scenario)
     target_att = quaternion_xyzw_from_matrix(level_attitude_ecef(lat, lon, scenario.heading_deg))
     target = world.spawn(
         StaticMarker(
@@ -71,15 +72,15 @@ def setup_world(scenario: Scenario, numerics: Numerics) -> tuple[el.World, el.Sy
     world.sensor_camera(
         entity=jet,
         name="fpv_cam",
-        width=640,
-        height=480,
-        fov=90.0,
+        width=FPV_CAM_WIDTH,
+        height=FPV_CAM_HEIGHT,
+        fov=FPV_CAM_VFOV_DEG,
         fps=30.0,
         near=0.1,
         # Far plane must cover the terrain and horizon at altitude. Frustum
         # visualization shares this far plane, so keep create_frustum off.
         far=100_000.0,
-        pos_offset=[1.2, 0.0, 0.1],
+        pos_offset=list(CAMERA_POS_OFFSET_BODY),
         rot_offset=[0.0, 0.0, 0.0],
         create_frustum=False,
         cinematic=True,
@@ -100,7 +101,7 @@ def setup_world(scenario: Scenario, numerics: Numerics) -> tuple[el.World, el.Sy
         format="gray8",
         near=0.1,
         far=100_000.0,
-        pos_offset=[1.2, 0.0, 0.1],
+        pos_offset=list(CAMERA_POS_OFFSET_BODY),
         rot_offset=[0.0, 0.0, 0.0],
         create_frustum=False,
         **BOSON_640P,

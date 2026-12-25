@@ -45,7 +45,18 @@ from propulsion import (
     extract_throttle_command,
 )
 from scenario import Numerics, Scenario
-from telemetry import Geodetic, PosENU, build_geodetic_telemetry
+from telemetry import (
+    FpvTargetInView,
+    FpvTargetPixel,
+    Geodetic,
+    IrTargetInView,
+    IrTargetPixel,
+    PosENU,
+    TargetRange,
+    build_geodetic_telemetry,
+    build_target_camera_telemetry,
+    default_target_pos_ecef,
+)
 
 
 def _vector(name: str, elements: str):
@@ -110,6 +121,11 @@ class BDXJet(el.Archetype):
     wind: Wind = field(default_factory=lambda: jnp.zeros(3))
     geodetic: Geodetic = field(default_factory=lambda: jnp.zeros(3))
     pos_enu: PosENU = field(default_factory=lambda: jnp.zeros(3))
+    ir_target_pixel: IrTargetPixel = field(default_factory=lambda: jnp.zeros(2))
+    ir_target_in_view: IrTargetInView = field(default_factory=lambda: jnp.float64(0.0))
+    fpv_target_pixel: FpvTargetPixel = field(default_factory=lambda: jnp.zeros(2))
+    fpv_target_in_view: FpvTargetInView = field(default_factory=lambda: jnp.float64(0.0))
+    target_range: TargetRange = field(default_factory=lambda: jnp.float64(0.0))
 
 
 def make_jet(scenario: Scenario) -> BDXJet:
@@ -206,6 +222,7 @@ def build_system(
         | el.six_dof(sys=effectors, integrator=el.Integrator.SemiImplicit)
         | inertial_sample
         | build_geodetic_telemetry(site.lat_deg, site.lon_deg, site.field_elevation_m)
+        | build_target_camera_telemetry(default_target_pos_ecef(scenario))
         | flight_instruments
     )
 

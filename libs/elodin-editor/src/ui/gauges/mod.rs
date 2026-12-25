@@ -186,7 +186,7 @@ pub fn compile_gauge_exprs(
 }
 
 /// Walk an EQL AST and collect every referenced component id.
-fn collect_component_ids(expr: &eql::Expr, out: &mut Vec<ComponentId>) {
+pub(crate) fn collect_component_ids(expr: &eql::Expr, out: &mut Vec<ComponentId>) {
     match expr {
         eql::Expr::ComponentPart(part) => out.push(part.id),
         eql::Expr::Time(component) => out.push(component.id),
@@ -207,12 +207,13 @@ fn collect_component_ids(expr: &eql::Expr, out: &mut Vec<ComponentId>) {
     }
 }
 
-/// Panel title: the EQL text, or the pane name while the EQL is empty.
-fn gauge_title(eql: &str, name: &PaneName) -> String {
-    if eql.trim().is_empty() {
-        name.as_str().to_ascii_uppercase()
+/// Panel title: explicit panel name when set, otherwise EQL (or default name while EQL is empty).
+fn gauge_title(eql: &str, name: &PaneName, default_name: &str) -> String {
+    let trimmed_name = name.as_str().trim();
+    if (!trimmed_name.is_empty() && trimmed_name != default_name) || eql.trim().is_empty() {
+        trimmed_name.to_ascii_uppercase()
     } else {
-        eql.to_ascii_uppercase()
+        eql.trim().to_ascii_uppercase()
     }
 }
 
@@ -348,6 +349,38 @@ mod tests {
         assert!(
             pos.length() < 1e-6,
             "ECEF of schematic origin must map to ~0 NED, got {pos:?}"
+        );
+    }
+
+    #[test]
+    fn gauge_title_prefers_explicit_name_over_eql() {
+        assert_eq!(
+            gauge_title(
+                "(vehicle_1.NAVEKFSTATE.QUAT_ECEF2BODY.X,vehicle_1.NAVEKFSTATE.POS_ECEF[0])",
+                &"Horizon (ADI)".to_string(),
+                "Horizon Gauge",
+            ),
+            "HORIZON (ADI)"
+        );
+        assert_eq!(
+            gauge_title(
+                "rocket.world_pos",
+                &"Horizon Gauge".to_string(),
+                "Horizon Gauge"
+            ),
+            "ROCKET.WORLD_POS"
+        );
+        assert_eq!(
+            gauge_title("", &"Horizon Gauge".to_string(), "Horizon Gauge"),
+            "HORIZON GAUGE"
+        );
+        assert_eq!(
+            gauge_title(
+                "rocket.world_pos",
+                &"rocket.world_pos".to_string(),
+                "Position Gauge"
+            ),
+            "ROCKET.WORLD_POS"
         );
     }
 }

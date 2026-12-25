@@ -6,7 +6,7 @@ use bevy::{
     },
     prelude::{Command, In, InRef, IntoSystem, Message, Mut, Single, System, With},
 };
-use bevy::{ecs::system::SystemParam, prelude::World};
+use bevy::{ecs::system::SystemParam, platform::hash::FixedHasher, prelude::World};
 use bevy::{
     ecs::system::SystemState,
     prelude::{
@@ -34,6 +34,7 @@ use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     convert::Infallible,
+    hash::BuildHasher,
     marker::PhantomData,
     ops::Bound,
     time::Duration,
@@ -176,13 +177,22 @@ impl TelemetryCache {
         }
     }
 
-    /// A live sample: only one older than the series' newest changes the revision.
+    /// A live sample: only one at or behind the series' newest changes the revision.
+    /// At the newest it replaces: a first tick shares the initial state's timestamp.
     pub fn insert_live(&mut self, component_id: ComponentId, ts: Timestamp, value: ComponentValue) {
-        let behind_tip = self
+        let newest = self
             .components
-            .get(&component_id)
-            .and_then(|series| series.last_key_value())
-            .is_some_and(|(&newest, _)| ts < newest);
+            .get_mut(&component_id)
+            .and_then(|series| series.last_entry());
+        let behind_tip = newest.as_ref().is_some_and(|newest| ts < *newest.key());
+        if let Some(mut newest) = newest.filter(|newest| ts == *newest.key()) {
+            if newest.get().as_bytes() != value.as_bytes() {
+                newest.insert(value);
+                self.generation = self.generation.wrapping_add(1);
+                self.bump_revision(component_id, ts);
+            }
+            return;
+        }
         if self.insert_value(component_id, ts, value) {
             // Live delivery is latest-only and can skip intermediate samples;
             // revoke recorded adjacency across the interval around a new live insert.
@@ -226,9 +236,10 @@ impl TelemetryCache {
             return false;
         }
         let series = self.components.entry(component_id).or_default();
-        // Keep the first value seen for a timestamp. In mixed backfill+live
-        // streaming, the same timestamp can be replayed; replacing it can make
-        // rendered poses jump between two states for the same tick.
+        // Keep the first value seen for a timestamp, except a live rewrite of the
+        // newest. In mixed backfill+live streaming, the same timestamp can be
+        // replayed; replacing it can make rendered poses jump between two states
+        // for the same tick.
         let inserted = if let std::collections::btree_map::Entry::Vacant(entry) = series.entry(ts) {
             entry.insert(value);
             self.resident_bytes = self.resident_bytes.saturating_add(bytes);
@@ -1050,14 +1061,25 @@ pub fn prev_subscribed_sample(
 
 /// Single vtable pass for incoming tables: append allowlisted samples to the
 /// pending cache buffer and run [`WorldSink`] entity/path setup in the same traversal.
+/// Each cached component's newest sample, queued or stored: the live stream
+/// resends it with every table until the component updates.
+#[derive(Default)]
+struct LiveTips(HashMap<ComponentId, (Timestamp, u64)>);
+
+impl LiveTips {
+    /// Records the sample. False when it repeats the newest one.
+    fn advance(&mut self, id: ComponentId, ts: Timestamp, value: &[u8]) -> bool {
+        let tip = (ts, FixedHasher.hash_one(value));
+        self.0.insert(id, tip) != Some(tip)
+    }
+}
+
 struct TableCacheAndWorldSink<'a, 'w, 's> {
     pending_cache: &'a mut Vec<(ComponentId, Timestamp, ComponentValue)>,
     /// When `None`, treat as empty allowlist (cache nothing). When `Some`, only
     /// push samples whose id is in the set.
     allowlist: Option<&'a std::collections::HashSet<ComponentId>>,
-    /// Each cached component's newest sample, queued or stored: the live
-    /// stream resends it with every table until the component updates.
-    tips: &'a mut HashMap<ComponentId, Timestamp>,
+    tips: &'a mut LiveTips,
     world: &'a mut WorldSink<'w, 's>,
 }
 
@@ -1073,7 +1095,7 @@ impl Decomponentize for TableCacheAndWorldSink<'_, '_, '_> {
             let allowed = self
                 .allowlist
                 .is_some_and(|set| set.contains(&component_id));
-            if allowed && self.tips.insert(component_id, ts) != Some(ts) {
+            if allowed && self.tips.advance(component_id, ts, view.as_bytes()) {
                 let value = ComponentValue::from_view(view);
                 self.pending_cache.push((component_id, ts, value));
             }
@@ -1277,6 +1299,9 @@ fn send_backfill_page(commands: &mut Commands, component_id: ComponentId, start:
             let mut last_ts = start;
 
             for (i, &timestamp) in timestamps.iter().enumerate() {
+                if timestamps.get(i + 1) == Some(&timestamp) {
+                    continue;
+                }
                 let offset = i * elem_size;
                 if offset + elem_size > data.len() {
                     break;
@@ -1565,14 +1590,14 @@ fn sink_inner(
     let allowlist = world
         .get_resource::<SeriesFetchPriority>()
         .map(|p| p.high.clone());
-    let mut tips: HashMap<ComponentId, Timestamp> =
-        match (&allowlist, world.get_resource::<TelemetryCache>()) {
-            (Some(allowlist), Some(cache)) => allowlist
-                .iter()
-                .filter_map(|id| Some((*id, *cache.series(id)?.last_key_value()?.0)))
-                .collect(),
-            _ => HashMap::new(),
-        };
+    let mut tips = LiveTips::default();
+    if let (Some(allowlist), Some(cache)) = (&allowlist, world.get_resource::<TelemetryCache>()) {
+        for id in allowlist {
+            if let Some((ts, value)) = cache.series(id).and_then(|s| s.last_key_value()) {
+                tips.advance(*id, *ts, value.as_bytes());
+            }
+        }
+    }
     loop {
         if !pending_cache_entries.is_empty()
             && let Some(mut cache) = world.get_resource_mut::<TelemetryCache>()
@@ -1663,7 +1688,7 @@ fn sink_inner(
         }
 
         if matches!(&pkt, OwnedPacket::Msg(m) if m.id == NewConnection::ID) {
-            tips.clear();
+            tips.0.clear();
             for handler in new_connection_handlers.0.iter() {
                 if let Err(err) = world.run_system_with(*handler, (&pkt, vtable_registry)) {
                     bevy::log::error!(?err, "new connection handler error");
@@ -3426,6 +3451,56 @@ mod series_store_allowlist_tests {
         cache.remove_series(&id);
         assert!(!cache.has_series(&id));
         assert!(!cache.is_covered(&id, &(Timestamp(1)..Timestamp(2))));
+    }
+
+    #[test]
+    fn a_live_rewrite_of_the_newest_sample_wins() {
+        use nox::ArrayBuf;
+        let id = ComponentId(7);
+        let value = |v: f64| ComponentValue::F64(nox::array![v].to_dyn());
+        let at = |cache: &TelemetryCache, ts: i64| match cache.get_at_or_before(&id, Timestamp(ts))
+        {
+            Some(ComponentValue::F64(array)) => array.buf.as_buf()[0],
+            other => panic!("{other:?}"),
+        };
+        let mut cache = TelemetryCache::default();
+        // Initial state, then the first tick at the same timestamp, then nothing.
+        cache.insert_live(id, Timestamp(0), value(0.0));
+        let seen = cache.revision(&id);
+        cache.insert_live(id, Timestamp(0), value(1.0));
+        assert_eq!(at(&cache, 500), 1.0);
+        assert_eq!(cache.changed_since(&id, seen), Some(Timestamp(0)));
+
+        // The stream resends the newest sample with every table.
+        let (seen, generation) = (cache.revision(&id), cache.generation());
+        cache.insert_live(id, Timestamp(0), value(1.0));
+        cache.insert_live(id, Timestamp(0), value(f64::NAN));
+        let (nan, nan_generation) = (cache.revision(&id), cache.generation());
+        cache.insert_live(id, Timestamp(0), value(f64::NAN));
+        assert_eq!(
+            (cache.revision(&id), cache.generation()),
+            (nan, nan_generation)
+        );
+        assert_ne!((nan, nan_generation), (seen, generation));
+
+        // Backfill still never replaces, and neither does live behind the tip.
+        cache.insert(id, Timestamp(0), value(5.0));
+        assert!(at(&cache, 0).is_nan());
+        cache.insert_live(id, Timestamp(100), value(2.0));
+        cache.insert_live(id, Timestamp(0), value(6.0));
+        assert!(at(&cache, 0).is_nan());
+        assert_eq!(at(&cache, 100), 2.0);
+    }
+
+    #[test]
+    fn live_tips_pass_new_values_but_not_resends() {
+        let id = ComponentId(7);
+        let mut tips = LiveTips::default();
+        assert!(tips.advance(id, Timestamp(0), &[0]));
+        assert!(!tips.advance(id, Timestamp(0), &[0]), "resend");
+        assert!(tips.advance(id, Timestamp(0), &[1]), "same time, new value");
+        assert!(!tips.advance(id, Timestamp(0), &[1]), "resend");
+        assert!(tips.advance(id, Timestamp(5), &[1]), "new time");
     }
 
     #[test]

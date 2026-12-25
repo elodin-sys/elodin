@@ -366,6 +366,25 @@ impl CompiledExpr {
         self.execute_sampled(entity_map, values, None)
     }
 
+    /// Executes the compiled expression, reading component samples from `cache` at or before `time`.
+    pub fn execute_at<'a, 'b>(
+        &'a self,
+        entity_map: &'a EntityMap,
+        values: &'a Query<'b, 'b, &'static ComponentValue>,
+        cache: &'a TelemetryCache,
+        time: impeller::types::Timestamp,
+    ) -> Result<ComponentValue, ComponentError> {
+        self.execute_sampled(
+            entity_map,
+            values,
+            Some(JointSample {
+                cache,
+                time,
+                interpolation: JointInterpolation::Step,
+            }),
+        )
+    }
+
     fn execute_sampled<'a, 'b>(
         &'a self,
         entity_map: &'a EntityMap,
@@ -547,7 +566,7 @@ fn build_vec3_result(v: (f64, f64, f64)) -> ComponentValue {
     ComponentValue::F64(result_array)
 }
 
-fn component_buf_as_f64_vec(value: &ComponentValue) -> Result<Vec<f64>, ComponentError> {
+pub(crate) fn component_buf_as_f64_vec(value: &ComponentValue) -> Result<Vec<f64>, ComponentError> {
     use nox::ArrayBuf;
     Ok(match value {
         ComponentValue::U8(a) => a.buf.as_buf().iter().map(|&x| x as f64).collect(),
@@ -1038,12 +1057,17 @@ fn compile_frame_conversion(
     Ok(CompiledExpr::closure(
         move |entity_map, component_values, sample| {
             let val = receiver_compiled.execute_sampled(entity_map, component_values, sample)?;
-            let ComponentValue::F64(array) = val else {
-                return Err(ComponentError::Message(
-                    "frame conversion expects an f64 array".into(),
-                ));
+            let data: Vec<f64> = match val {
+                ComponentValue::F64(array) => array.buf.as_buf().to_vec(),
+                ComponentValue::F32(array) => {
+                    array.buf.as_buf().iter().map(|&x| f64::from(x)).collect()
+                }
+                _ => {
+                    return Err(ComponentError::Message(
+                        "frame conversion expects an f32 or f64 array".into(),
+                    ));
+                }
             };
-            let data = array.buf.as_buf();
             match (conv.kind, data.len()) {
                 (FrameConvertKind::Direction, 3) => {
                     let v = DVec3::new(data[0], data[1], data[2]);

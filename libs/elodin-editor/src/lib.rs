@@ -996,6 +996,8 @@ impl Plugin for EditorPlugin {
                 Update,
                 (
                     ui::gauges::compile_gauge_exprs,
+                    ui::video_overlay::compile_video_overlays,
+                    ui::telemetry_panel::compile_telemetry_panels,
                     retry_viewport_eql_compile,
                     ui::schematic::retry_pending_graphs,
                 )
