@@ -4,6 +4,12 @@ set -euo pipefail
 
 mkdir -p ./nasa_spice_data
 
+if [[ "${1:-}" == "--moons" ]]; then
+    curl -fL https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/jup365.bsp \
+        -o ./nasa_spice_data/jup365.bsp
+    exit 0
+fi
+
 curl -fL https://naif.jpl.nasa.gov/pub/naif/generic_kernels/lsk/naif0012.tls \
     -o ./nasa_spice_data/naif0012.tls
 curl -fL https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/planets/de440.bsp \
