@@ -1428,10 +1428,6 @@ impl LoadSchematicParams<'_, '_> {
                 tile_state.insert_tile(Tile::Pane(Pane::Monitor(pane)), parent_id, false)
             }
             Panel::GeoPositionGauge(gauge) => {
-                let label = gauge
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "Position Gauge".to_string());
                 // Preserve omitted `source` as None so the gauge keeps inheriting
                 // the live schematic `coordinate` (resolved at display time).
                 let entity = self
@@ -1441,14 +1437,10 @@ impl LoadSchematicParams<'_, '_> {
                         crate::ui::gauges::EqlBinding::new(gauge.eql.clone()),
                     ))
                     .id();
-                let pane = crate::ui::gauges::GaugePane::new(entity, label);
+                let pane = crate::ui::gauges::GaugePane::new(entity, gauge.name.clone());
                 tile_state.insert_tile(Tile::Pane(Pane::GeoPositionGauge(pane)), parent_id, false)
             }
             Panel::OrientationGauge(gauge) => {
-                let label = gauge
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "Orientation Gauge".to_string());
                 let entity = self
                     .commands
                     .spawn((
@@ -1457,14 +1449,10 @@ impl LoadSchematicParams<'_, '_> {
                         crate::ui::gauges::EqlBinding::new(gauge.eql.clone()),
                     ))
                     .id();
-                let pane = crate::ui::gauges::GaugePane::new(entity, label);
+                let pane = crate::ui::gauges::GaugePane::new(entity, gauge.name.clone());
                 tile_state.insert_tile(Tile::Pane(Pane::OrientationGauge(pane)), parent_id, false)
             }
             Panel::HorizonGauge(gauge) => {
-                let label = gauge
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "Horizon Gauge".to_string());
                 let entity = self
                     .commands
                     .spawn((
@@ -1473,7 +1461,7 @@ impl LoadSchematicParams<'_, '_> {
                         crate::ui::gauges::EqlBinding::new(gauge.eql.clone()),
                     ))
                     .id();
-                let pane = crate::ui::gauges::GaugePane::new(entity, label);
+                let pane = crate::ui::gauges::GaugePane::new(entity, gauge.name.clone());
                 tile_state.insert_tile(Tile::Pane(Pane::HorizonGauge(pane)), parent_id, false)
             }
             Panel::QueryTable(data) => {
@@ -2917,6 +2905,49 @@ mod tests {
         assert_eq!(data.display, Some(GeoFrame::ECEF));
         assert!((data.reference.length() - 1.0).abs() < 1e-12);
         assert!(data.reference_kdl().is_some(), "non-identity reference");
+    }
+
+    #[test]
+    fn gauge_save_preserves_omitted_and_explicit_names_across_eql_edits() {
+        use impeller_wkt::{Panel, SchematicElem};
+
+        let mut app = test_app();
+        let schematic = Schematic::from_kdl(
+            r#"
+            hsplit {
+                horizon_gauge "a.world_pos"
+                horizon_gauge "a.world_pos" name="ADI"
+            }
+            "#,
+        )
+        .expect("parse test schematic");
+
+        load_schematic(&mut app, &schematic);
+
+        // Simulate inspector editing both bindings to a new expression.
+        {
+            let mut bindings = app
+                .world_mut()
+                .query::<&mut crate::ui::gauges::EqlBinding>();
+            for mut binding in bindings.iter_mut(app.world_mut()) {
+                binding.eql = "b.world_pos".into();
+            }
+        }
+
+        let saved = save_schematic(&mut app);
+        let Some(SchematicElem::Panel(Panel::HSplit(split))) = saved.elems.first() else {
+            panic!("expected HSplit, got {:?}", saved.elems);
+        };
+        let Panel::HorizonGauge(unnamed) = &split.panels[0] else {
+            panic!("expected unnamed HorizonGauge");
+        };
+        let Panel::HorizonGauge(named) = &split.panels[1] else {
+            panic!("expected named HorizonGauge");
+        };
+        assert_eq!(unnamed.eql, "b.world_pos");
+        assert_eq!(unnamed.name, None, "omitted name must stay None on save");
+        assert_eq!(named.eql, "b.world_pos");
+        assert_eq!(named.name.as_deref(), Some("ADI"));
     }
 
     #[test]
