@@ -5,6 +5,7 @@
 - **(feat)** Add `telemetry_panel` (KDL and `elodin.ui`) for multi-column boxed monospace telemetry readouts with automatic font-size fitting and empty-row hiding.
 - **(feat:examples)** Add truth target pixel-space overlays to `rc-jet` sensor camera panels and a compact `telemetry_panel` flight/target readout.
 - **(fix)** Auto-fit label and value font sizes inside `component_monitor` cards so long labels no longer clip across card borders, and include monitor components in visible-window prefetch.
+- **(fix)** Show a signal's current value in live sessions when it changes on the first tick and then holds still; the editor kept showing its initial value.
 
 ## v0.23.0
 - **(breaking)** Remove the unused whole-database `truncate` feature (`elodin-db truncate`, `DB::truncate()`, and `StepContext.truncate()`). Single-log `truncate_msg_log` for camera overflow is unchanged. Removing whole-DB truncate also removes `DbSync`/`WriteBehind`'s `vtable_gen` check, fixing silent commit drops and `copy_db_to_world` world-state rewinds when external clients register tables ([#1053](https://github.com/elodin-sys/elodin/issues/1053), [#1054](https://github.com/elodin-sys/elodin/pull/1054)).
