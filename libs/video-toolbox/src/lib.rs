@@ -46,6 +46,9 @@ pub struct DecodedFrame {
     pub rgba: Vec<u8>,
     pub width: usize,
     pub height: usize,
+    /// Encoded size, before scaling down to the decoder's desired width.
+    pub source_width: usize,
+    pub source_height: usize,
 }
 
 /// Flag indicating NAL unit type

@@ -12,7 +12,8 @@ use impeller_wkt::{
 use super::{
     PaneName,
     colors::{EColor, get_scheme},
-    video_overlay::{CompiledSlot, cov2d_semi_axes},
+    eql_slot::{EqlSlot, SampleSource, max_age_us},
+    video_overlay::cov2d_semi_axes,
     widgets::{SystemStateExt, WidgetSystem},
 };
 use crate::EqlContext;
@@ -25,9 +26,9 @@ pub struct TelemetryPanelPane {
 
 struct CompiledField {
     spec: TelemetryField,
-    slot: CompiledSlot,
-    filter: Option<CompiledSlot>,
-    index: Option<CompiledSlot>,
+    slot: EqlSlot,
+    filter: Option<EqlSlot>,
+    index: Option<EqlSlot>,
     enum_pairs: Vec<(i64, String)>,
 }
 
@@ -58,9 +59,9 @@ impl TelemetryPanelData {
                     .iter()
                     .map(|f| CompiledField {
                         spec: f.clone(),
-                        slot: CompiledSlot::new(f.eql.clone()),
-                        filter: f.filter_eql.clone().map(CompiledSlot::new),
-                        index: f.index_eql.clone().map(CompiledSlot::new),
+                        slot: EqlSlot::new(&f.eql),
+                        filter: f.filter_eql.as_deref().map(EqlSlot::new),
+                        index: f.index_eql.as_deref().map(EqlSlot::new),
                         enum_pairs: f
                             .enum_map
                             .as_deref()
@@ -96,12 +97,9 @@ pub fn compile_telemetry_panels(
     for mut panel in panels.iter_mut() {
         for sec in &mut panel.sections {
             for field in &mut sec.fields {
-                field.slot.compile(&eql_ctx, &geo_ctx);
-                if let Some(flt) = &mut field.filter {
-                    flt.compile(&eql_ctx, &geo_ctx);
-                }
-                if let Some(idx) = &mut field.index {
-                    idx.compile(&eql_ctx, &geo_ctx);
+                let slots = [&mut field.slot].into_iter();
+                for slot in slots.chain(&mut field.filter).chain(&mut field.index) {
+                    slot.compile(&eql_ctx, &geo_ctx);
                 }
             }
         }
@@ -133,9 +131,19 @@ struct RenderedSection {
     cols: Vec<RenderedColumn>,
 }
 
+impl RenderedSection {
+    /// A column's own title, else the section title over the first column.
+    fn header(&self, column: usize) -> &str {
+        match self.cols[column].title.as_str() {
+            "" if column == 0 => &self.title,
+            title => title,
+        }
+    }
+}
+
 #[derive(SystemParam)]
 pub struct TelemetryPanelWidget<'w, 's> {
-    panels: Query<'w, 's, &'static TelemetryPanelData>,
+    panels: Query<'w, 's, &'static mut TelemetryPanelData>,
     entity_map: Res<'w, EntityMap>,
     values: Query<'w, 's, &'static ComponentValue>,
     cache: Res<'w, TelemetryCache>,
@@ -154,28 +162,23 @@ impl WidgetSystem for TelemetryPanelWidget<'_, '_> {
         pane: Self::Args,
     ) -> Self::Output {
         let TelemetryPanelWidget {
-            panels,
+            mut panels,
             entity_map,
             values,
             cache,
             current_timestamp,
             geo_ctx,
         } = state.params_mut(world);
-        let Ok(panel) = panels.get(pane.entity) else {
+        let Ok(mut panel) = panels.get_mut(pane.entity) else {
             return;
         };
 
-        let db_time = current_timestamp.0;
-        let hide_empty = panel.spec.hide_empty;
-        let rendered = evaluate_panel(
-            panel,
-            &entity_map,
-            &values,
-            &cache,
-            db_time,
-            &geo_ctx,
-            hide_empty,
-        );
+        let src = SampleSource {
+            entity_map: &entity_map,
+            values: &values,
+            cache: &cache,
+        };
+        let rendered = evaluate_panel(&mut panel, src, current_timestamp.0, &geo_ctx);
 
         let scheme = get_scheme();
         let avail = ui.available_size();
@@ -273,15 +276,8 @@ fn solve_auto_font_size(
             if col_w <= 16.0 {
                 return false;
             }
-            for col in &sec.cols {
-                let hdr = if !col.title.is_empty() {
-                    col.title.as_str()
-                } else if sec.cols.len() == 1 {
-                    sec.title.as_str()
-                } else {
-                    ""
-                };
-                if hdr.chars().count() as f32 * hdr_char_w > col_w {
+            for (ci, col) in sec.cols.iter().enumerate() {
+                if sec.header(ci).chars().count() as f32 * hdr_char_w > col_w {
                     return false;
                 }
                 for row in &col.rows {
@@ -344,41 +340,17 @@ fn paint_sections(ui: &mut egui::Ui, sections: &[RenderedSection], width: f32, f
                     ],
                     Stroke::new(1.0_f32, divider_color),
                 );
-                if ncols == 1 && !sec.title.is_empty() {
-                    let t = if sec.cols[0].title.is_empty() {
-                        &sec.title
-                    } else {
-                        &sec.cols[0].title
-                    };
+                for ci in 0..ncols {
                     painter.text(
-                        Pos2::new(rect.min.x + pad_x, hdr_y + header_h * 0.5),
+                        Pos2::new(
+                            rect.min.x + ci as f32 * col_w + pad_x,
+                            hdr_y + header_h * 0.5,
+                        ),
                         Align2::LEFT_CENTER,
-                        t,
+                        sec.header(ci),
                         hdr_font.clone(),
                         header_color,
                     );
-                } else {
-                    for (ci, col) in sec.cols.iter().enumerate() {
-                        let t = if !col.title.is_empty() {
-                            col.title.as_str()
-                        } else if ci == 0 {
-                            sec.title.as_str()
-                        } else {
-                            ""
-                        };
-                        if !t.is_empty() {
-                            painter.text(
-                                Pos2::new(
-                                    rect.min.x + ci as f32 * col_w + pad_x,
-                                    hdr_y + header_h * 0.5,
-                                ),
-                                Align2::LEFT_CENTER,
-                                t,
-                                hdr_font.clone(),
-                                header_color,
-                            );
-                        }
-                    }
                 }
                 rule_y + 2.0
             } else {
@@ -429,41 +401,36 @@ fn paint_sections(ui: &mut egui::Ui, sections: &[RenderedSection], width: f32, f
 }
 
 fn evaluate_panel(
-    panel: &TelemetryPanelData,
-    entity_map: &EntityMap,
-    values: &Query<&'static ComponentValue>,
-    cache: &TelemetryCache,
-    db_time: Timestamp,
+    panel: &mut TelemetryPanelData,
+    src: SampleSource,
+    time: Timestamp,
     geo_ctx: &GeoContext,
-    hide_empty: bool,
 ) -> Vec<RenderedSection> {
+    let hide_empty = panel.spec.hide_empty;
     let mut out = Vec::with_capacity(panel.sections.len());
-    for sec in &panel.sections {
+    for sec in &mut panel.sections {
         let mut cols: Vec<RenderedColumn> = (0..sec.columns)
             .map(|ci| RenderedColumn {
                 title: sec.col_titles.get(ci).cloned().unwrap_or_default(),
                 rows: Vec::new(),
             })
             .collect();
-        for field in &sec.fields {
+        for field in &mut sec.fields {
             let ci = (field.spec.column as usize).min(cols.len() - 1);
-            let rows = evaluate_field(field, entity_map, values, cache, db_time, geo_ctx);
-            if rows.is_empty() {
-                if !hide_empty {
-                    cols[ci].rows.push(RenderedRow {
-                        label: field.spec.label.clone(),
-                        value: "—".to_string(),
-                        color: None,
-                    });
-                }
-            } else {
-                cols[ci].rows.extend(rows);
+            match evaluate_field(field, src, time, geo_ctx) {
+                Some(rows) => cols[ci].rows.extend(rows),
+                None if hide_empty => {}
+                None => cols[ci].rows.push(RenderedRow {
+                    label: field.spec.label.clone(),
+                    value: "—".to_string(),
+                    color: None,
+                }),
             }
         }
         if hide_empty {
             cols.retain(|c| !c.rows.is_empty());
         }
-        if !cols.is_empty() && cols.iter().any(|c| !c.rows.is_empty()) {
+        if cols.iter().any(|c| !c.rows.is_empty()) {
             out.push(RenderedSection {
                 title: sec.title.clone(),
                 cols,
@@ -473,120 +440,74 @@ fn evaluate_panel(
     out
 }
 
+/// A field's rows, or `None` without fresh, finite data to show.
 fn evaluate_field(
-    field: &CompiledField,
-    entity_map: &EntityMap,
-    values: &Query<&'static ComponentValue>,
-    cache: &TelemetryCache,
-    db_time: Timestamp,
+    field: &mut CompiledField,
+    src: SampleSource,
+    time: Timestamp,
     geo_ctx: &GeoContext,
-) -> Vec<RenderedRow> {
+) -> Option<Vec<RenderedRow>> {
     let spec = &field.spec;
     let color = spec.color.map(|c| c.into_color32());
-    let max_age_us = spec.max_age_ms.map(|ms| (ms as i64) * 1_000);
-    let sample_time = if let Some(flt) = &field.filter {
-        let Some(ts) =
-            flt.latest_positive_timestamp(entity_map, values, cache, db_time, max_age_us)
-        else {
-            return Vec::new();
-        };
-        ts
-    } else {
-        db_time
+    let max_age = max_age_us(spec.max_age_ms);
+    let sample_time = match &mut field.filter {
+        Some(filter) => filter.last_on(src, time, max_age)?,
+        None => time,
     };
-    let dyn_idx: usize = if let Some(idx_slot) = &field.index {
-        let Some(v) = idx_slot.resolve_scalar(entity_map, values, cache, sample_time, max_age_us)
-        else {
-            return Vec::new();
-        };
-        let rounded = v.round();
-        if rounded < 0.0 || rounded >= (i64::MAX as f64) {
-            return Vec::new();
+    let index = match &field.index {
+        // A bad index hides the field instead of showing another slot's value.
+        Some(index) => {
+            let index = index.scalar(src, sample_time, max_age)?.round();
+            (index >= 0.0).then_some(index as usize)?
         }
-        rounded as usize
-    } else {
-        0
+        None => 0,
+    };
+    let values = || field.slot.values(src, sample_time, max_age);
+    let row = |label: &str, value: String| RenderedRow {
+        label: label.to_string(),
+        value,
+        color,
+    };
+    let with_unit = |text: String| match spec.unit.as_deref() {
+        Some(unit) if !unit.is_empty() => format!("{text} {unit}"),
+        _ => text,
     };
 
-    let row = |label: String, value: String| {
-        vec![RenderedRow {
-            label,
-            value,
-            color,
-        }]
-    };
-
-    match spec.format {
+    Some(match spec.format {
         TelemetryFormat::Age => {
-            let ts = if field.filter.is_some() {
-                Some(sample_time)
-            } else {
-                field.slot.latest_sample_time(cache, db_time, max_age_us)
-            };
-            let Some(ts) = ts else {
-                return Vec::new();
-            };
-            let age_ms = (db_time.0.saturating_sub(ts.0) as f64) * 1e-3;
-            row(spec.label.clone(), format_age_ms(age_ms))
+            let sampled = field.slot.newest_input(src.cache, sample_time, max_age)?;
+            let age_ms = time.0.saturating_sub(sampled.0) as f64 * 1e-3;
+            vec![row(&spec.label, format_age_ms(age_ms))]
         }
         TelemetryFormat::LatencyAge => {
-            let Some(vals) =
-                field
-                    .slot
-                    .resolve_f64s(entity_map, values, cache, sample_time, max_age_us)
-            else {
-                return Vec::new();
+            let captured_ns = match values()?.as_slice() {
+                [entrance, latency] if entrance > latency => entrance - latency,
+                [captured] if *captured > 0.0 => *captured,
+                _ => return None,
             };
-            let cap_ns = match vals.as_slice() {
-                [ent, lat] if ent.is_finite() && lat.is_finite() && *ent > *lat => ent - lat,
-                [cap] if cap.is_finite() && *cap > 0.0 => *cap,
-                _ => return Vec::new(),
-            };
-            let age_ms = ((db_time.0 as f64) * 1e3 - cap_ns) * 1e-6;
-            if !age_ms.is_finite() || age_ms < -5_000.0 || age_ms > 600_000.0 {
-                return Vec::new();
+            let age_ms = (time.0 as f64 * 1e3 - captured_ns) * 1e-6;
+            // Outside this the capture clock is not the database clock.
+            if !(-5_000.0..=600_000.0).contains(&age_ms) {
+                return None;
             }
-            row(spec.label.clone(), format_age_ms(age_ms))
+            vec![row(&spec.label, format_age_ms(age_ms))]
         }
         TelemetryFormat::Scalar => {
-            let Some(vals) =
-                field
-                    .slot
-                    .resolve_f64s(entity_map, values, cache, sample_time, max_age_us)
-            else {
-                return Vec::new();
-            };
-            let Some(raw) = vals.get(dyn_idx).copied() else {
-                return Vec::new();
-            };
-            if !raw.is_finite() {
-                return Vec::new();
-            }
+            let raw = *values()?.get(index)?;
             let v = raw * spec.scale.unwrap_or(1.0) + spec.offset.unwrap_or(0.0);
             if !v.is_finite() {
-                return Vec::new();
+                return None;
             }
             let prec = spec.precision.unwrap_or(1) as usize;
-            let num = if spec.signed {
+            let text = if spec.signed {
                 format!("{v:+.prec$}")
             } else {
                 format!("{v:.prec$}")
             };
-            let text = match spec.unit.as_deref() {
-                Some(u) if !u.is_empty() => format!("{num} {u}"),
-                _ => num,
-            };
-            row(spec.label.clone(), text)
+            vec![row(&spec.label, with_unit(text))]
         }
         TelemetryFormat::Enum => {
-            let Some(raw) =
-                field
-                    .slot
-                    .resolve_scalar(entity_map, values, cache, sample_time, max_age_us)
-            else {
-                return Vec::new();
-            };
-            let mut key = raw.round() as i64;
+            let mut key = field.slot.scalar(src, sample_time, max_age)?.round() as i64;
             if let Some(mask) = spec.bitmask {
                 key = ((key as u64) & mask) as i64;
             }
@@ -594,266 +515,114 @@ fn evaluate_field(
                 .enum_pairs
                 .iter()
                 .find(|(k, _)| *k == key)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_else(|| key.to_string());
-            row(spec.label.clone(), text)
+                .map_or_else(|| key.to_string(), |(_, name)| name.clone());
+            vec![row(&spec.label, text)]
         }
         TelemetryFormat::Uv => {
-            let Some(vals) =
-                field
-                    .slot
-                    .resolve_f64s(entity_map, values, cache, sample_time, max_age_us)
-            else {
-                return Vec::new();
-            };
-            let Some(base) = dyn_idx.checked_mul(2) else {
-                return Vec::new();
-            };
-            if base.checked_add(1).is_none_or(|end| end >= vals.len()) {
-                return Vec::new();
+            let (u, v) = nth_pair(&values()?, index)?;
+            if u == 0.0 && v == 0.0 {
+                return None;
             }
-            let (u, v) = (vals[base], vals[base + 1]);
-            if !u.is_finite() || !v.is_finite() || (u == 0.0 && v == 0.0) {
-                return Vec::new();
+            let value = format!("({u:.1}, {v:.1}) px");
+            match &field.index {
+                Some(_) => vec![row(&format!("{} #{index}", spec.label), value)],
+                None => vec![row(&spec.label, value)],
             }
-            let lbl = if field.index.is_some() {
-                format!("{} #{dyn_idx}", spec.label)
-            } else {
-                spec.label.clone()
-            };
-            row(lbl, format!("({u:.1}, {v:.1}) px"))
         }
         TelemetryFormat::Size2d => {
-            let Some(vals) =
-                field
-                    .slot
-                    .resolve_f64s(entity_map, values, cache, sample_time, max_age_us)
-            else {
-                return Vec::new();
-            };
-            let Some(base) = dyn_idx.checked_mul(2) else {
-                return Vec::new();
-            };
-            if base.checked_add(1).is_none_or(|end| end >= vals.len()) {
-                return Vec::new();
+            let (w, h) = nth_pair(&values()?, index)?;
+            if w <= 0.0 || h <= 0.0 {
+                return None;
             }
-            let (w, h) = (vals[base], vals[base + 1]);
-            if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-                return Vec::new();
-            }
-            row(spec.label.clone(), format!("{w:.1} × {h:.1} px"))
+            vec![row(&spec.label, format!("{w:.1} × {h:.1} px"))]
         }
         TelemetryFormat::Vec3 => {
-            let Some(vals) =
-                field
-                    .slot
-                    .resolve_f64s(entity_map, values, cache, sample_time, max_age_us)
-            else {
-                return Vec::new();
-            };
-            if vals.len() < 3 || !vals[..3].iter().all(|v| v.is_finite()) {
-                return Vec::new();
-            }
             let sc = spec.scale.unwrap_or(1.0);
             let prec = spec.precision.unwrap_or(2) as usize;
-            let s = format!(
-                "{:.prec$}/{:.prec$}/{:.prec$}",
-                vals[0] * sc,
-                vals[1] * sc,
-                vals[2] * sc
-            );
-            let text = match spec.unit.as_deref() {
-                Some(u) if !u.is_empty() => format!("{s} {u}"),
-                _ => s,
+            let &[x, y, z, ..] = values()?.as_slice() else {
+                return None;
             };
-            row(spec.label.clone(), text)
+            if ![x, y, z].iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let text = format!("{:.prec$}/{:.prec$}/{:.prec$}", x * sc, y * sc, z * sc);
+            vec![row(&spec.label, with_unit(text))]
         }
         TelemetryFormat::CountPositive => {
-            let Some(vals) =
-                field
-                    .slot
-                    .resolve_f64s(entity_map, values, cache, sample_time, max_age_us)
-            else {
-                return Vec::new();
-            };
-            let n = vals.iter().filter(|v| v.is_finite() && **v > 0.0).count();
-            row(spec.label.clone(), n.to_string())
+            let count = values()?
+                .iter()
+                .filter(|v| v.is_finite() && **v > 0.0)
+                .count();
+            vec![row(&spec.label, count.to_string())]
         }
         TelemetryFormat::Cov2dAxes => {
-            let Some(vals) =
-                field
-                    .slot
-                    .resolve_f64s(entity_map, values, cache, sample_time, max_age_us)
-            else {
-                return Vec::new();
+            let &[puu, puv, pvv, ..] = values()?.as_slice() else {
+                return None;
             };
-            if vals.len() < 3 {
-                return Vec::new();
-            }
-            let Some((a, b, _)) = cov2d_semi_axes(vals[0], vals[1], vals[2], 70.0) else {
-                return Vec::new();
-            };
-            row(
-                spec.label.clone(),
-                format!("{:.1} × {:.1} px", 2.0 * a, 2.0 * b),
-            )
+            let (a, b, _) = cov2d_semi_axes(puu, puv, pvv, 70.0)?;
+            let text = format!("{:.1} × {:.1} px", 2.0 * a, 2.0 * b);
+            vec![row(&spec.label, text)]
         }
         TelemetryFormat::AltEcef => {
-            let Some(vals) =
-                field
-                    .slot
-                    .resolve_f64s(entity_map, values, cache, sample_time, max_age_us)
-            else {
-                return Vec::new();
+            // A position, or a pose whose position follows its quaternion.
+            let p = match values()?.as_slice() {
+                &[_, _, _, _, x, y, z, ..] | &[x, y, z, ..] => DVec3::new(x, y, z),
+                _ => return None,
             };
-            let p = if vals.len() >= 7 {
-                DVec3::new(vals[4], vals[5], vals[6])
-            } else if vals.len() >= 3 {
-                DVec3::new(vals[0], vals[1], vals[2])
-            } else {
-                return Vec::new();
-            };
-            let r = p.length();
-            if !r.is_finite() || !(6.0e6..=7.0e6).contains(&r) {
-                return Vec::new();
+            // Nothing nearer the Earth's center than this is an ECEF position.
+            if !p.is_finite() || p.length() < 6.0e6 {
+                return None;
             }
             let (_, _, alt_ellipsoid) = ecef_to_lla_deg(p, &geo_ctx.origin.ellipsoid);
             let agl = alt_ellipsoid - geo_ctx.origin.altitude;
             let text = match spec.geoid_undulation_m {
-                Some(u) if u.is_finite() => {
-                    format!("{alt_ellipsoid:.1}/{:.1}/{agl:.1} m", alt_ellipsoid - u)
-                }
-                _ => format!("{alt_ellipsoid:.1}/{agl:.1} m"),
+                Some(u) => format!("{alt_ellipsoid:.1}/{:.1}/{agl:.1} m", alt_ellipsoid - u),
+                None => format!("{alt_ellipsoid:.1}/{agl:.1} m"),
             };
-            row(spec.label.clone(), text)
+            vec![row(&spec.label, text)]
         }
         TelemetryFormat::AttCovNed => {
-            let Some(vals) =
-                field
-                    .slot
-                    .resolve_f64s(entity_map, values, cache, sample_time, max_age_us)
-            else {
-                return Vec::new();
-            };
-            let Some((diag_deg, max_deg, axis_ned)) = compute_att_cov_ned(&vals) else {
-                return Vec::new();
-            };
+            let ([n, e, d], max_deg, [an, ae, ad]) = compute_att_cov_ned(&values()?)?;
             vec![
-                RenderedRow {
-                    label: "Att 1σ N/E/D".to_string(),
-                    value: format!("{:.2}/{:.2}/{:.2}°", diag_deg[0], diag_deg[1], diag_deg[2]),
-                    color,
-                },
-                RenderedRow {
-                    label: "Max 1σ".to_string(),
-                    value: format!("{max_deg:.2}°"),
-                    color,
-                },
-                RenderedRow {
-                    label: "Dir NED".to_string(),
-                    value: format!("[{:.2},{:.2},{:.2}]", axis_ned[0], axis_ned[1], axis_ned[2]),
-                    color,
-                },
+                row("Att 1σ N/E/D", format!("{n:.2}/{e:.2}/{d:.2}°")),
+                row("Max 1σ", format!("{max_deg:.2}°")),
+                row("Dir NED", format!("[{an:.2},{ae:.2},{ad:.2}]")),
             ]
         }
         TelemetryFormat::AttErrNed => {
-            let Some(vals) =
-                field
-                    .slot
-                    .resolve_f64s(entity_map, values, cache, sample_time, max_age_us)
-            else {
-                return Vec::new();
-            };
-            let Some((err_deg, mag_deg)) = compute_att_err_ned(&vals, &geo_ctx.origin.ellipsoid)
-            else {
-                return Vec::new();
-            };
+            let ([n, e, d], mag_deg) = compute_att_err_ned(&values()?, &geo_ctx.origin.ellipsoid)?;
             vec![
-                RenderedRow {
-                    label: "Truth Err N/E/D".to_string(),
-                    value: format!("{:.2}/{:.2}/{:.2}°", err_deg[0], err_deg[1], err_deg[2]),
-                    color,
-                },
-                RenderedRow {
-                    label: "Truth Err |·|".to_string(),
-                    value: format!("{mag_deg:.2}°"),
-                    color,
-                },
+                row("Truth Err N/E/D", format!("{n:.2}/{e:.2}/{d:.2}°")),
+                row("Truth Err |·|", format!("{mag_deg:.2}°")),
             ]
         }
-        TelemetryFormat::CamGeom => {
-            let Some(vals) =
-                field
-                    .slot
-                    .resolve_f64s(entity_map, values, cache, sample_time, max_age_us)
-            else {
-                return Vec::new();
-            };
-            let dt_s = target_forward_dt_s(&field.slot, cache, sample_time);
-            let params = spec.cam_params.unwrap_or(DEFAULT_CAM_PARAMS);
-            let Some(g) = compute_cam_geometry(&vals, params, dt_s) else {
-                return Vec::new();
-            };
+        TelemetryFormat::CamGeom | TelemetryFormat::CamProjUv => {
+            let dt_s = target_forward_dt_s(&field.slot, src.cache, sample_time);
+            let g = compute_cam_geometry(&values()?, spec.cam_params?, dt_s)?;
+            if spec.format == TelemetryFormat::CamProjUv {
+                let (u, v) = g.uv?;
+                return Some(vec![row(&spec.label, format!("({u:.1}, {v:.1}) px"))]);
+            }
             let mut rows = vec![
-                RenderedRow {
-                    label: "R2G".to_string(),
-                    value: format!("{:.1} m", g.slant_m),
-                    color,
-                },
-                RenderedRow {
-                    label: "Depth".to_string(),
-                    value: format!("{:.1} m", g.depth_m),
-                    color,
-                },
-                RenderedRow {
-                    label: "Cross-axis".to_string(),
-                    value: format!("{:.1} m", g.cross_m),
-                    color,
-                },
-                RenderedRow {
-                    label: "Off-axis".to_string(),
-                    value: format!("{:.2}°", g.off_axis_deg),
-                    color,
-                },
+                row("R2G", format!("{:.1} m", g.slant_m)),
+                row("Depth", format!("{:.1} m", g.depth_m)),
+                row("Cross-axis", format!("{:.1} m", g.cross_m)),
+                row("Off-axis", format!("{:.2}°", g.off_axis_deg)),
             ];
             if let Some((center_px, margin_px)) = g.image_metrics {
-                rows.push(RenderedRow {
-                    label: "Center offset".to_string(),
-                    value: format!("{center_px:.1} px"),
-                    color,
-                });
-                rows.push(RenderedRow {
-                    label: "Frustum margin".to_string(),
-                    value: format!("{margin_px:.1} px"),
-                    color,
-                });
+                rows.push(row("Center offset", format!("{center_px:.1} px")));
+                rows.push(row("Frustum margin", format!("{margin_px:.1} px")));
             }
             rows
         }
-        TelemetryFormat::CamProjUv => {
-            let Some(vals) =
-                field
-                    .slot
-                    .resolve_f64s(entity_map, values, cache, sample_time, max_age_us)
-            else {
-                return Vec::new();
-            };
-            let dt_s = target_forward_dt_s(&field.slot, cache, sample_time);
-            let params = spec.cam_params.unwrap_or(DEFAULT_CAM_PARAMS);
-            let Some(g) = compute_cam_geometry(&vals, params, dt_s) else {
-                return Vec::new();
-            };
-            let Some((u, v)) = g.uv else {
-                return Vec::new();
-            };
-            row(spec.label.clone(), format!("({u:.1}, {v:.1}) px"))
-        }
-    }
+    })
 }
 
-const DEFAULT_CAM_PARAMS: [f64; 9] = [
-    2000.0, 2000.0, 320.0, 256.0, 640.0, 512.0, 180.0, -97.0, 0.0,
-];
+/// The `index`th `(a, b)` pair of a flat list, when finite.
+fn nth_pair(values: &[f64], index: usize) -> Option<(f64, f64)> {
+    let &[a, b] = values.as_chunks::<2>().0.get(index)?;
+    (a.is_finite() && b.is_finite()).then_some((a, b))
+}
 
 fn format_age_ms(age_ms: f64) -> String {
     if age_ms.abs() >= 1000.0 {
@@ -1086,8 +855,8 @@ pub(crate) struct CamGeometry {
 }
 
 /// Elapsed time since the target position sample (3rd tuple item) for constant-velocity forwarding.
-fn target_forward_dt_s(slot: &CompiledSlot, cache: &TelemetryCache, db_time: Timestamp) -> f64 {
-    let Some(tgt_id) = slot.all_ids.get(2) else {
+fn target_forward_dt_s(slot: &EqlSlot, cache: &TelemetryCache, db_time: Timestamp) -> f64 {
+    let Some(tgt_id) = slot.ids.get(2) else {
         return 0.0;
     };
     let Some((tgt_ts, _)) = cache.sample_at_or_before(tgt_id, db_time) else {
@@ -1170,23 +939,31 @@ pub(crate) fn compute_cam_geometry(
 
 #[cfg(test)]
 mod tests {
+    use impeller::types::{ComponentId, PrimType};
+
+    use super::super::eql_slot::tests::{context, f64s, slot, with_source};
     use super::*;
+
+    const CAMERA: [f64; 9] = [
+        2000.0, 2000.0, 320.0, 256.0, 640.0, 512.0, 180.0, -97.0, 0.0,
+    ];
+    /// `(pos_ecef[3], quat_ecef2body_wxyz[4], target_pos_ecef[3])` in front of [`CAMERA`].
+    const IN_VIEW: [f64; 10] = [
+        -2433665.319161,
+        -4606535.981397,
+        3669444.468172,
+        -0.572926,
+        -0.390878,
+        -0.345388,
+        -0.632201,
+        -2433684.428343,
+        -4606445.752423,
+        3669443.670587,
+    ];
 
     #[test]
     fn cam_geometry_projects_in_view_target() {
-        let vals = [
-            -2433665.319161,
-            -4606535.981397,
-            3669444.468172,
-            -0.572926,
-            -0.390878,
-            -0.345388,
-            -0.632201,
-            -2433684.428343,
-            -4606445.752423,
-            3669443.670587,
-        ];
-        let g = compute_cam_geometry(&vals, DEFAULT_CAM_PARAMS, 0.0).expect("valid geometry");
+        let g = compute_cam_geometry(&IN_VIEW, CAMERA, 0.0).expect("valid geometry");
         assert!((g.slant_m - 92.2).abs() < 2.0, "slant={}", g.slant_m);
         assert!(g.depth_m > 85.0 && g.depth_m <= g.slant_m);
         assert!(g.off_axis_deg < 10.0);
@@ -1196,9 +973,9 @@ mod tests {
             "uv=({u},{v})"
         );
 
-        let mut with_vel = vals.to_vec();
+        let mut with_vel = IN_VIEW.to_vec();
         with_vel.extend_from_slice(&[10.0, -20.0, 5.0]);
-        let g_fwd = compute_cam_geometry(&with_vel, DEFAULT_CAM_PARAMS, 0.5).expect("fwd geometry");
+        let g_fwd = compute_cam_geometry(&with_vel, CAMERA, 0.5).expect("fwd geometry");
         assert!((g_fwd.slant_m - g.slant_m).abs() > 1.0);
     }
 
@@ -1253,169 +1030,129 @@ mod tests {
     }
 
     #[test]
-    fn index_eql_uses_filtered_sample_time_and_rejects_invalid_indices() {
-        use std::sync::Arc;
-
-        use bevy::ecs::system::SystemState;
-        use impeller::schema::Schema;
-        use impeller::types::{ComponentId, PrimType};
-
-        let make_comp = |name: &str, len: usize| {
-            Arc::new(eql::Component::new(
-                name.into(),
-                ComponentId::new(name),
-                Schema::new(PrimType::F64, [len]).unwrap(),
-            ))
+    fn headers_fall_back_to_the_section_title_over_the_first_column() {
+        let column = |title: &str| RenderedColumn {
+            title: title.into(),
+            rows: Vec::new(),
         };
-        let f64_val = |vals: &[f64]| {
-            ComponentValue::F64(
-                nox::Array::from_shape_vec(smallvec::smallvec![vals.len()], vals.to_vec()).unwrap(),
-            )
+        let mut sec = RenderedSection {
+            title: "STATUS".into(),
+            cols: vec![column(""), column("")],
         };
+        assert_eq!((sec.header(0), sec.header(1)), ("STATUS", ""));
+        sec.cols[0].title = "TIMING".into();
+        assert_eq!(sec.header(0), "TIMING");
+    }
 
-        let flt_id = ComponentId::new("d.flt");
-        let idx_id = ComponentId::new("d.idx");
-        let sc_id = ComponentId::new("d.sc");
-        let uv_id = ComponentId::new("d.uv");
-        let sz_id = ComponentId::new("d.sz");
+    fn compiled_field(spec: TelemetryField, ctx: &EqlContext) -> CompiledField {
+        let compile = |eql: &String| slot(eql, ctx);
+        CompiledField {
+            slot: compile(&spec.eql),
+            filter: spec.filter_eql.as_ref().map(compile),
+            index: spec.index_eql.as_ref().map(compile),
+            enum_pairs: Vec::new(),
+            spec,
+        }
+    }
 
-        let eql_ctx = EqlContext(eql::Context::from_leaves(
-            [
-                make_comp("d.flt", 1),
-                make_comp("d.idx", 1),
-                make_comp("d.sc", 2),
-                make_comp("d.uv", 4),
-                make_comp("d.sz", 4),
-            ],
-            Timestamp(0),
-            Timestamp(10_000),
-        ));
-        let geo_ctx = GeoContext::default();
-        let mut world = World::new();
-        let entity_map = EntityMap::default();
+    /// The values a field renders at `time`; empty when it is hidden.
+    fn rendered(
+        spec: TelemetryField,
+        ctx: &EqlContext,
+        cache: &TelemetryCache,
+        time: i64,
+    ) -> Vec<String> {
+        let mut field = compiled_field(spec, ctx);
+        let mut values = Vec::new();
+        with_source(cache, &[], |src| {
+            let rows = evaluate_field(&mut field, src, Timestamp(time), &GeoContext::default());
+            values.extend(rows.into_iter().flatten().map(|row| row.value));
+        });
+        values
+    }
+
+    #[test]
+    fn index_follows_the_filtered_sample_and_a_bad_one_hides_the_field() {
+        let ctx = context(&[
+            ("d.valid", PrimType::F64, 1),
+            ("d.index", PrimType::F64, 1),
+            ("d.scalars", PrimType::F64, 2),
+            ("d.pairs", PrimType::F64, 4),
+        ]);
         let mut cache = TelemetryCache::default();
-
-        // At t=100: filter is positive, idx=1.
-        cache.insert(flt_id, Timestamp(100), f64_val(&[1.0]));
-        cache.insert(idx_id, Timestamp(100), f64_val(&[1.0]));
-        cache.insert(sc_id, Timestamp(100), f64_val(&[10.0, 20.0]));
-        cache.insert(uv_id, Timestamp(100), f64_val(&[1.0, 2.0, 30.0, 40.0]));
-        cache.insert(sz_id, Timestamp(100), f64_val(&[5.0, 6.0, 70.0, 80.0]));
-
-        // At t=200 (playhead): filter is 0, idx changed to 0 (should NOT be used!).
-        cache.insert(flt_id, Timestamp(200), f64_val(&[0.0]));
-        cache.insert(idx_id, Timestamp(200), f64_val(&[0.0]));
-        cache.insert(sc_id, Timestamp(200), f64_val(&[99.0, 88.0]));
-
-        let mut state: SystemState<Query<&'static ComponentValue>> = SystemState::new(&mut world);
-        let values = state.get(&world).unwrap();
-
-        let build_field =
-            |eql: &str, format: TelemetryFormat, filter: Option<&str>, index: &str| {
-                let spec = TelemetryField {
-                    label: "Val".into(),
-                    eql: eql.into(),
-                    column: 0,
-                    format,
-                    scale: None,
-                    offset: None,
-                    precision: Some(0),
-                    unit: None,
-                    signed: false,
-                    enum_map: None,
-                    bitmask: None,
-                    filter_eql: filter.map(String::from),
-                    index_eql: Some(index.into()),
-                    max_age_ms: None,
-                    cam_params: None,
-                    geoid_undulation_m: None,
-                    color: None,
-                };
-                let mut slot = CompiledSlot::new(spec.eql.clone());
-                slot.compile(&eql_ctx, &geo_ctx);
-                let filter_slot = spec.filter_eql.clone().map(|s| {
-                    let mut cs = CompiledSlot::new(s);
-                    cs.compile(&eql_ctx, &geo_ctx);
-                    cs
-                });
-                let mut index_slot = CompiledSlot::new(index.into());
-                index_slot.compile(&eql_ctx, &geo_ctx);
-                CompiledField {
-                    spec,
-                    slot,
-                    filter: filter_slot,
-                    index: Some(index_slot),
-                    enum_pairs: Vec::new(),
-                }
+        for (name, time, values) in [
+            ("d.valid", 100, &[1.0][..]),
+            ("d.index", 100, &[1.0]),
+            ("d.scalars", 100, &[10.0, 20.0]),
+            ("d.pairs", 100, &[1.0, 2.0, 30.0, 40.0]),
+            // The filter rejects this sample, so its index and values must not show.
+            ("d.valid", 200, &[0.0]),
+            ("d.index", 200, &[0.0]),
+            ("d.scalars", 200, &[99.0, 88.0]),
+            ("d.index", 300, &[-1.0]),
+            ("d.index", 400, &[5.0]),
+        ] {
+            cache.insert(ComponentId::new(name), Timestamp(time), f64s(values));
+        }
+        for (eql, format, expected) in [
+            ("d.scalars", TelemetryFormat::Scalar, "20"),
+            ("d.pairs", TelemetryFormat::Uv, "(30.0, 40.0) px"),
+            ("d.pairs", TelemetryFormat::Size2d, "30.0 × 40.0 px"),
+        ] {
+            let spec = TelemetryField {
+                eql: eql.into(),
+                format,
+                precision: Some(0),
+                index_eql: Some("d.index".into()),
+                ..Default::default()
             };
-
-        // Filtered fields evaluate index_eql at sample_time=100 (idx=1), not playhead=200 (idx=0).
-        let sc_field = build_field("d.sc", TelemetryFormat::Scalar, Some("d.flt"), "d.idx");
-        let rows = evaluate_field(
-            &sc_field,
-            &entity_map,
-            &values,
-            &cache,
-            Timestamp(200),
-            &geo_ctx,
-        );
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].value, "20");
-
-        let uv_field = build_field("d.uv", TelemetryFormat::Uv, Some("d.flt"), "d.idx");
-        let rows = evaluate_field(
-            &uv_field,
-            &entity_map,
-            &values,
-            &cache,
-            Timestamp(200),
-            &geo_ctx,
-        );
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].label, "Val #1");
-        assert_eq!(rows[0].value, "(30.0, 40.0) px");
-
-        let sz_field = build_field("d.sz", TelemetryFormat::Size2d, Some("d.flt"), "d.idx");
-        let rows = evaluate_field(
-            &sz_field,
-            &entity_map,
-            &values,
-            &cache,
-            Timestamp(200),
-            &geo_ctx,
-        );
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].value, "70.0 × 80.0 px");
-
-        // Negative, out-of-range, and missing indices must hide the field rather than show slot 0.
-        for bad_ts_idx in [(Timestamp(300), -1.0), (Timestamp(400), 5.0)] {
-            cache.insert(idx_id, bad_ts_idx.0, f64_val(&[bad_ts_idx.1]));
-            for (eql, fmt) in [
-                ("d.sc", TelemetryFormat::Scalar),
-                ("d.uv", TelemetryFormat::Uv),
-                ("d.sz", TelemetryFormat::Size2d),
-            ] {
-                let f = build_field(eql, fmt, None, "d.idx");
+            let filtered = TelemetryField {
+                filter_eql: Some("d.valid".into()),
+                ..spec.clone()
+            };
+            assert_eq!(rendered(filtered, &ctx, &cache, 250), [expected]);
+            for (time, why) in [(50, "missing"), (300, "negative"), (400, "out of range")] {
                 assert!(
-                    evaluate_field(&f, &entity_map, &values, &cache, bad_ts_idx.0, &geo_ctx)
-                        .is_empty(),
-                    "format={fmt:?} idx={}",
-                    bad_ts_idx.1
+                    rendered(spec.clone(), &ctx, &cache, time).is_empty(),
+                    "{format:?} with a {why} index"
                 );
             }
         }
-        // Missing index sample at t=50 (before first sample at t=100).
-        let sc_unfiltered = build_field("d.sc", TelemetryFormat::Scalar, None, "d.idx");
-        assert!(
-            evaluate_field(
-                &sc_unfiltered,
-                &entity_map,
-                &values,
-                &cache,
-                Timestamp(50),
-                &geo_ctx
-            )
-            .is_empty()
-        );
+    }
+
+    #[test]
+    fn camera_formats_need_a_camera() {
+        let ctx = context(&[("d.geometry", PrimType::F64, 10)]);
+        let mut cache = TelemetryCache::default();
+        cache.insert(ComponentId::new("d.geometry"), Timestamp(0), f64s(&IN_VIEW));
+        let spec = TelemetryField {
+            eql: "d.geometry".into(),
+            format: TelemetryFormat::CamGeom,
+            ..Default::default()
+        };
+        assert!(rendered(spec.clone(), &ctx, &cache, 0).is_empty());
+        let with_camera = TelemetryField {
+            cam_params: Some(CAMERA),
+            ..spec
+        };
+        assert_eq!(rendered(with_camera, &ctx, &cache, 0).len(), 6);
+    }
+
+    #[test]
+    fn altitude_covers_orbits_but_not_local_positions() {
+        let ctx = context(&[("d.pos", PrimType::F64, 3)]);
+        let at = |radius: f64| {
+            let mut cache = TelemetryCache::default();
+            let pos = f64s(&[radius, 0.0, 0.0]);
+            cache.insert(ComponentId::new("d.pos"), Timestamp(0), pos);
+            let spec = TelemetryField {
+                eql: "d.pos".into(),
+                format: TelemetryFormat::AltEcef,
+                ..Default::default()
+            };
+            rendered(spec, &ctx, &cache, 0)
+        };
+        assert_eq!(at(6_378_137.0 + 35_786_000.0).len(), 1, "geostationary");
+        assert!(at(350.0).is_empty(), "a local position");
     }
 }

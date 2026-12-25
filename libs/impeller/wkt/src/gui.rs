@@ -2125,6 +2125,31 @@ pub enum OverlayShape {
     Box,
 }
 
+impl OverlayShape {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ring => "ring",
+            Self::Circle => "circle",
+            Self::Cross => "cross",
+            Self::Plus => "plus",
+            Self::Diamond => "diamond",
+            Self::Box => "box",
+        }
+    }
+
+    pub fn from_str_ci(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "ring" => Some(Self::Ring),
+            "circle" | "dot" => Some(Self::Circle),
+            "cross" | "x" => Some(Self::Cross),
+            "plus" | "+" => Some(Self::Plus),
+            "diamond" => Some(Self::Diamond),
+            "box" | "rect" => Some(Self::Box),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub enum VideoOverlay {
     Marker {
@@ -2189,13 +2214,14 @@ pub struct VideoStream {
     pub msg_name: String,
     /// Display name for the tile
     pub name: Option<String>,
-    /// Optional nominal pixel dimensions when rendering overlays before video arrives
+    /// Pixel space of the overlay coordinates. Defaults to the video's own size,
+    /// which is only known once a frame arrives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
-    /// Optional EQL `(capture_or_entrance_ns, latency_ns)` or `capture_ns` aligning
-    /// raw sensor frames to a delayed capture timestamp at `db_time`
+    /// EQL `(entrance_ns, latency_ns)` or `capture_ns`: shows the frame captured
+    /// then, instead of the one at the playhead
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_time_eql: Option<String>,
     /// Declarative 2D telemetry overlays drawn in source-image pixel space
@@ -2269,6 +2295,11 @@ impl TelemetryFormat {
             "cam_proj_uv" => Some(Self::CamProjUv),
             _ => None,
         }
+    }
+
+    /// Whether the readout depends on a camera, so `cam_params` is required.
+    pub fn needs_camera(self) -> bool {
+        matches!(self, Self::CamGeom | Self::CamProjUv)
     }
 }
 

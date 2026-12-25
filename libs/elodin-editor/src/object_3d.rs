@@ -566,7 +566,7 @@ fn build_vec3_result(v: (f64, f64, f64)) -> ComponentValue {
     ComponentValue::F64(result_array)
 }
 
-fn component_buf_as_f64_vec(value: &ComponentValue) -> Result<Vec<f64>, ComponentError> {
+pub(crate) fn component_buf_as_f64_vec(value: &ComponentValue) -> Result<Vec<f64>, ComponentError> {
     use nox::ArrayBuf;
     Ok(match value {
         ComponentValue::U8(a) => a.buf.as_buf().iter().map(|&x| x as f64).collect(),

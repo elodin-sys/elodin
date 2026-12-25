@@ -157,12 +157,13 @@ fn read_frame_timestamps(path: &Path, expected_len: usize) -> Result<Vec<i64>, E
                 line_no + 1
             ))
         })?;
-        if out.last().is_some_and(|&prev| ts <= prev) {
+        if let Some(&prev) = out.last()
+            && ts <= prev
+        {
             return Err(invalid_input(format!(
-                "{}:{}: frame timestamps must be strictly increasing ({ts} <= {})",
+                "{}:{}: frame timestamps must be strictly increasing ({ts} <= {prev})",
                 path.display(),
-                line_no + 1,
-                out.last().unwrap()
+                line_no + 1
             )));
         }
         out.push(ts);

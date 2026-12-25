@@ -375,17 +375,6 @@ fn panel_expr(panel: &Panel, share: Option<f32>) -> PyExpr {
     }
 }
 
-fn overlay_shape_str(shape: OverlayShape) -> &'static str {
-    match shape {
-        OverlayShape::Ring => "ring",
-        OverlayShape::Circle => "circle",
-        OverlayShape::Cross => "cross",
-        OverlayShape::Plus => "plus",
-        OverlayShape::Diamond => "diamond",
-        OverlayShape::Box => "box",
-    }
-}
-
 fn video_overlay_expr(overlay: &VideoOverlay) -> PyExpr {
     match overlay {
         VideoOverlay::Marker {
@@ -410,7 +399,7 @@ fn video_overlay_expr(overlay: &VideoOverlay) -> PyExpr {
                 .kw_opt("active", active.as_deref().map(py_str))
                 .kw_opt("size", size.as_deref().map(py_str));
             if *shape != OverlayShape::Ring {
-                call = call.kw("shape", py_str(overlay_shape_str(*shape)));
+                call = call.kw("shape", py_str(shape.as_str()));
             }
             call.kw_opt("radius", radius.map(py_f32))
                 .kw("color", py_color(*color))

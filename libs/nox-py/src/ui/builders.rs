@@ -933,20 +933,6 @@ fn data_overview(name: Option<String>, share: Option<f32>) -> PyPanel {
     }
 }
 
-fn parse_overlay_shape(shape: &str) -> PyResult<OverlayShape> {
-    match shape.to_ascii_lowercase().as_str() {
-        "ring" => Ok(OverlayShape::Ring),
-        "circle" | "dot" => Ok(OverlayShape::Circle),
-        "cross" | "x" => Ok(OverlayShape::Cross),
-        "plus" | "+" => Ok(OverlayShape::Plus),
-        "diamond" => Ok(OverlayShape::Diamond),
-        "box" | "rect" => Ok(OverlayShape::Box),
-        _ => Err(PyValueError::new_err(format!(
-            "unknown overlay shape {shape:?}; expected ring, circle, cross, plus, diamond, or box"
-        ))),
-    }
-}
-
 #[pyfunction]
 #[pyo3(signature = (
     pos,
@@ -984,25 +970,27 @@ fn overlay_marker(
     filter_eql: Option<&Bound<'_, PyAny>>,
     max_age_ms: Option<u64>,
 ) -> PyResult<PyVideoOverlay> {
-    let opt_eql = |o: Option<&Bound<'_, PyAny>>| -> PyResult<Option<String>> {
-        o.filter(|v| !v.is_none()).map(extract_eql).transpose()
-    };
+    let shape = OverlayShape::from_str_ci(shape).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "unknown overlay shape {shape:?}; expected ring, circle, cross, plus, diamond, or box"
+        ))
+    })?;
     Ok(PyVideoOverlay {
         inner: VideoOverlay::Marker {
             pos: extract_eql(pos)?,
-            active: opt_eql(active)?,
-            size: opt_eql(size)?,
-            shape: parse_overlay_shape(shape)?,
+            active: extract_optional_eql(active)?,
+            size: extract_optional_eql(size)?,
+            shape,
             radius,
             color: extract_optional_color(color)?.unwrap_or(Color::WHITE),
             line_width,
             label,
-            label_eql: opt_eql(label_eql)?,
-            highlight_eql: opt_eql(highlight_eql)?,
+            label_eql: extract_optional_eql(label_eql)?,
+            highlight_eql: extract_optional_eql(highlight_eql)?,
             highlight_mask,
             highlight_color: extract_optional_color(highlight_color)?,
             group,
-            filter_eql: opt_eql(filter_eql)?,
+            filter_eql: extract_optional_eql(filter_eql)?,
             max_age_ms,
         },
     })
@@ -1033,15 +1021,11 @@ fn overlay_ellipse(
     label: Option<String>,
     max_age_ms: Option<u64>,
 ) -> PyResult<PyVideoOverlay> {
-    let active = active
-        .filter(|v| !v.is_none())
-        .map(extract_eql)
-        .transpose()?;
     Ok(PyVideoOverlay {
         inner: VideoOverlay::Ellipse {
             center: extract_eql(center)?,
             covariance: extract_eql(covariance)?,
-            active,
+            active: extract_optional_eql(active)?,
             confidence,
             color: extract_optional_color(color)?.unwrap_or(Color::WHITE),
             line_width,
@@ -1071,10 +1055,6 @@ fn video_stream(
     frame_time_eql: Option<&Bound<'_, PyAny>>,
     overlays: Option<Vec<PyRef<'_, PyVideoOverlay>>>,
 ) -> PyResult<PyPanel> {
-    let frame_time_eql = frame_time_eql
-        .filter(|v| !v.is_none())
-        .map(extract_eql)
-        .transpose()?;
     let overlays = overlays
         .map(|items| items.into_iter().map(|o| o.inner.clone()).collect())
         .unwrap_or_default();
@@ -1084,7 +1064,7 @@ fn video_stream(
             name,
             width,
             height,
-            frame_time_eql,
+            frame_time_eql: extract_optional_eql(frame_time_eql)?,
             overlays,
         }),
         share,
@@ -1134,9 +1114,12 @@ fn telemetry_field(
 ) -> PyResult<PyTelemetryField> {
     let format = TelemetryFormat::from_str_ci(format)
         .ok_or_else(|| PyValueError::new_err(format!("unknown telemetry format {format:?}")))?;
-    let opt_eql = |o: Option<&Bound<'_, PyAny>>| -> PyResult<Option<String>> {
-        o.filter(|v| !v.is_none()).map(extract_eql).transpose()
-    };
+    if format.needs_camera() && cam_params.is_none() {
+        return Err(PyValueError::new_err(format!(
+            "format {:?} requires cam_params",
+            format.as_str()
+        )));
+    }
     Ok(PyTelemetryField {
         inner: TelemetryField {
             label,
@@ -1150,8 +1133,8 @@ fn telemetry_field(
             signed,
             enum_map,
             bitmask,
-            filter_eql: opt_eql(filter_eql)?,
-            index_eql: opt_eql(index_eql)?,
+            filter_eql: extract_optional_eql(filter_eql)?,
+            index_eql: extract_optional_eql(index_eql)?,
             max_age_ms,
             cam_params,
             geoid_undulation_m,
@@ -1167,15 +1150,18 @@ fn telemetry_section(
     fields: Vec<PyRef<'_, PyTelemetryField>>,
     columns: u8,
     col_titles: Option<Vec<String>>,
-) -> PyTelemetrySection {
-    PyTelemetrySection {
+) -> PyResult<PyTelemetrySection> {
+    if !(1..=3).contains(&columns) {
+        return Err(PyValueError::new_err("columns must be 1, 2, or 3"));
+    }
+    Ok(PyTelemetrySection {
         inner: TelemetrySection {
             title,
-            columns: columns.clamp(1, 3),
+            columns,
             col_titles: col_titles.unwrap_or_default(),
             fields: fields.into_iter().map(|f| f.inner.clone()).collect(),
         },
-    }
+    })
 }
 
 #[pyfunction]

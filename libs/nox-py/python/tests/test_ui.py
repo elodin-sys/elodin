@@ -678,3 +678,14 @@ def test_video_stream_overlays_and_telemetry_panel_python_roundtrip():
     namespace = {}
     exec(ui.to_python(kdl), namespace)
     assert _canonical(namespace["build"]()) == _canonical(schematic)
+
+
+def test_overlay_and_telemetry_builders_reject_unusable_arguments():
+    with pytest.raises(ValueError, match="overlay shape"):
+        ui.overlay_marker("d.px", shape="blob")
+    with pytest.raises(ValueError, match="telemetry format"):
+        ui.telemetry_field("A", "d.x", format="hex")
+    with pytest.raises(ValueError, match="cam_params"):
+        ui.telemetry_field("A", "d.x", format="cam_geom")
+    with pytest.raises(ValueError, match="columns"):
+        ui.telemetry_section("S", columns=4)

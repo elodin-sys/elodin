@@ -186,7 +186,7 @@ pub fn compile_gauge_exprs(
 }
 
 /// Walk an EQL AST and collect every referenced component id.
-fn collect_component_ids(expr: &eql::Expr, out: &mut Vec<ComponentId>) {
+pub(crate) fn collect_component_ids(expr: &eql::Expr, out: &mut Vec<ComponentId>) {
     match expr {
         eql::Expr::ComponentPart(part) => out.push(part.id),
         eql::Expr::Time(component) => out.push(component.id),

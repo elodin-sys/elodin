@@ -4,6 +4,7 @@ use bevy::ecs::query::QueryData;
 use bevy::ecs::system::In;
 use bevy::ecs::system::InRef;
 use bevy::image::Image;
+use bevy::math::UVec2;
 #[cfg(target_family = "wasm")]
 use bevy::prelude::{With, Without};
 use bevy::render::render_resource::Extent3d;
@@ -34,6 +35,7 @@ use super::{
 };
 use crate::plugins::frustum_common::frustum_up_marker_color;
 use crate::sensor_camera::SensorCameraConfigs;
+use crate::ui::eql_slot::SampleSource;
 use crate::ui::up_marker::paint_up_marker;
 use crate::ui::widgets::SystemStateExt;
 use impeller_wkt::FrustumUpMarker;
@@ -130,10 +132,13 @@ const LIVE_HOLD_THRESHOLD_US: i64 = 2_000_000;
 /// wide frame spacing).  2 seconds.
 const DECODER_NEAR_THRESHOLD_US: i64 = 2_000_000;
 
-/// Raw frames fed to the wasm decoder per UI frame. A UI running below the
-/// stream rate must feed several frames per tick or it falls into a seek.
-#[cfg(target_family = "wasm")]
+/// Raw frames fed to the decoder per UI frame. A UI running below the stream
+/// rate must feed several frames per tick or it falls into a seek.
 const MAX_SEQUENTIAL_PER_TICK: usize = 8;
+
+/// A capture time names the cached frame this close to it. Capture clocks are
+/// in nanoseconds, and stored timestamps are often rounded to a millisecond.
+const CAPTURE_MATCH_US: u64 = 1_000;
 
 /// Re-issue a wasm seek that has not completed after this long. A stalled
 /// seek still looks sequential (its last submitted sample is near the
@@ -282,9 +287,11 @@ pub struct VideoFrameCache {
     /// When the current `GetMsgs` request was sent; used to auto-reset
     /// `backfill_in_flight` if the reply never arrives (e.g. channel full).
     backfill_started_at: Option<Instant>,
-    /// Timestamp of the raw RGBA frame currently displayed. Used to skip
-    /// redundant texture uploads when the playback position hasn't changed.
+    /// Timestamp of the frame currently displayed. Overlays follow it, and raw
+    /// frames skip redundant texture uploads while it is unchanged.
     last_displayed_ts: Option<Timestamp>,
+    /// Size of the encoded picture. Decoded frames can be scaled to the pane.
+    source_size: Option<UVec2>,
     /// When false, raw frames are RGBA (sensor camera); skip H.264 keyframe scan.
     pub is_h264: bool,
     /// When the in-flight wasm seek was sent.
@@ -317,6 +324,7 @@ impl Default for VideoFrameCache {
             backfill_in_flight: false,
             backfill_started_at: None,
             last_displayed_ts: None,
+            source_size: None,
             is_h264: true,
             #[cfg(target_family = "wasm")]
             seek_sent_at: None,
@@ -416,6 +424,19 @@ impl VideoFrameCache {
             .iter()
             .next_back()
             .is_some_and(|(t, _)| target.0 >= t.0 && target.0 - t.0 <= LIVE_HOLD_THRESHOLD_US)
+    }
+
+    /// The cached frame taken at `captured`, or `captured` itself without one.
+    fn frame_captured_at(&self, captured: Timestamp) -> Timestamp {
+        let before = self.raw_frames.range(..=captured).next_back();
+        let after = self.raw_frames.range(captured..).next();
+        [before, after]
+            .into_iter()
+            .flatten()
+            .map(|(ts, _)| *ts)
+            .min_by_key(|ts| ts.0.abs_diff(captured.0))
+            .filter(|ts| ts.0.abs_diff(captured.0) <= CAPTURE_MATCH_US)
+            .unwrap_or(captured)
     }
 
     /// Extract raw frames in `[from, to]` for decoding (cloned out of cache).
@@ -692,8 +713,8 @@ pub enum DecoderInput {
 
 /// Output from the decoder background thread.
 pub enum DecoderOutput {
-    /// A decoded RGBA frame.
-    Frame(Box<Image>, Timestamp),
+    /// A decoded RGBA frame, and the size it was encoded at.
+    Frame(Box<Image>, UVec2, Timestamp),
     /// All frames in a seek batch have been decoded.
     SeekComplete(u64),
 }
@@ -719,14 +740,14 @@ fn decode_one_frame(
     decoder: &mut openh264::decoder::Decoder,
     packet: &[u8],
     rgba: &mut Vec<u8>,
-) -> Option<Image> {
+) -> Option<(Image, UVec2)> {
     use openh264::formats::YUVSource;
     if let Ok(Some(yuv)) = decoder.decode(packet) {
         let (width, height) = yuv.dimensions();
         rgba.clear();
         rgba.resize(width * height * 4, 0);
         yuv.write_rgba8(rgba);
-        Some(Image::new(
+        let image = Image::new(
             Extent3d {
                 width: width as u32,
                 height: height as u32,
@@ -736,7 +757,8 @@ fn decode_one_frame(
             rgba.clone(),
             bevy_render::render_resource::TextureFormat::Rgba8UnormSrgb,
             RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
-        ))
+        );
+        Some((image, UVec2::new(width as u32, height as u32)))
     } else {
         None
     }
@@ -755,8 +777,9 @@ fn decode_video(
     while let Ok(input) = packet_rx.recv() {
         match input {
             DecoderInput::Frame(packet, timestamp) => {
-                if let Some(image) = decode_one_frame(&mut decoder, &packet, &mut rgba) {
-                    let _ = image_tx.try_send(DecoderOutput::Frame(Box::new(image), timestamp));
+                if let Some((image, size)) = decode_one_frame(&mut decoder, &packet, &mut rgba) {
+                    let _ =
+                        image_tx.try_send(DecoderOutput::Frame(Box::new(image), size, timestamp));
                 }
             }
             DecoderInput::SeekBatch { frames, generation } => {
@@ -768,18 +791,18 @@ fn decode_video(
                     continue;
                 }
                 decoder = openh264::decoder::Decoder::new().unwrap();
-                let mut last_image: Option<(Image, Timestamp)> = None;
+                let mut last_image: Option<((Image, UVec2), Timestamp)> = None;
                 for (timestamp, packet) in &frames {
                     // Check mid-decode too — bail early if superseded.
                     if latest_generation.load(atomic::Ordering::Relaxed) != generation {
                         break;
                     }
-                    if let Some(image) = decode_one_frame(&mut decoder, packet, &mut rgba) {
-                        last_image = Some((image, *timestamp));
+                    if let Some(decoded) = decode_one_frame(&mut decoder, packet, &mut rgba) {
+                        last_image = Some((decoded, *timestamp));
                     }
                 }
-                if let Some((image, ts)) = last_image {
-                    let _ = image_tx.send(DecoderOutput::Frame(Box::new(image), ts));
+                if let Some(((image, size), ts)) = last_image {
+                    let _ = image_tx.send(DecoderOutput::Frame(Box::new(image), size, ts));
                 }
                 let _ = image_tx.send(DecoderOutput::SeekComplete(generation));
             }
@@ -792,7 +815,7 @@ fn decode_one_frame_vt(
     video_toolbox: &mut video_toolbox::VideoToolboxDecoder,
     packet: &[u8],
     frame_count: u64,
-) -> Option<Image> {
+) -> Option<(Image, UVec2)> {
     match video_toolbox.decode(packet, 0) {
         Ok(Some(frame)) => {
             if frame_count <= 3 {
@@ -803,7 +826,8 @@ fn decode_one_frame_vt(
                     frame.height
                 );
             }
-            Some(Image::new(
+            let source_size = UVec2::new(frame.source_width as u32, frame.source_height as u32);
+            let image = Image::new(
                 Extent3d {
                     width: frame.width as u32,
                     height: frame.height as u32,
@@ -813,7 +837,8 @@ fn decode_one_frame_vt(
                 frame.rgba,
                 bevy_render::render_resource::TextureFormat::Rgba8UnormSrgb,
                 RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
-            ))
+            );
+            Some((image, source_size))
         }
         Ok(None) => {
             if frame_count <= 3 {
@@ -860,8 +885,11 @@ fn decode_video(
                         nal_info.join(", ")
                     );
                 }
-                if let Some(image) = decode_one_frame_vt(&mut video_toolbox, &packet, frame_count) {
-                    let _ = image_tx.try_send(DecoderOutput::Frame(Box::new(image), timestamp));
+                if let Some((image, size)) =
+                    decode_one_frame_vt(&mut video_toolbox, &packet, frame_count)
+                {
+                    let _ =
+                        image_tx.try_send(DecoderOutput::Frame(Box::new(image), size, timestamp));
                 }
             }
             DecoderInput::SeekBatch { frames, generation } => {
@@ -873,20 +901,20 @@ fn decode_video(
                 video_toolbox =
                     video_toolbox::VideoToolboxDecoder::new(frame_width.clone()).unwrap();
                 frame_count = 0;
-                let mut last_image: Option<(Image, Timestamp)> = None;
+                let mut last_image: Option<((Image, UVec2), Timestamp)> = None;
                 for (timestamp, packet) in &frames {
                     if latest_generation.load(atomic::Ordering::Relaxed) != generation {
                         break;
                     }
                     frame_count += 1;
-                    if let Some(image) =
+                    if let Some(decoded) =
                         decode_one_frame_vt(&mut video_toolbox, packet, frame_count)
                     {
-                        last_image = Some((image, *timestamp));
+                        last_image = Some((decoded, *timestamp));
                     }
                 }
-                if let Some((image, ts)) = last_image {
-                    let _ = image_tx.send(DecoderOutput::Frame(Box::new(image), ts));
+                if let Some(((image, size), ts)) = last_image {
+                    let _ = image_tx.send(DecoderOutput::Frame(Box::new(image), size, ts));
                 }
                 let _ = image_tx.send(DecoderOutput::SeekComplete(generation));
             }
@@ -973,7 +1001,8 @@ impl VideoDecoderHandle {
         let mut seek_completed = false;
         while let Ok(output) = self.rx.try_recv() {
             match output {
-                DecoderOutput::Frame(frame, timestamp) => {
+                DecoderOutput::Frame(frame, source_size, timestamp) => {
+                    cache.source_size = Some(source_size);
                     cache.insert_decoded(timestamp, *frame);
                     // Only initialize feed cursor when unset; overwriting it with an
                     // older decoded output rewinds the feed cursor and re-submits
@@ -1007,7 +1036,7 @@ pub struct WidgetQuery {
     decoder: &'static mut VideoDecoderHandle,
     cache: &'static mut VideoFrameCache,
     asset: Option<&'static mut crate::ui::video_asset::VideoAsset>,
-    overlays: Option<&'static crate::ui::video_overlay::VideoOverlays>,
+    overlays: Option<&'static mut crate::ui::video_overlay::VideoOverlays>,
     ui_node: &'static mut Node,
     image_node: &'static mut ImageNode,
     #[cfg(target_family = "wasm")]
@@ -1596,7 +1625,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
             mut asset,
             #[cfg(not(target_family = "wasm"))]
             asset,
-            overlays,
+            mut overlays,
             mut image_node,
             mut ui_node,
             #[cfg(target_family = "wasm")]
@@ -1607,18 +1636,16 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
         };
 
         let db_time = state.current_time.0;
-        let lat_frame_ts = if asset.is_none() {
-            overlays.and_then(|o| {
-                o.resolve_frame_time(
-                    &state.entity_map,
-                    &state.component_values,
-                    &state.telemetry,
-                    db_time,
-                )
-            })
-        } else {
-            None
+        let samples = SampleSource {
+            entity_map: &state.entity_map,
+            values: &state.component_values,
+            cache: &state.telemetry,
         };
+        let captured_ts = overlays
+            .as_ref()
+            .filter(|_| asset.is_none())
+            .and_then(|overlays| overlays.capture_time(samples, db_time))
+            .map(|captured| cache.frame_captured_at(captured));
         let current_ts = {
             #[cfg(target_family = "wasm")]
             {
@@ -1629,7 +1656,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                         state.paused.0,
                         state.speed.0,
                     ),
-                    _ => lat_frame_ts.unwrap_or(db_time),
+                    _ => captured_ts.unwrap_or(db_time),
                 }
             }
             #[cfg(not(target_family = "wasm"))]
@@ -1638,7 +1665,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                     Some(asset) if asset.is_ready() => asset
                         .media_timestamp(&state.telemetry, db_time)
                         .unwrap_or(Timestamp(i64::MIN)),
-                    _ => lat_frame_ts.unwrap_or(db_time),
+                    _ => captured_ts.unwrap_or(db_time),
                 }
             }
         };
@@ -1744,9 +1771,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                             let has_raw = cache.has_video_at(current_ts);
 
                             if can_feed_forward && !cache.seeking {
-                                // Feed multiple frames per UI tick so 60 fps streams stay caught up
-                                // when editor FPS is below stream FPS or playback speed > 1x.
-                                for _ in 0..8 {
+                                for _ in 0..MAX_SEQUENTIAL_PER_TICK {
                                     let Some(cursor) = cache.decoder_cursor_ts else {
                                         break;
                                     };
@@ -1825,6 +1850,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                                     wc,
                                     duration_of,
                                 );
+                                cache.last_displayed_ts = wc.last_presented.map(Timestamp);
                             }
                         }
                     }
@@ -1858,8 +1884,8 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
             .or_else(|| (stream.size != Vec2::ZERO).then_some(stream.size))
             .or_else(|| {
                 overlays
-                    .and_then(|o| o.nominal_size())
-                    .map(|(w, h)| Vec2::new(w as f32, h as f32))
+                    .as_ref()
+                    .and_then(|overlays| overlays.nominal_size())
             });
         let (width, height) = if let Some(frame_size) = frame_size {
             let aspect_ratio = frame_size.y / frame_size.x;
@@ -1906,8 +1932,8 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                 // tile at the decoder's persistent GPU texture.
                 #[cfg(not(target_family = "wasm"))]
                 if let Some(frame) = stream.current_frame.take() {
-                    if stream.size == Vec2::ZERO {
-                        stream.size = Vec2::new(frame.width() as f32, frame.height() as f32);
+                    if let Some(size) = cache.source_size {
+                        stream.size = Vec2::new(size.x as f32, size.y as f32);
                     }
                     upload_frame(frame, &mut image_node, &mut state.images);
                 }
@@ -1932,15 +1958,20 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                     Vec2::new(width, height),
                 );
                 let has_video = stream.render_local || cache.has_video_at(current_ts);
-                let active_overlays = overlays.filter(|o| !o.is_empty());
-                let can_paint_overlays = active_overlays.is_some() && frame_size.is_some();
+                // Overlay coordinates are source pixels, or the declared size's.
+                let overlays = overlays.as_mut().filter(|overlays| !overlays.is_empty());
+                let overlays = overlays.and_then(|overlays| {
+                    let source = (stream.size != Vec2::ZERO).then_some(stream.size);
+                    let space = overlays.nominal_size().or(source).or(frame_size)?;
+                    Some((overlays, space))
+                });
 
                 // "No video at this time" overlay when there is no raw data
                 // near the current playback position.
                 if !has_video {
                     ui.painter()
                         .rect_filled(max_rect, 0, Color32::BLACK.opacity(0.85));
-                    if !can_paint_overlays {
+                    if overlays.is_none() {
                         ui.put(
                             egui::Rect::from_center_size(
                                 max_rect.center_top() + egui::vec2(0., 64.0),
@@ -1955,7 +1986,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                     }
                 }
 
-                if let (Some(overlays), Some(src_size)) = (active_overlays, frame_size) {
+                if let Some((overlays, src_size)) = overlays {
                     // Pin overlays to the actually displayed video frame when the decoder lags;
                     // suppress overlays while an out-of-range seek keyframe is temporarily shown.
                     let overlay_time = if !stream.render_local && has_video {
@@ -1964,7 +1995,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                                 Some(asset) if asset.is_ready() => {
                                     asset.db_timestamp_for_media(&state.telemetry, disp_ts, db_time)
                                 }
-                                None if lat_frame_ts.is_some() => None,
+                                None if captured_ts.is_some() => None,
                                 None => Some(disp_ts),
                                 _ => None,
                             },
@@ -1980,9 +2011,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                             image_rect,
                             src_size,
                             overlays,
-                            &state.entity_map,
-                            &state.component_values,
-                            &state.telemetry,
+                            samples,
                             overlay_time,
                             has_video,
                         );
@@ -2904,10 +2933,37 @@ mod tests {
             RenderAssetUsages::MAIN_WORLD,
         );
         out_tx
-            .send(DecoderOutput::Frame(Box::new(img), Timestamp(200_000)))
+            .send(DecoderOutput::Frame(
+                Box::new(img),
+                UVec2::new(4, 4),
+                Timestamp(200_000),
+            ))
             .unwrap();
         handle.drain_into_cache(&mut cache);
+        assert_eq!(cache.source_size, Some(UVec2::new(4, 4)));
         assert_eq!(cache.decoder_cursor_ts, Some(Timestamp(500_000)));
         assert!(cache.decoded_frames.contains_key(&Timestamp(200_000)));
+    }
+
+    #[test]
+    fn capture_times_match_the_nearest_frame_despite_rounding() {
+        let mut cache = VideoFrameCache::for_raw();
+        for ts in [100_000, 133_333, 166_667] {
+            cache.insert_raw(Timestamp(ts), vec![0; 4], Timestamp(ts));
+        }
+        for (captured, frame) in [
+            (133_333, 133_333),
+            (133_332, 133_333),
+            (133_334, 133_333),
+            (134_000, 133_333),
+            // Between frames: keep the time, so the frame before it is shown.
+            (150_000, 150_000),
+        ] {
+            assert_eq!(
+                cache.frame_captured_at(Timestamp(captured)),
+                Timestamp(frame),
+                "captured at {captured}"
+            );
+        }
     }
 }

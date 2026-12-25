@@ -205,6 +205,48 @@ fn imported_video_is_an_asset_indexed_by_frame() {
 }
 
 #[test]
+fn explicit_frame_timestamps_become_the_frame_index() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let clip = tempdir.path().join(format!("{NAME}.mp4"));
+    let db_path = tempdir.path().join("db");
+    let times_path = tempdir.path().join("frame_ts_us.txt");
+    write_clip(&clip);
+    let import = |times: &[i64]| {
+        let lines: String = times.iter().map(|time| format!("{time}\n")).collect();
+        std::fs::write(&times_path, lines).expect("write timestamps");
+        elodin_db::import_video::run_with_timestamps(
+            db_path.clone(),
+            clip.clone(),
+            None,
+            None,
+            None,
+            Some(times_path.clone()),
+            None,
+        )
+    };
+    // Uneven capture times, unlike the clip's own 25 fps.
+    let times: Vec<i64> = (0..FRAMES as i64)
+        .map(|index| 7_000_000 + index * FRAME_US + (index % 3) * 1_500)
+        .collect();
+
+    let err = import(&times[1..]).expect_err("one timestamp short");
+    assert!(err.to_string().contains("expected 30"), "{err}");
+    assert!(!db_path.exists(), "a failed import leaves no database");
+
+    import(&times).expect("import creates the database");
+    let playback_start = elodin_db::utils::resolve_playback_start(&db_path)
+        .expect("resolve_playback_start")
+        .expect("playback start");
+    assert_eq!(playback_start.timestamp(), times[0]);
+    let db = DB::open(db_path).expect("DB::open");
+    let (timestamps, values) = index_rows(&db, NAME);
+    assert_eq!(&timestamps[..FRAMES], times.as_slice());
+    assert_eq!(timestamps[FRAMES], times[FRAMES - 1] + FRAME_US);
+    assert_eq!(values[..2], [0, 1]);
+    assert_eq!(values[FRAMES], -1);
+}
+
+#[test]
 fn fps_reencodes_at_the_requested_rate() {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let clip = tempdir.path().join(format!("{NAME}.mp4"));

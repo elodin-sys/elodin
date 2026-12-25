@@ -99,6 +99,7 @@ pub mod button;
 pub mod colors;
 pub mod command_palette;
 pub mod data_overview;
+pub mod eql_slot;
 pub mod gauges;
 pub mod hierarchy;
 pub mod images;

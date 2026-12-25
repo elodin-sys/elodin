@@ -618,14 +618,15 @@ pub fn setup_pkt_handler(mut packet_handlers: ResMut<PacketHandlers>, mut comman
     packet_handlers.0.push(sys);
 }
 
+/// Panes that sample `TelemetryCache` themselves, at times other than the playhead.
 #[derive(SystemParam)]
-pub struct TelemetryPanelSources<'w, 's> {
+pub struct CachePanes<'w, 's> {
     video_assets: Query<'w, 's, &'static crate::ui::video_asset::VideoAsset>,
     video_overlays: Query<'w, 's, &'static crate::ui::video_overlay::VideoOverlays>,
     telemetry_panels: Query<'w, 's, &'static crate::ui::telemetry_panel::TelemetryPanelData>,
 }
 
-impl TelemetryPanelSources<'_, '_> {
+impl CachePanes<'_, '_> {
     fn collect_component_ids(
         &self,
         eql_ctx: &EqlContext,
@@ -660,7 +661,7 @@ pub fn queue_timestamp_read(
         Query<&Object3DState>,
         Query<&MonitorData>,
     ),
-    telemetry_sources: TelemetryPanelSources,
+    cache_panes: CachePanes,
     eql_ctx: Res<EqlContext>,
     series_store: Res<TelemetryCache>,
     mut sync_state: ResMut<PlotSyncState>,
@@ -688,7 +689,7 @@ pub fn queue_timestamp_read(
             prefetch_ids.insert(ComponentId::new(&monitor.component_name));
         }
     }
-    telemetry_sources.collect_component_ids(&eql_ctx, &mut eql_ids, &mut prefetch_ids);
+    cache_panes.collect_component_ids(&eql_ctx, &mut eql_ids, &mut prefetch_ids);
 
     // Fill the visible window ASAP for enabled plots and video overlays while
     // full begin→end backfill continues in the background.
@@ -1373,7 +1374,7 @@ pub fn update_series_fetch_priority(
         Res<ComponentAdapters>,
         Local<EqlComponentIds>,
     ),
-    telemetry_sources: TelemetryPanelSources,
+    cache_panes: CachePanes,
     (sensor_cameras, headless): (
         Res<SensorCameraConfigs>,
         Option<Res<crate::sensor_camera::HeadlessMode>>,
@@ -1395,7 +1396,7 @@ pub fn update_series_fetch_priority(
         extras.insert(crate::sensor_camera::SIM_TICK_ID);
     }
     extras.extend(inspected.component_ids());
-    telemetry_sources.collect_component_ids(&eql_ctx, &mut eql_ids, &mut extras);
+    cache_panes.collect_component_ids(&eql_ctx, &mut eql_ids, &mut extras);
     let next = build_series_store_allowlist(
         enabled_fetch_component_ids(
             &graph_states,
