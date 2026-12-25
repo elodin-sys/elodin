@@ -292,7 +292,7 @@ mod tests {
     fn font_scales_down_only_when_text_exceeds_card_width() {
         assert_eq!(scale_font_to_width(60.0, 100.0, 8.0, 12.0), 12.0);
         let shrunk = scale_font_to_width(180.0, 100.0, 8.0, 12.0);
-        assert!(shrunk >= 8.0 && shrunk < 12.0);
+        assert!((8.0..12.0).contains(&shrunk));
         assert_eq!(scale_font_to_width(500.0, 100.0, 8.0, 12.0), 8.0);
     }
 }

@@ -1608,9 +1608,14 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
 
         let db_time = state.current_time.0;
         let lat_frame_ts = if asset.is_none() {
-            overlays
-                .as_deref()
-                .and_then(|o| o.resolve_frame_time(&state.telemetry, db_time))
+            overlays.and_then(|o| {
+                o.resolve_frame_time(
+                    &state.entity_map,
+                    &state.component_values,
+                    &state.telemetry,
+                    db_time,
+                )
+            })
         } else {
             None
         };
@@ -1853,7 +1858,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
             .or_else(|| (stream.size != Vec2::ZERO).then_some(stream.size))
             .or_else(|| {
                 overlays
-                    .and_then(|o| o.nominal_size)
+                    .and_then(|o| o.nominal_size())
                     .map(|(w, h)| Vec2::new(w as f32, h as f32))
             });
         let (width, height) = if let Some(frame_size) = frame_size {
@@ -1927,14 +1932,15 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                     Vec2::new(width, height),
                 );
                 let has_video = stream.render_local || cache.has_video_at(current_ts);
-                let has_overlays = overlays.is_some_and(|o| !o.is_empty());
+                let active_overlays = overlays.filter(|o| !o.is_empty());
+                let can_paint_overlays = active_overlays.is_some() && frame_size.is_some();
 
                 // "No video at this time" overlay when there is no raw data
                 // near the current playback position.
                 if !has_video {
                     ui.painter()
                         .rect_filled(max_rect, 0, Color32::BLACK.opacity(0.85));
-                    if !has_overlays {
+                    if !can_paint_overlays {
                         ui.put(
                             egui::Rect::from_center_size(
                                 max_rect.center_top() + egui::vec2(0., 64.0),
@@ -1949,8 +1955,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                     }
                 }
 
-                if let Some(overlays) = overlays.filter(|o| !o.is_empty()) {
-                    let src_size = frame_size.unwrap_or_else(|| Vec2::new(640.0, 512.0));
+                if let (Some(overlays), Some(src_size)) = (active_overlays, frame_size) {
                     // Pin overlays to the actually displayed video frame when the decoder lags;
                     // suppress overlays while an out-of-range seek keyframe is temporarily shown.
                     let overlay_time = if !stream.render_local && has_video {

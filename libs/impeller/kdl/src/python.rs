@@ -418,11 +418,17 @@ fn video_overlay_expr(overlay: &VideoOverlay) -> PyExpr {
                 .kw_opt("label", label.as_deref().map(py_str))
                 .kw_opt("label_eql", label_eql.as_deref().map(py_str))
                 .kw_opt("highlight_eql", highlight_eql.as_deref().map(py_str))
-                .kw_opt("highlight_mask", highlight_mask.map(|m| PyExpr::Atom(m.to_string())))
+                .kw_opt(
+                    "highlight_mask",
+                    highlight_mask.map(|m| PyExpr::Atom(m.to_string())),
+                )
                 .kw_opt("highlight_color", highlight_color.map(py_color))
                 .kw_opt("group", group.as_deref().map(py_str))
                 .kw_opt("filter_eql", filter_eql.as_deref().map(py_str))
-                .kw_opt("max_age_ms", max_age_ms.map(|m| PyExpr::Atom(m.to_string())))
+                .kw_opt(
+                    "max_age_ms",
+                    max_age_ms.map(|m| PyExpr::Atom(m.to_string())),
+                )
         }
         VideoOverlay::Ellipse {
             center,
@@ -445,8 +451,10 @@ fn video_overlay_expr(overlay: &VideoOverlay) -> PyExpr {
             if *dashed {
                 call = call.kw("dashed", py_bool(true));
             }
-            call.kw_opt("label", label.as_deref().map(py_str))
-                .kw_opt("max_age_ms", max_age_ms.map(|m| PyExpr::Atom(m.to_string())))
+            call.kw_opt("label", label.as_deref().map(py_str)).kw_opt(
+                "max_age_ms",
+                max_age_ms.map(|m| PyExpr::Atom(m.to_string())),
+            )
         }
     }
 }
@@ -457,7 +465,10 @@ fn video_stream_expr(stream: &VideoStream, share: Option<f32>) -> PyExpr {
         .kw_opt("name", stream.name.as_deref().map(py_str))
         .kw_opt("width", stream.width.map(|w| PyExpr::Atom(w.to_string())))
         .kw_opt("height", stream.height.map(|h| PyExpr::Atom(h.to_string())))
-        .kw_opt("frame_time_eql", stream.frame_time_eql.as_deref().map(py_str));
+        .kw_opt(
+            "frame_time_eql",
+            stream.frame_time_eql.as_deref().map(py_str),
+        );
     if !stream.overlays.is_empty() {
         call = call.kw(
             "overlays",
@@ -480,19 +491,31 @@ fn telemetry_field_expr(field: &TelemetryField) -> PyExpr {
     call = call
         .kw_opt("scale", field.scale.map(py_f64))
         .kw_opt("offset", field.offset.map(py_f64))
-        .kw_opt("precision", field.precision.map(|p| PyExpr::Atom(p.to_string())))
+        .kw_opt(
+            "precision",
+            field.precision.map(|p| PyExpr::Atom(p.to_string())),
+        )
         .kw_opt("unit", field.unit.as_deref().map(py_str));
     if field.signed {
         call = call.kw("signed", py_bool(true));
     }
     call = call
         .kw_opt("enum_map", field.enum_map.as_deref().map(py_str))
-        .kw_opt("bitmask", field.bitmask.map(|m| PyExpr::Atom(m.to_string())))
+        .kw_opt(
+            "bitmask",
+            field.bitmask.map(|m| PyExpr::Atom(m.to_string())),
+        )
         .kw_opt("filter_eql", field.filter_eql.as_deref().map(py_str))
         .kw_opt("index_eql", field.index_eql.as_deref().map(py_str))
-        .kw_opt("max_age_ms", field.max_age_ms.map(|m| PyExpr::Atom(m.to_string())));
+        .kw_opt(
+            "max_age_ms",
+            field.max_age_ms.map(|m| PyExpr::Atom(m.to_string())),
+        );
     if let Some(cp) = field.cam_params {
-        call = call.kw("cam_params", PyExpr::List(cp.into_iter().map(py_f64).collect()));
+        call = call.kw(
+            "cam_params",
+            PyExpr::List(cp.into_iter().map(py_f64).collect()),
+        );
     }
     call.kw_opt("geoid_undulation_m", field.geoid_undulation_m.map(py_f64))
         .kw_opt("color", field.color.map(py_color))

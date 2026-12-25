@@ -24,7 +24,7 @@ def test_sensor_cameras_carry_target_overlays_and_telemetry_panel():
     assert "active=bdx.ir_target_in_view" in kdl
     assert "overlay_marker bdx.fpv_target_pixel" in kdl
     assert "active=bdx.fpv_target_in_view" in kdl
-    assert 'telemetry_panel name=Readout' in kdl or 'telemetry_panel name="Readout"' in kdl
+    assert "telemetry_panel name=Readout" in kdl or 'telemetry_panel name="Readout"' in kdl
     assert "bdx.target_range" in kdl
 
 

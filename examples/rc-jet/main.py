@@ -25,7 +25,6 @@ from pathlib import Path
 
 import elodin as el
 import jax.numpy as jnp
-import numpy as np
 
 import bdx_model
 from bdx_schematic import build as build_schematic

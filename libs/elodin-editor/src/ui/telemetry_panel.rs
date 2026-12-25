@@ -485,22 +485,28 @@ fn evaluate_field(
     let color = spec.color.map(|c| c.into_color32());
     let max_age_us = spec.max_age_ms.map(|ms| (ms as i64) * 1_000);
     let sample_time = if let Some(flt) = &field.filter {
-        let Some(ts) = flt.latest_positive_timestamp(cache, db_time, max_age_us) else {
+        let Some(ts) =
+            flt.latest_positive_timestamp(entity_map, values, cache, db_time, max_age_us)
+        else {
             return Vec::new();
         };
         ts
     } else {
         db_time
     };
-    let dyn_idx: usize = field
-        .index
-        .as_ref()
-        .and_then(|s| s.resolve_scalar(entity_map, values, cache, db_time, max_age_us))
-        .and_then(|v| {
-            let i = v.round() as i64;
-            (i >= 0).then_some(i as usize)
-        })
-        .unwrap_or(0);
+    let dyn_idx: usize = if let Some(idx_slot) = &field.index {
+        let Some(v) = idx_slot.resolve_scalar(entity_map, values, cache, sample_time, max_age_us)
+        else {
+            return Vec::new();
+        };
+        let rounded = v.round();
+        if rounded < 0.0 || rounded >= (i64::MAX as f64) {
+            return Vec::new();
+        }
+        rounded as usize
+    } else {
+        0
+    };
 
     let row = |label: String, value: String| {
         vec![RenderedRow {
@@ -550,7 +556,7 @@ fn evaluate_field(
             else {
                 return Vec::new();
             };
-            let Some(raw) = vals.get(dyn_idx).or_else(|| vals.first()).copied() else {
+            let Some(raw) = vals.get(dyn_idx).copied() else {
                 return Vec::new();
             };
             if !raw.is_finite() {
@@ -600,12 +606,10 @@ fn evaluate_field(
             else {
                 return Vec::new();
             };
-            let base = if 2 * dyn_idx + 1 < vals.len() {
-                2 * dyn_idx
-            } else {
-                0
+            let Some(base) = dyn_idx.checked_mul(2) else {
+                return Vec::new();
             };
-            if base + 1 >= vals.len() {
+            if base.checked_add(1).is_none_or(|end| end >= vals.len()) {
                 return Vec::new();
             }
             let (u, v) = (vals[base], vals[base + 1]);
@@ -627,12 +631,10 @@ fn evaluate_field(
             else {
                 return Vec::new();
             };
-            let base = if 2 * dyn_idx + 1 < vals.len() {
-                2 * dyn_idx
-            } else {
-                0
+            let Some(base) = dyn_idx.checked_mul(2) else {
+                return Vec::new();
             };
-            if base + 1 >= vals.len() {
+            if base.checked_add(1).is_none_or(|end| end >= vals.len()) {
                 return Vec::new();
             }
             let (w, h) = (vals[base], vals[base + 1]);
@@ -715,11 +717,13 @@ fn evaluate_field(
             if !r.is_finite() || !(6.0e6..=7.0e6).contains(&r) {
                 return Vec::new();
             }
-            let (_, _, hae) = ecef_to_lla_deg(p, &geo_ctx.origin.ellipsoid);
-            let agl = hae - geo_ctx.origin.altitude;
+            let (_, _, alt_ellipsoid) = ecef_to_lla_deg(p, &geo_ctx.origin.ellipsoid);
+            let agl = alt_ellipsoid - geo_ctx.origin.altitude;
             let text = match spec.geoid_undulation_m {
-                Some(u) if u.is_finite() => format!("{hae:.1}/{:.1}/{agl:.1} m", hae - u),
-                _ => format!("{hae:.1}/{agl:.1} m"),
+                Some(u) if u.is_finite() => {
+                    format!("{alt_ellipsoid:.1}/{:.1}/{agl:.1} m", alt_ellipsoid - u)
+                }
+                _ => format!("{alt_ellipsoid:.1}/{agl:.1} m"),
             };
             row(spec.label.clone(), text)
         }
@@ -1246,5 +1250,172 @@ mod tests {
 
         let (tiny_pt, tiny_scroll) = solve_auto_font_size(&[sec], Vec2::new(300.0, 40.0), 6.0);
         assert!(tiny_scroll && (tiny_pt - 7.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn index_eql_uses_filtered_sample_time_and_rejects_invalid_indices() {
+        use std::sync::Arc;
+
+        use bevy::ecs::system::SystemState;
+        use impeller::schema::Schema;
+        use impeller::types::{ComponentId, PrimType};
+
+        let make_comp = |name: &str, len: usize| {
+            Arc::new(eql::Component::new(
+                name.into(),
+                ComponentId::new(name),
+                Schema::new(PrimType::F64, [len]).unwrap(),
+            ))
+        };
+        let f64_val = |vals: &[f64]| {
+            ComponentValue::F64(
+                nox::Array::from_shape_vec(smallvec::smallvec![vals.len()], vals.to_vec()).unwrap(),
+            )
+        };
+
+        let flt_id = ComponentId::new("d.flt");
+        let idx_id = ComponentId::new("d.idx");
+        let sc_id = ComponentId::new("d.sc");
+        let uv_id = ComponentId::new("d.uv");
+        let sz_id = ComponentId::new("d.sz");
+
+        let eql_ctx = EqlContext(eql::Context::from_leaves(
+            [
+                make_comp("d.flt", 1),
+                make_comp("d.idx", 1),
+                make_comp("d.sc", 2),
+                make_comp("d.uv", 4),
+                make_comp("d.sz", 4),
+            ],
+            Timestamp(0),
+            Timestamp(10_000),
+        ));
+        let geo_ctx = GeoContext::default();
+        let mut world = World::new();
+        let entity_map = EntityMap::default();
+        let mut cache = TelemetryCache::default();
+
+        // At t=100: filter is positive, idx=1.
+        cache.insert(flt_id, Timestamp(100), f64_val(&[1.0]));
+        cache.insert(idx_id, Timestamp(100), f64_val(&[1.0]));
+        cache.insert(sc_id, Timestamp(100), f64_val(&[10.0, 20.0]));
+        cache.insert(uv_id, Timestamp(100), f64_val(&[1.0, 2.0, 30.0, 40.0]));
+        cache.insert(sz_id, Timestamp(100), f64_val(&[5.0, 6.0, 70.0, 80.0]));
+
+        // At t=200 (playhead): filter is 0, idx changed to 0 (should NOT be used!).
+        cache.insert(flt_id, Timestamp(200), f64_val(&[0.0]));
+        cache.insert(idx_id, Timestamp(200), f64_val(&[0.0]));
+        cache.insert(sc_id, Timestamp(200), f64_val(&[99.0, 88.0]));
+
+        let mut state: SystemState<Query<&'static ComponentValue>> = SystemState::new(&mut world);
+        let values = state.get(&world).unwrap();
+
+        let build_field =
+            |eql: &str, format: TelemetryFormat, filter: Option<&str>, index: &str| {
+                let spec = TelemetryField {
+                    label: "Val".into(),
+                    eql: eql.into(),
+                    column: 0,
+                    format,
+                    scale: None,
+                    offset: None,
+                    precision: Some(0),
+                    unit: None,
+                    signed: false,
+                    enum_map: None,
+                    bitmask: None,
+                    filter_eql: filter.map(String::from),
+                    index_eql: Some(index.into()),
+                    max_age_ms: None,
+                    cam_params: None,
+                    geoid_undulation_m: None,
+                    color: None,
+                };
+                let mut slot = CompiledSlot::new(spec.eql.clone());
+                slot.compile(&eql_ctx, &geo_ctx);
+                let filter_slot = spec.filter_eql.clone().map(|s| {
+                    let mut cs = CompiledSlot::new(s);
+                    cs.compile(&eql_ctx, &geo_ctx);
+                    cs
+                });
+                let mut index_slot = CompiledSlot::new(index.into());
+                index_slot.compile(&eql_ctx, &geo_ctx);
+                CompiledField {
+                    spec,
+                    slot,
+                    filter: filter_slot,
+                    index: Some(index_slot),
+                    enum_pairs: Vec::new(),
+                }
+            };
+
+        // Filtered fields evaluate index_eql at sample_time=100 (idx=1), not playhead=200 (idx=0).
+        let sc_field = build_field("d.sc", TelemetryFormat::Scalar, Some("d.flt"), "d.idx");
+        let rows = evaluate_field(
+            &sc_field,
+            &entity_map,
+            &values,
+            &cache,
+            Timestamp(200),
+            &geo_ctx,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, "20");
+
+        let uv_field = build_field("d.uv", TelemetryFormat::Uv, Some("d.flt"), "d.idx");
+        let rows = evaluate_field(
+            &uv_field,
+            &entity_map,
+            &values,
+            &cache,
+            Timestamp(200),
+            &geo_ctx,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "Val #1");
+        assert_eq!(rows[0].value, "(30.0, 40.0) px");
+
+        let sz_field = build_field("d.sz", TelemetryFormat::Size2d, Some("d.flt"), "d.idx");
+        let rows = evaluate_field(
+            &sz_field,
+            &entity_map,
+            &values,
+            &cache,
+            Timestamp(200),
+            &geo_ctx,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, "70.0 × 80.0 px");
+
+        // Negative, out-of-range, and missing indices must hide the field rather than show slot 0.
+        for bad_ts_idx in [(Timestamp(300), -1.0), (Timestamp(400), 5.0)] {
+            cache.insert(idx_id, bad_ts_idx.0, f64_val(&[bad_ts_idx.1]));
+            for (eql, fmt) in [
+                ("d.sc", TelemetryFormat::Scalar),
+                ("d.uv", TelemetryFormat::Uv),
+                ("d.sz", TelemetryFormat::Size2d),
+            ] {
+                let f = build_field(eql, fmt, None, "d.idx");
+                assert!(
+                    evaluate_field(&f, &entity_map, &values, &cache, bad_ts_idx.0, &geo_ctx)
+                        .is_empty(),
+                    "format={fmt:?} idx={}",
+                    bad_ts_idx.1
+                );
+            }
+        }
+        // Missing index sample at t=50 (before first sample at t=100).
+        let sc_unfiltered = build_field("d.sc", TelemetryFormat::Scalar, None, "d.idx");
+        assert!(
+            evaluate_field(
+                &sc_unfiltered,
+                &entity_map,
+                &values,
+                &cache,
+                Timestamp(50),
+                &geo_ctx
+            )
+            .is_empty()
+        );
     }
 }

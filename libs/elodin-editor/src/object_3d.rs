@@ -366,6 +366,25 @@ impl CompiledExpr {
         self.execute_sampled(entity_map, values, None)
     }
 
+    /// Executes the compiled expression, reading component samples from `cache` at or before `time`.
+    pub fn execute_at<'a, 'b>(
+        &'a self,
+        entity_map: &'a EntityMap,
+        values: &'a Query<'b, 'b, &'static ComponentValue>,
+        cache: &'a TelemetryCache,
+        time: impeller::types::Timestamp,
+    ) -> Result<ComponentValue, ComponentError> {
+        self.execute_sampled(
+            entity_map,
+            values,
+            Some(JointSample {
+                cache,
+                time,
+                interpolation: JointInterpolation::Step,
+            }),
+        )
+    }
+
     fn execute_sampled<'a, 'b>(
         &'a self,
         entity_map: &'a EntityMap,

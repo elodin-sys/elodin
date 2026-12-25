@@ -457,15 +457,11 @@ impl SchematicParam<'_, '_> {
                     Pane::VideoStream(video_pane) => {
                         let (video_stream, overlays) =
                             self.video_streams.get(video_pane.entity).ok()?;
-                        let (width, height) = overlays
-                            .and_then(|o| o.nominal_size)
-                            .map(|(w, h)| (Some(w), Some(h)))
-                            .unwrap_or((None, None));
                         Some(Panel::VideoStream(WktVideoStream {
                             msg_name: video_stream.msg_name.clone(),
                             name: pane_name,
-                            width,
-                            height,
+                            width: overlays.and_then(|o| o.width),
+                            height: overlays.and_then(|o| o.height),
                             frame_time_eql: overlays.and_then(|o| o.frame_time_eql.clone()),
                             overlays: overlays.map(|o| o.specs.clone()).unwrap_or_default(),
                         }))

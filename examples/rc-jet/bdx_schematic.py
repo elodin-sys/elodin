@@ -34,7 +34,9 @@ def build() -> ui.Schematic:
                                 ui.telemetry_field("NOW", "$now", precision=2, unit="s"),
                                 ui.telemetry_field("TAS", "bdx.airspeed", precision=1, unit="m/s"),
                                 ui.telemetry_field("Mach", "bdx.mach", precision=2),
-                                ui.telemetry_field("Alt", "bdx.geodetic.alt_m", precision=1, unit="m"),
+                                ui.telemetry_field(
+                                    "Alt", "bdx.geodetic.alt_m", precision=1, unit="m"
+                                ),
                                 ui.telemetry_field(
                                     "Range",
                                     "bdx.target_range",

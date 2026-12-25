@@ -87,7 +87,9 @@ def default_target_pos_ecef(scenario) -> np.ndarray:
     basis = np.asarray(enu_basis(lat, lon))
     heading = math.radians(scenario.heading_deg)
     forward = math.sin(heading) * basis[0] + math.cos(heading) * basis[1]
-    return np.asarray(scenario.initial.pos_ecef, dtype=np.float64) + 350.0 * forward + 5.0 * basis[2]
+    return (
+        np.asarray(scenario.initial.pos_ecef, dtype=np.float64) + 350.0 * forward + 5.0 * basis[2]
+    )
 
 
 def _project_flu_to_pixel(

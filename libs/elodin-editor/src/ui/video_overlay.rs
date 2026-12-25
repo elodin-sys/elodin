@@ -138,7 +138,11 @@ impl CompiledSlot {
             )?;
             return Some(out);
         }
-        let val = self.compiled.as_ref()?.execute(entity_map, values).ok()?;
+        let val = self
+            .compiled
+            .as_ref()?
+            .execute_at(entity_map, values, cache, db_time)
+            .ok()?;
         let mut out = Vec::new();
         push_component_f64s(&val, &mut out)?;
         Some(out)
@@ -186,34 +190,84 @@ impl CompiledSlot {
 
     pub(crate) fn latest_positive_timestamp(
         &self,
+        entity_map: &EntityMap,
+        values: &Query<&'static ComponentValue>,
         cache: &TelemetryCache,
         db_time: Timestamp,
         max_age_us: Option<i64>,
     ) -> Option<Timestamp> {
-        if !self.ready {
+        if !self.ready || self.eql.trim().is_empty() {
             return None;
         }
-        let id = self.direct_ids.first()?;
-        let series = cache.series(id)?;
         let min_ts = max_age_us.map(|limit| Timestamp(db_time.0.saturating_sub(limit)));
-        let mut vals = Vec::with_capacity(1);
-        for (&ts, val) in series.range(..=db_time).rev() {
+        if self.direct_ids.len() == 1 {
+            let id = &self.direct_ids[0];
+            let series = cache.series(id)?;
+            let mut vals = Vec::with_capacity(1);
+            for (&ts, val) in series.range(..=db_time).rev() {
+                if let Some(lo) = min_ts
+                    && ts < lo
+                {
+                    return None;
+                }
+                vals.clear();
+                if push_component_f64s(val, &mut vals).is_some()
+                    && !vals.is_empty()
+                    && vals.iter().all(|v| v.is_finite() && *v > 0.0)
+                {
+                    return Some(ts);
+                }
+            }
+            return None;
+        }
+
+        let mut unique_ids = Vec::with_capacity(self.all_ids.len());
+        for &id in &self.all_ids {
+            if !unique_ids.contains(&id) {
+                unique_ids.push(id);
+            }
+        }
+        let mut iters: Vec<_> = unique_ids
+            .iter()
+            .filter_map(|id| {
+                cache
+                    .series(id)
+                    .map(|s| s.range(..=db_time).rev().peekable())
+            })
+            .collect();
+        if iters.is_empty() {
+            if !unique_ids.is_empty() {
+                return None;
+            }
+            let vals = self.resolve_f64s(entity_map, values, cache, db_time, max_age_us)?;
+            return (!vals.is_empty() && vals.iter().all(|v| v.is_finite() && *v > 0.0))
+                .then_some(db_time);
+        }
+
+        loop {
+            let next_ts = iters
+                .iter_mut()
+                .filter_map(|it| it.peek().map(|&(&ts, _)| ts))
+                .max()?;
             if let Some(lo) = min_ts
-                && ts < lo
+                && next_ts < lo
             {
                 return None;
             }
-            vals.clear();
-            if push_component_f64s(val, &mut vals).is_some()
-                && vals
-                    .first()
-                    .copied()
-                    .is_some_and(|v| v.is_finite() && v > 0.0)
+            for it in &mut iters {
+                if it.peek().is_some_and(|&(&ts, _)| ts == next_ts) {
+                    it.next();
+                }
+            }
+            let remaining_age =
+                max_age_us.map(|limit| limit.saturating_sub(db_time.0.saturating_sub(next_ts.0)));
+            if let Some(vals) = self.resolve_f64s(entity_map, values, cache, next_ts, remaining_age)
+                && !vals.is_empty()
+                && vals.iter().all(|v| v.is_finite() && *v > 0.0)
             {
-                return Some(ts);
+                return Some(next_ts);
             }
         }
-        None
     }
 }
 
@@ -356,26 +410,31 @@ fn collect_ids(expr: &eql::Expr, out: &mut Vec<ComponentId>) {
     }
 }
 
+struct CompiledMarker {
+    pos: CompiledSlot,
+    active: Option<CompiledSlot>,
+    size: Option<CompiledSlot>,
+    label_eql: Option<CompiledSlot>,
+    highlight_eql: Option<CompiledSlot>,
+    filter: Option<CompiledSlot>,
+}
+
+struct CompiledEllipse {
+    center: CompiledSlot,
+    covariance: CompiledSlot,
+    active: Option<CompiledSlot>,
+}
+
 enum CompiledOverlay {
-    Marker {
-        pos: CompiledSlot,
-        active: Option<CompiledSlot>,
-        size: Option<CompiledSlot>,
-        label_eql: Option<CompiledSlot>,
-        highlight_eql: Option<CompiledSlot>,
-        filter: Option<CompiledSlot>,
-    },
-    Ellipse {
-        center: CompiledSlot,
-        covariance: CompiledSlot,
-        active: Option<CompiledSlot>,
-    },
+    Marker(Box<CompiledMarker>),
+    Ellipse(Box<CompiledEllipse>),
 }
 
 #[derive(Component, Default)]
 pub struct VideoOverlays {
     pub specs: Vec<VideoOverlay>,
-    pub nominal_size: Option<(u32, u32)>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
     pub frame_time_eql: Option<String>,
     frame_time: Option<CompiledSlot>,
     compiled: Vec<CompiledOverlay>,
@@ -399,37 +458,41 @@ impl VideoOverlays {
                     highlight_eql,
                     filter_eql,
                     ..
-                } => CompiledOverlay::Marker {
+                } => CompiledOverlay::Marker(Box::new(CompiledMarker {
                     pos: CompiledSlot::new(pos.clone()),
                     active: active.clone().map(CompiledSlot::new),
                     size: size.clone().map(CompiledSlot::new),
                     label_eql: label_eql.clone().map(CompiledSlot::new),
                     highlight_eql: highlight_eql.clone().map(CompiledSlot::new),
                     filter: filter_eql.clone().map(CompiledSlot::new),
-                },
+                })),
                 VideoOverlay::Ellipse {
                     center,
                     covariance,
                     active,
                     ..
-                } => CompiledOverlay::Ellipse {
+                } => CompiledOverlay::Ellipse(Box::new(CompiledEllipse {
                     center: CompiledSlot::new(center.clone()),
                     covariance: CompiledSlot::new(covariance.clone()),
                     active: active.clone().map(CompiledSlot::new),
-                },
+                })),
             })
             .collect();
-        let nominal_size = match (width, height) {
-            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
-            _ => None,
-        };
         let frame_time = frame_time_eql.clone().map(CompiledSlot::new);
         Self {
             specs,
-            nominal_size,
+            width,
+            height,
             frame_time_eql,
             frame_time,
             compiled,
+        }
+    }
+
+    pub fn nominal_size(&self) -> Option<(u32, u32)> {
+        match (self.width, self.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+            _ => None,
         }
     }
 
@@ -440,23 +503,40 @@ impl VideoOverlays {
     /// Resolve optional physical capture timestamp in microseconds for raw sensor cameras.
     pub fn resolve_frame_time(
         &self,
+        entity_map: &EntityMap,
+        values: &Query<&'static ComponentValue>,
         cache: &TelemetryCache,
         db_time: Timestamp,
     ) -> Option<Timestamp> {
         let slot = self.frame_time.as_ref()?;
-        if !slot.ready || slot.direct_ids.is_empty() {
+        if !slot.ready {
             return None;
         }
         const MAX_AGE_US: i64 = 150_000;
-        let mut ns_vals = Vec::with_capacity(slot.direct_ids.len());
-        for id in &slot.direct_ids {
-            let (sample_ts, val) = cache.sample_at_or_before(id, db_time)?;
-            let age = db_time.0.saturating_sub(sample_ts.0);
-            if !(0..=MAX_AGE_US).contains(&age) {
-                return None;
+        let ns_vals = if !slot.direct_ids.is_empty() {
+            let mut out = Vec::with_capacity(slot.direct_ids.len());
+            for id in &slot.direct_ids {
+                let (sample_ts, val) = cache.sample_at_or_before(id, db_time)?;
+                let age = db_time.0.saturating_sub(sample_ts.0);
+                if !(0..=MAX_AGE_US).contains(&age) {
+                    return None;
+                }
+                push_component_i128s(val, &mut out)?;
             }
-            ns_vals.push(component_scalar_i128(val)?);
-        }
+            out
+        } else if let Some(expr) = &slot.cached_expr {
+            let mut exact = Vec::new();
+            if eval_cached_i128(expr, cache, db_time, MAX_AGE_US, &mut exact).is_some() {
+                exact
+            } else {
+                let vals =
+                    slot.resolve_f64s(entity_map, values, cache, db_time, Some(MAX_AGE_US))?;
+                f64s_to_i128s(&vals)?
+            }
+        } else {
+            let vals = slot.resolve_f64s(entity_map, values, cache, db_time, Some(MAX_AGE_US))?;
+            f64s_to_i128s(&vals)?
+        };
         let cap_ns = match ns_vals.as_slice() {
             [ent, lat] if *ent > *lat && *ent > 0 => ent - lat,
             [cap] if *cap > 0 => *cap,
@@ -509,26 +589,98 @@ impl VideoOverlays {
     }
 }
 
-fn component_scalar_i128(value: &ComponentValue) -> Option<i128> {
+fn f64s_to_i128s(vals: &[f64]) -> Option<Vec<i128>> {
+    let mut out = Vec::with_capacity(vals.len());
+    for &v in vals {
+        if !v.is_finite() || v.abs() > 1e25 {
+            return None;
+        }
+        out.push(v.round() as i128);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn push_component_i128s(value: &ComponentValue, out: &mut Vec<i128>) -> Option<()> {
+    let start = out.len();
     match value {
-        ComponentValue::U64(a) => a.buf.as_buf().first().map(|&v| i128::from(v)),
-        ComponentValue::I64(a) => a.buf.as_buf().first().map(|&v| i128::from(v)),
-        ComponentValue::U32(a) => a.buf.as_buf().first().map(|&v| i128::from(v)),
-        ComponentValue::I32(a) => a.buf.as_buf().first().map(|&v| i128::from(v)),
-        ComponentValue::F64(a) => a
-            .buf
-            .as_buf()
-            .first()
-            .copied()
-            .filter(|v| v.is_finite())
-            .map(|v| v.round() as i128),
-        ComponentValue::F32(a) => a
-            .buf
-            .as_buf()
-            .first()
-            .copied()
-            .filter(|v| v.is_finite())
-            .map(|v| v.round() as i128),
+        ComponentValue::U64(a) => out.extend(a.buf.as_buf().iter().map(|&v| i128::from(v))),
+        ComponentValue::I64(a) => out.extend(a.buf.as_buf().iter().map(|&v| i128::from(v))),
+        ComponentValue::U32(a) => out.extend(a.buf.as_buf().iter().map(|&v| i128::from(v))),
+        ComponentValue::I32(a) => out.extend(a.buf.as_buf().iter().map(|&v| i128::from(v))),
+        ComponentValue::U16(a) => out.extend(a.buf.as_buf().iter().map(|&v| i128::from(v))),
+        ComponentValue::I16(a) => out.extend(a.buf.as_buf().iter().map(|&v| i128::from(v))),
+        ComponentValue::U8(a) => out.extend(a.buf.as_buf().iter().map(|&v| i128::from(v))),
+        ComponentValue::I8(a) => out.extend(a.buf.as_buf().iter().map(|&v| i128::from(v))),
+        ComponentValue::F64(a) => {
+            for &v in a.buf.as_buf() {
+                if !v.is_finite() || v.abs() > 1e25 {
+                    return None;
+                }
+                out.push(v.round() as i128);
+            }
+        }
+        ComponentValue::F32(a) => {
+            for &v in a.buf.as_buf() {
+                if !v.is_finite() || v.abs() > 1e25 {
+                    return None;
+                }
+                out.push(v.round() as i128);
+            }
+        }
+        ComponentValue::Bool(_) => return None,
+    }
+    (out.len() > start).then_some(())
+}
+
+fn eval_cached_i128(
+    expr: &eql::Expr,
+    cache: &TelemetryCache,
+    db_time: Timestamp,
+    max_age_us: i64,
+    out: &mut Vec<i128>,
+) -> Option<()> {
+    match expr {
+        eql::Expr::ComponentPart(part) => {
+            let (sample_ts, val) = cache.sample_at_or_before(&part.id, db_time)?;
+            let age = db_time.0.saturating_sub(sample_ts.0);
+            if !(0..=max_age_us).contains(&age) {
+                return None;
+            }
+            push_component_i128s(val, out)
+        }
+        eql::Expr::ArrayAccess(inner, idx) => {
+            let mut tmp = Vec::new();
+            eval_cached_i128(inner, cache, db_time, max_age_us, &mut tmp)?;
+            out.push(*tmp.get(*idx)?);
+            Some(())
+        }
+        eql::Expr::Tuple(items) => {
+            for item in items {
+                eval_cached_i128(item, cache, db_time, max_age_us, out)?;
+            }
+            Some(())
+        }
+        eql::Expr::BinaryOp(l, r, op @ (eql::BinaryOp::Add | eql::BinaryOp::Sub)) => {
+            let mut lv = Vec::new();
+            let mut rv = Vec::new();
+            eval_cached_i128(l, cache, db_time, max_age_us, &mut lv)?;
+            eval_cached_i128(r, cache, db_time, max_age_us, &mut rv)?;
+            if lv.is_empty() || rv.is_empty() {
+                return None;
+            }
+            let n = lv.len().max(rv.len());
+            for i in 0..n {
+                let a = lv[i.min(lv.len() - 1)];
+                let b = rv[i.min(rv.len() - 1)];
+                let v = match op {
+                    eql::BinaryOp::Add => a.checked_add(b)?,
+                    eql::BinaryOp::Sub => a.checked_sub(b)?,
+                    _ => unreachable!(),
+                };
+                out.push(v);
+            }
+            Some(())
+        }
         _ => None,
     }
 }
@@ -544,14 +696,15 @@ pub fn compile_video_overlays(
         }
         for item in &mut vo.compiled {
             match item {
-                CompiledOverlay::Marker {
-                    pos,
-                    active,
-                    size,
-                    label_eql,
-                    highlight_eql,
-                    filter,
-                } => {
+                CompiledOverlay::Marker(marker) => {
+                    let CompiledMarker {
+                        pos,
+                        active,
+                        size,
+                        label_eql,
+                        highlight_eql,
+                        filter,
+                    } = marker.as_mut();
                     pos.compile(&eql_ctx, &geo_ctx);
                     if let Some(s) = active {
                         s.compile(&eql_ctx, &geo_ctx);
@@ -569,11 +722,12 @@ pub fn compile_video_overlays(
                         s.compile(&eql_ctx, &geo_ctx);
                     }
                 }
-                CompiledOverlay::Ellipse {
-                    center,
-                    covariance,
-                    active,
-                } => {
+                CompiledOverlay::Ellipse(ellipse) => {
+                    let CompiledEllipse {
+                        center,
+                        covariance,
+                        active,
+                    } = ellipse.as_mut();
                     center.compile(&eql_ctx, &geo_ctx);
                     covariance.compile(&eql_ctx, &geo_ctx);
                     if let Some(s) = active {
@@ -653,15 +807,16 @@ pub fn paint_video_overlays(
                 max_age_ms,
                 ..
             },
-            CompiledOverlay::Ellipse {
-                center,
-                covariance,
-                active,
-            },
+            CompiledOverlay::Ellipse(ellipse),
         ) = (spec, comp)
         else {
             continue;
         };
+        let CompiledEllipse {
+            center,
+            covariance,
+            active,
+        } = ellipse.as_ref();
         let max_age_us = max_age_ms.map(|ms| (ms as i64) * 1_000);
         if let Some(act) = active {
             let Some(v) = act.resolve_scalar(entity_map, values, cache, db_time, max_age_us) else {
@@ -760,21 +915,24 @@ pub fn paint_video_overlays(
                     max_age_ms,
                     ..
                 },
-                CompiledOverlay::Marker {
-                    pos,
-                    active,
-                    size,
-                    label_eql,
-                    highlight_eql,
-                    filter,
-                },
+                CompiledOverlay::Marker(marker),
             ) = (spec, comp)
             else {
                 continue;
             };
+            let CompiledMarker {
+                pos,
+                active,
+                size,
+                label_eql,
+                highlight_eql,
+                filter,
+            } = marker.as_ref();
             let max_age_us = max_age_ms.map(|ms| (ms as i64) * 1_000);
             let sample_time = if let Some(flt) = filter {
-                let Some(ts) = flt.latest_positive_timestamp(cache, db_time, max_age_us) else {
+                let Some(ts) =
+                    flt.latest_positive_timestamp(entity_map, values, cache, db_time, max_age_us)
+                else {
                     continue;
                 };
                 ts
@@ -1041,5 +1199,232 @@ pub fn paint_video_overlays(
                 x += w + gap;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use bevy::ecs::system::SystemState;
+    use impeller::schema::Schema;
+    use impeller::types::PrimType;
+
+    use super::*;
+
+    fn test_component(name: &str, ty: PrimType, shape: &[usize]) -> Arc<eql::Component> {
+        Arc::new(eql::Component::new(
+            name.into(),
+            ComponentId::new(name),
+            Schema::new(ty, shape).unwrap(),
+        ))
+    }
+
+    fn u64_vec(vals: &[u64]) -> ComponentValue {
+        ComponentValue::U64(
+            nox::Array::from_shape_vec(smallvec::smallvec![vals.len()], vals.to_vec()).unwrap(),
+        )
+    }
+
+    fn f64_vec(vals: &[f64]) -> ComponentValue {
+        ComponentValue::F64(
+            nox::Array::from_shape_vec(smallvec::smallvec![vals.len()], vals.to_vec()).unwrap(),
+        )
+    }
+
+    fn f32_vec(vals: &[f32]) -> ComponentValue {
+        ComponentValue::F32(
+            nox::Array::from_shape_vec(smallvec::smallvec![vals.len()], vals.to_vec()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn compiled_slot_formula_samples_at_requested_time() {
+        let pixels_id = ComponentId::new("d.pixels");
+        let eql_ctx = EqlContext(eql::Context::from_leaves(
+            [test_component("d.pixels", PrimType::F32, &[2])],
+            Timestamp(0),
+            Timestamp(10_000),
+        ));
+        let geo_ctx = GeoContext::default();
+
+        let mut world = World::new();
+        // ECS holds the newer playhead value (900, 900).
+        let ent = world.spawn(f32_vec(&[900.0, 900.0])).id();
+        let entity_map = EntityMap(HashMap::from([(pixels_id, ent)]));
+
+        let mut cache = TelemetryCache::default();
+        cache.insert(pixels_id, Timestamp(1_000), f32_vec(&[100.0, 200.0]));
+        cache.insert(pixels_id, Timestamp(5_000), f32_vec(&[900.0, 900.0]));
+
+        let mut slot = CompiledSlot::new("d.pixels.cast(f64)".into());
+        slot.compile(&eql_ctx, &geo_ctx);
+        assert!(slot.ready);
+        assert!(slot.compiled.is_some());
+
+        let mut state: SystemState<Query<&'static ComponentValue>> = SystemState::new(&mut world);
+        let values = state.get(&world).unwrap();
+
+        let at_1000 = slot
+            .resolve_f64s(&entity_map, &values, &cache, Timestamp(1_000), None)
+            .expect("samples cached value at db_time");
+        assert_eq!(at_1000, vec![100.0, 200.0]);
+    }
+
+    #[test]
+    fn latest_positive_timestamp_handles_indexed_arithmetic_tuple_and_formula() {
+        let valid_id = ComponentId::new("d.valid");
+        let score_id = ComponentId::new("d.score");
+        let a_id = ComponentId::new("d.a");
+        let b_id = ComponentId::new("d.b");
+        let eql_ctx = EqlContext(eql::Context::from_leaves(
+            [
+                test_component("d.valid", PrimType::F64, &[2]),
+                test_component("d.score", PrimType::F64, &[1]),
+                test_component("d.a", PrimType::F64, &[1]),
+                test_component("d.b", PrimType::F64, &[1]),
+            ],
+            Timestamp(0),
+            Timestamp(10_000),
+        ));
+        let geo_ctx = GeoContext::default();
+        let mut world = World::new();
+        let entity_map = EntityMap::default();
+
+        let mut cache = TelemetryCache::default();
+        cache.insert(valid_id, Timestamp(100), f64_vec(&[0.0, 1.0]));
+        cache.insert(valid_id, Timestamp(200), f64_vec(&[1.0, 0.0]));
+
+        cache.insert(score_id, Timestamp(100), f64_vec(&[0.8]));
+        cache.insert(score_id, Timestamp(200), f64_vec(&[0.2]));
+
+        cache.insert(a_id, Timestamp(100), f64_vec(&[1.0]));
+        cache.insert(b_id, Timestamp(100), f64_vec(&[1.0]));
+        cache.insert(a_id, Timestamp(200), f64_vec(&[1.0]));
+        cache.insert(b_id, Timestamp(200), f64_vec(&[0.0]));
+
+        let mut state: SystemState<Query<&'static ComponentValue>> = SystemState::new(&mut world);
+        let values = state.get(&world).unwrap();
+
+        // Indexed filter d.valid[1]: positive at 100, zero at 200.
+        let mut idx_slot = CompiledSlot::new("d.valid[1]".into());
+        idx_slot.compile(&eql_ctx, &geo_ctx);
+        assert_eq!(
+            idx_slot.latest_positive_timestamp(&entity_map, &values, &cache, Timestamp(250), None),
+            Some(Timestamp(100))
+        );
+
+        // Arithmetic filter d.score - 0.5: positive at 100 (0.3), negative at 200 (-0.3).
+        let mut arith_slot = CompiledSlot::new("d.score - 0.5".into());
+        arith_slot.compile(&eql_ctx, &geo_ctx);
+        assert_eq!(
+            arith_slot.latest_positive_timestamp(
+                &entity_map,
+                &values,
+                &cache,
+                Timestamp(250),
+                None
+            ),
+            Some(Timestamp(100))
+        );
+        // Respects max_age_us window.
+        assert_eq!(
+            arith_slot.latest_positive_timestamp(
+                &entity_map,
+                &values,
+                &cache,
+                Timestamp(250),
+                Some(100)
+            ),
+            None
+        );
+
+        // Tuple filter (d.a, d.b): both positive only at 100 (at 200, b is 0).
+        let mut tuple_slot = CompiledSlot::new("(d.a, d.b)".into());
+        tuple_slot.compile(&eql_ctx, &geo_ctx);
+        assert_eq!(
+            tuple_slot.latest_positive_timestamp(
+                &entity_map,
+                &values,
+                &cache,
+                Timestamp(250),
+                None
+            ),
+            Some(Timestamp(100))
+        );
+
+        // Compiled formula filter: cast(f64) with arithmetic.
+        let mut cast_slot = CompiledSlot::new("d.score.cast(f64) - 0.5".into());
+        cast_slot.compile(&eql_ctx, &geo_ctx);
+        assert_eq!(
+            cast_slot.latest_positive_timestamp(&entity_map, &values, &cache, Timestamp(250), None),
+            Some(Timestamp(100))
+        );
+    }
+
+    #[test]
+    fn resolve_frame_time_handles_two_element_component_and_expressions() {
+        let timing_id = ComponentId::new("cam.timing");
+        let ent_id = ComponentId::new("cam.ent");
+        let lat_id = ComponentId::new("cam.lat");
+        let cap_id = ComponentId::new("cam.cap");
+        let eql_ctx = EqlContext(eql::Context::from_leaves(
+            [
+                test_component("cam.timing", PrimType::U64, &[2]),
+                test_component("cam.ent", PrimType::U64, &[1]),
+                test_component("cam.lat", PrimType::U64, &[1]),
+                test_component("cam.cap", PrimType::F64, &[1]),
+            ],
+            Timestamp(0),
+            Timestamp(2_000_000_000_000_000),
+        ));
+        let geo_ctx = GeoContext::default();
+        let mut world = World::new();
+        let entity_map = EntityMap::default();
+
+        // Realistic epoch timestamps in nanoseconds (~2026) to verify exact integer math.
+        let db_time = Timestamp(1_798_166_400_123_456);
+        let ent_ns: u64 = 1_798_166_400_123_456_000;
+        let lat_ns: u64 = 33_000_000;
+        let expected_us = Timestamp(1_798_166_400_090_456);
+
+        let mut cache = TelemetryCache::default();
+        cache.insert(timing_id, db_time, u64_vec(&[ent_ns, lat_ns]));
+        cache.insert(ent_id, db_time, u64_vec(&[ent_ns]));
+        cache.insert(lat_id, db_time, u64_vec(&[lat_ns]));
+        cache.insert(cap_id, db_time, f64_vec(&[5_000_000_000.0]));
+
+        let mut state: SystemState<Query<&'static ComponentValue>> = SystemState::new(&mut world);
+        let values = state.get(&world).unwrap();
+
+        for (expr, expected) in [
+            ("cam.timing", expected_us),
+            ("(cam.ent, cam.lat)", expected_us),
+            ("(cam.timing[0], cam.timing[1])", expected_us),
+            ("cam.ent - cam.lat", expected_us),
+            ("cam.cap.cast(f64)", Timestamp(5_000_000)),
+        ] {
+            let mut vo = VideoOverlays::new(vec![], None, None, Some(expr.into()));
+            vo.frame_time.as_mut().unwrap().compile(&eql_ctx, &geo_ctx);
+            assert_eq!(
+                vo.resolve_frame_time(&entity_map, &values, &cache, db_time),
+                Some(expected),
+                "frame_time_eql={expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn video_overlays_preserves_partial_dimensions() {
+        let partial = VideoOverlays::new(vec![], Some(640), None, None);
+        assert_eq!(partial.width, Some(640));
+        assert_eq!(partial.height, None);
+        assert_eq!(partial.nominal_size(), None);
+
+        let full = VideoOverlays::new(vec![], Some(640), Some(480), None);
+        assert_eq!(full.width, Some(640));
+        assert_eq!(full.height, Some(480));
+        assert_eq!(full.nominal_size(), Some((640, 480)));
     }
 }
