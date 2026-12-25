@@ -33,6 +33,9 @@ class GuidancePhase(enum.IntEnum):
 
 
 GUIDANCE_PHASE_NAMES = MappingProxyType({phase.value: phase.name for phase in GuidancePhase})
+# Vision ACQUIRE would enter SEARCH after this long without TRACKING. Until
+# Package K adds SEARCH, that timeout is a FAULT.
+VISION_TRACK_WAIT_S = 3.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,8 +329,9 @@ class MissionController:
     race retargets only on the referee's ordered pass events.
     """
 
-    def __init__(self, config: TruthGuidanceConfig | None = None):
+    def __init__(self, config: TruthGuidanceConfig | None = None, *, vision: bool = False):
         self.config = config or TruthGuidanceConfig()
+        self._vision = bool(vision)
         self.phase = GuidancePhase.ARM
         self.phase_started_at: float | None = None
         self.failure_reason: str | None = None
@@ -347,9 +351,17 @@ class MissionController:
         self._race_gate_count: int | None = None
         self._pad_settle_since: float | None = None
         self._pad_altitude: float | None = None
+        self._arm_sequence_interrupted = False
         self._descent_started_at: float | None = None
         self._descent_start_altitude: float | None = None
         self._disarmed = False
+        self._untracked_since: float | None = None
+
+    @property
+    def on_pad(self) -> bool:
+        """True until the first arm request. The navigator does not infer this."""
+
+        return not self._arm_requested
 
     @property
     def phase_code(self) -> int:
@@ -415,6 +427,10 @@ class MissionController:
         if self.phase_started_at is None:
             self.phase_started_at = sim_time
         if self._gate is None:
+            if self._vision and (gate is None or gate.track is not TrackState.TRACKING):
+                if self.phase is GuidancePhase.ARM and not self._arm_requested:
+                    self._observe_pad(sim_time, nav)
+                return SemanticControl.safe()
             if gate is None:
                 self._enter_fault("missing_gate", sim_time)
                 return self._fault_control(nav)
@@ -422,6 +438,40 @@ class MissionController:
             self._target = self._standoff_target(self._gate, self.config.standoff_distance_m)
             self._launch_position = nav.position
             self._target_altitude = self._gate.center[2]
+            if self._vision:
+                # Arm timing starts when a track exists, not during the wait.
+                self.phase_started_at = sim_time
+
+        if self._vision and self._gate is not None:
+            if gate is None and self.phase is GuidancePhase.ARM:
+                # The pad track can reset around the boot grace. Stay disarmed
+                # and wait until the gate is TRACKING again.
+                self._gate = None
+                self._target = None
+                self._previous_gate_local_x = None
+                self._arm_requested = False
+                self._arm_requested_at = None
+                self._arm_sequence_interrupted = True
+                self._observe_pad(sim_time, nav)
+                return SemanticControl.safe()
+            if gate is None or gate.track is TrackState.LOST:
+                self._enter_fault("lost_track", sim_time)
+                return self._fault_control(nav)
+            if self.phase is GuidancePhase.ARM and gate.track is not TrackState.TRACKING:
+                # A coast is not a lost track, but it is not enough to arm.
+                self._arm_requested = False
+                self._arm_requested_at = None
+                self._arm_sequence_interrupted = True
+                self._observe_pad(sim_time, nav)
+                return SemanticControl.safe()
+            if gate.index == self._gate.index:
+                self._gate = gate
+                self._target = self._standoff_target(self._gate, self.config.standoff_distance_m)
+                self._target_altitude = self._gate.center[2]
+            if self.phase is GuidancePhase.ARM and self._arm_sequence_interrupted:
+                # Restart the arming timeout after a tracking interruption.
+                self.phase_started_at = sim_time
+                self._arm_sequence_interrupted = False
 
         if self.config.profile == "race":
             self._race_progress(sim_time, gate, last_gate_passed, next_gate_index, gate_count)
@@ -437,14 +487,14 @@ class MissionController:
             return self._fault_control(nav)
 
         if self.phase is GuidancePhase.ARM:
-            if self.config.profile == "race" and not self._arm_requested:
+            if (self.config.profile == "race" or self._vision) and not self._arm_requested:
                 # Initialization is on the pad, but the spawn begins above it.
                 # Only settled, accepted pre-arm navigation supplies its height;
                 # freeze the reference before requesting any powered flight.
                 self._observe_pad(sim_time, nav)
             if sim_time < self.config.boot_grace_s:
                 return SemanticControl.safe()
-            if self.config.profile == "race" and self._pad_altitude is None:
+            if (self.config.profile == "race" or self._vision) and self._pad_altitude is None:
                 if sim_time - self.phase_started_at >= self.config.arm_timeout_s:
                     self._enter_fault("unsettled_pad", sim_time)
                 return SemanticControl.safe()
@@ -455,7 +505,9 @@ class MissionController:
             # command/lockstep/motor evidence belongs only to the host grader.
             if sim_time - self._arm_requested_at + 1.0e-12 >= self.config.arm_settle_s:
                 self._transition(GuidancePhase.TAKEOFF, sim_time)
-            elif sim_time - (self.phase_started_at or 0.0) >= self.config.arm_timeout_s:
+            elif sim_time - (self.phase_started_at or 0.0) >= self.config.arm_timeout_s and (
+                not self._vision or self._arm_requested
+            ):
                 self._arm_requested = False
                 self._enter_fault("arm_timeout", sim_time)
                 return self._fault_control(nav)
@@ -520,6 +572,21 @@ class MissionController:
                 )
 
         if self.phase is GuidancePhase.ACQUIRE:
+            if self._vision and self._gate.track is not TrackState.TRACKING:
+                # The seconds spent untracked are not part of the acquire dwell.
+                self._dwell_since = None
+                if self._untracked_since is None:
+                    self._untracked_since = sim_time
+                elif sim_time - self._untracked_since >= VISION_TRACK_WAIT_S:
+                    self._enter_fault("track_timeout", sim_time)
+                    return self._fault_control(nav)
+                return self._position_control(
+                    state,
+                    nav.position,
+                    nav.position[2],
+                    self._gate.yaw,
+                )
+            self._untracked_since = None
             target_error = _sub(self._target, nav.position)
             if (
                 _norm(target_error) <= self.config.acquire_position_tolerance_m
@@ -628,17 +695,51 @@ class MissionController:
                 self._descent_start_altitude
                 - self.config.landing_rate_mps * (sim_time - self._descent_started_at),
             )
-            if (
-                nav.position[2] <= self._pad_altitude + self.config.landing_altitude_tolerance_m
-                and _norm(nav.velocity) <= self.config.landing_speed_mps
-            ):
-                if self._dwell(sim_time, self.config.landing_dwell_s):
-                    self._disarmed = True
-                    self._arm_requested = False
-                    return SemanticControl.safe()
-            else:
-                self._dwell_since = None
+            if self._touchdown_ready(sim_time, nav, self._pad_altitude):
+                self._disarmed = True
+                self._arm_requested = False
+                return SemanticControl.safe()
         return self._position_control(nav, self._target, altitude, self._gate.yaw)
+
+    def _touchdown_ready(self, sim_time: float, nav: NavState, pad: float) -> bool:
+        if (
+            nav.position[2] <= pad + self.config.landing_altitude_tolerance_m
+            and _norm(nav.velocity) <= self.config.landing_speed_mps
+        ):
+            return self._dwell(sim_time, self.config.landing_dwell_s)
+        self._dwell_since = None
+        return False
+
+    def _vision_fault_control(
+        self, sim_time: float | None, nav: NavState | None
+    ) -> SemanticControl:
+        """Brake, descend to the pad plane, then disarm. Truth faults do not use this."""
+
+        state = nav or self._last_valid_state
+        if sim_time is None or self._disarmed or state is None or not self._arm_requested:
+            return SemanticControl.safe()
+        if self._descent_started_at is None:
+            self._descent_started_at = sim_time
+            self._descent_start_altitude = state.position[2]
+            if self._fault_target is None:
+                self._fault_target = state.position
+        pad = self._pad_altitude
+        if pad is None:
+            pad = (
+                self._launch_position[2] if self._launch_position is not None else state.position[2]
+            )
+        altitude = max(
+            pad,
+            self._descent_start_altitude
+            - self.config.landing_rate_mps * (sim_time - self._descent_started_at),
+        )
+        if self._touchdown_ready(sim_time, state, pad):
+            self._disarmed = True
+            self._arm_requested = False
+            return SemanticControl.safe()
+        yaw = self._gate.yaw if self._gate is not None else state.yaw
+        hold = self._fault_target if self._fault_target is not None else state.position
+        return self._position_control(state, hold, altitude, yaw)
 
     def _race_progress(
         self,
@@ -747,6 +848,8 @@ class MissionController:
         return sim_time - self._dwell_since + 1.0e-12 >= duration
 
     def _fault_control(self, nav: NavState | None) -> SemanticControl:
+        if self._vision:
+            return self._vision_fault_control(self._last_time, nav)
         state = nav or self._last_valid_state
         if self._disarmed or state is None or not self._arm_requested:
             return SemanticControl.safe()

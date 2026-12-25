@@ -325,3 +325,173 @@ def test_nav_input_contract_rejects_invalid_values(field, value):
 def test_gate_input_contract_rejects_invalid_values(field, value):
     with pytest.raises(TypeError if field == "track" else ValueError):
         replace(gate(), **{field: value})
+
+
+def test_vision_stays_disarmed_with_no_timeout_until_a_track() -> None:
+    controller = MissionController(vision=True)
+    command = controller.update(30.0, nav(), None)
+
+    assert controller.phase is GuidancePhase.ARM
+    assert controller.on_pad
+    assert not command.armed
+    assert controller.failure_reason is None
+
+
+def test_vision_arm_waits_again_when_the_pad_track_clears() -> None:
+    controller = MissionController(vision=True)
+    controller.update(1.0, nav(), gate())
+    waiting = controller.update(1.1, nav(), None)
+
+    assert controller.phase is GuidancePhase.ARM
+    assert controller.on_pad
+    assert not waiting.armed
+    assert controller.failure_reason is None
+
+    armed = controller.update(5.0, nav(), gate())
+    assert armed.armed
+    cleared = controller.update(5.1, nav(), None)
+    assert controller.phase is GuidancePhase.ARM
+    assert controller.on_pad
+    assert not cleared.armed
+    assert controller.failure_reason is None
+
+    for time in (5.2, 5.8):
+        controller.update(time, nav(), gate())
+    assert controller.phase is GuidancePhase.TAKEOFF
+    assert not controller.on_pad
+
+
+def test_vision_arm_resets_when_tracking_drops_before_takeoff() -> None:
+    controller = MissionController(vision=True)
+    controller.update(1.0, nav(), gate())
+    armed = controller.update(5.0, nav(), gate())
+    assert armed.armed
+
+    coasting = controller.update(5.1, nav(), gate(track=TrackState.COASTING))
+    assert controller.phase is GuidancePhase.ARM
+    assert controller.on_pad
+    assert not coasting.armed
+    assert controller.failure_reason is None
+
+    still_waiting = controller.update(5.7, nav(), gate(track=TrackState.COASTING))
+    assert controller.phase is GuidancePhase.ARM
+    assert not still_waiting.armed
+
+    resumed = controller.update(5.8, nav(), gate())
+    assert resumed.armed
+    assert controller.phase is GuidancePhase.ARM
+    controller.update(6.4, nav(), gate())
+    assert controller.phase is GuidancePhase.TAKEOFF
+
+
+@pytest.mark.parametrize("interruption", ("coast", "clear"))
+def test_vision_arm_timeout_restarts_after_a_tracking_interruption(interruption: str) -> None:
+    controller = MissionController(vision=True)
+    controller.update(1.0, nav(), gate())
+    armed = controller.update(5.0, nav(), gate())
+    assert armed.armed
+
+    lost = None if interruption == "clear" else gate(track=TrackState.COASTING)
+    waiting = controller.update(5.1, nav(), lost)
+    assert controller.phase is GuidancePhase.ARM
+    assert not waiting.armed
+    # Stay interrupted past the original 12 s arm timeout from the first track.
+    still_waiting = controller.update(14.0, nav(), lost)
+    assert controller.phase is GuidancePhase.ARM
+    assert not still_waiting.armed
+    assert controller.failure_reason is None
+
+    resumed = controller.update(14.1, nav(), gate())
+    assert resumed.armed
+    assert controller.phase is GuidancePhase.ARM
+    assert controller.failure_reason is None
+    controller.update(14.7, nav(), gate())
+    assert controller.phase is GuidancePhase.TAKEOFF
+
+
+def test_repeated_vision_arm_coasts_do_not_consume_the_original_timeout() -> None:
+    controller = MissionController(vision=True)
+    controller.update(1.0, nav(), gate())
+    controller.update(5.0, nav(), gate())
+    controller.update(5.1, nav(), gate(track=TrackState.COASTING))
+    resumed = controller.update(8.0, nav(), gate())
+    assert resumed.armed
+
+    controller.update(8.1, nav(), gate(track=TrackState.COASTING))
+    controller.update(14.0, nav(), gate(track=TrackState.COASTING))
+    resumed = controller.update(14.1, nav(), gate())
+    assert resumed.armed
+    assert controller.phase is GuidancePhase.ARM
+    assert controller.failure_reason is None
+    controller.update(14.7, nav(), gate())
+    assert controller.phase is GuidancePhase.TAKEOFF
+
+
+def test_vision_refreshes_the_same_gate_instead_of_latching_once() -> None:
+    controller = MissionController(vision=True)
+    controller.update(0.0, nav(), gate())
+    controller.update(0.5, nav(), gate(center=(10.2, 0.1, 2.0)))
+
+    assert controller.gate_target.center == (10.2, 0.1, 2.0)
+    assert controller.target == pytest.approx((6.2, 0.1, 2.0))
+
+
+def _vision_acquire():
+    controller = MissionController(vision=True)
+    for time in (0.0, 0.5, 5.0, 5.6):
+        controller.update(time, nav(), gate())
+    assert controller.phase is GuidancePhase.TAKEOFF
+    assert not controller.on_pad
+    for time in (6.0, 6.5, 7.0, 7.75):
+        controller.update(time, nav((0.0, 0.0, 1.8)), gate())
+    assert controller.phase is GuidancePhase.ACQUIRE
+    return controller
+
+
+def test_vision_acquire_holds_then_faults_after_three_untracked_seconds() -> None:
+    controller = _vision_acquire()
+    held = controller.update(8.0, nav((6.0, 0.0, 1.8)), gate(track=TrackState.COASTING))
+    assert controller.phase is GuidancePhase.ACQUIRE
+    assert held.armed
+    controller.update(10.9, nav((6.0, 0.0, 1.8)), gate(track=TrackState.COASTING))
+    assert controller.phase is GuidancePhase.ACQUIRE
+    faulted = controller.update(11.0, nav((6.0, 0.0, 1.8)), gate(track=TrackState.COASTING))
+
+    assert controller.phase is GuidancePhase.FAULT
+    assert controller.failure_reason == "track_timeout"
+    assert faulted.armed
+
+
+def test_vision_acquire_dwell_restarts_after_a_tracking_gap() -> None:
+    controller = _vision_acquire()
+    controller.update(8.0, nav((6.0, 0.0, 1.8)), gate())
+    controller.update(8.9, nav((6.0, 0.0, 1.8)), gate())
+    assert controller.phase is GuidancePhase.ACQUIRE
+
+    coasting = controller.update(9.1, nav((6.0, 0.0, 1.8)), gate(track=TrackState.COASTING))
+    assert controller.phase is GuidancePhase.ACQUIRE
+    assert controller.failure_reason is None
+    assert coasting.armed
+    assert controller._dwell_since is None
+
+    resumed = controller.update(9.2, nav((6.0, 0.0, 1.8)), gate())
+    assert controller.phase is GuidancePhase.ACQUIRE
+    assert resumed.armed
+    controller.update(10.2, nav((6.0, 0.0, 1.8)), gate())
+    assert controller.phase is GuidancePhase.HOLD
+
+
+def test_vision_lost_descends_to_the_pad_and_disarms() -> None:
+    controller = MissionController(vision=True)
+    for time in (0.0, 0.5, 5.0, 5.6):
+        controller.update(time, nav(), gate())
+    assert controller.phase is GuidancePhase.TAKEOFF
+    descending = controller.update(5.7, nav(), gate(track=TrackState.LOST))
+    assert controller.phase is GuidancePhase.FAULT
+    assert controller.failure_reason == "lost_track"
+    assert descending.armed
+    controller.update(5.7, nav(), gate(track=TrackState.LOST))
+    disarmed = controller.update(6.2, nav(), None)
+
+    assert not disarmed.armed
+    assert controller.on_pad

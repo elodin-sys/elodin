@@ -44,8 +44,6 @@ def guidance_mode_from_env(environ: Mapping[str, str] = os.environ) -> GuidanceM
     except ValueError as exc:
         choices = ", ".join(mode.value for mode in GuidanceMode)
         raise ValueError(f"unknown RACE_GUIDANCE={value!r}; expected one of: {choices}") from exc
-    if mode is GuidanceMode.VISION:
-        raise ValueError("RACE_GUIDANCE='vision' is reserved but not implemented yet")
     return mode
 
 
@@ -146,7 +144,7 @@ class SemanticControl:
     angle_mode: bool = True
 
     @classmethod
-    def safe(cls) -> "SemanticControl":
+    def safe(cls) -> SemanticControl:
         """The manual failsafe: level sticks, minimum throttle, disarmed."""
 
         return cls()
@@ -301,7 +299,7 @@ class ManualSample:
     heartbeat: float
 
     @classmethod
-    def from_array(cls, values: NDArray[np.float64]) -> "ManualSample":
+    def from_array(cls, values: NDArray[np.float64]) -> ManualSample:
         values = np.asarray(values, dtype=np.float64)
         if values.shape != (MANUAL_CONTROL_COUNT,) or not np.all(np.isfinite(values)):
             raise ValueError(f"manual control must contain {MANUAL_CONTROL_COUNT} finite values")

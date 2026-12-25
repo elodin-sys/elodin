@@ -20,11 +20,13 @@ from comms import MAX_RC_CHANNELS, RCPacket
 from controls import GatePose, GuidanceMode, SemanticControl, TruthGuidanceUpdate, TruthState
 from course import course_from_name
 from course_referee import TruthCourseReferee
+from exit_status import CallbackExecution, scenario_exit_code
 from guidance import GuidancePhase, TruthGuidance, TruthGuidanceConfig
 from guidance_cadence import GuidanceCadence, guidance_rate_from_env
 from hold_referee import HoldEligibility, StandoffHoldReferee
 from race_options import race_options_from_env
 from referee import Referee, world_position_from_transform
+from shadow_referee import ShadowReferee
 
 MAIN = Path(__file__).parents[1] / "main.py"
 
@@ -181,6 +183,9 @@ def callback_namespace(rate=60, course_name="single", source_text=None, max_tick
         ),
         "truth_hold_referee": hold,
         "truth_course_referee": course_grader,
+        "vision_hold_referee": None,
+        "shadow_pipeline": None,
+        "shadow_referee": None,
         "MAX_TICKS": max_ticks,
         "race_course": course,
         "_rc_channels_buffer": np.full(MAX_RC_CHANNELS, 1500, dtype=np.uint16),
@@ -223,6 +228,26 @@ def callback_namespace(rate=60, course_name="single", source_text=None, max_tick
 
 def step(ns, ctx, tick):
     ns["_sitl_post_step"](tick, ctx)
+
+
+def test_failed_sensor_read_stops_vision_and_shadow_before_a_zero_imu_step():
+    ns, ctx = callback_namespace()
+    pipeline = Mock()
+    ns["shadow_pipeline"] = pipeline
+    ns["guidance_mode"] = GuidanceMode.VISION
+    source = Mock()
+    source.phase = GuidancePhase.ARM
+    source.tracking = False
+    source.update.return_value = SemanticControl.safe()
+    ns["command_source"] = source
+    ctx.fail_read = True
+
+    with pytest.raises(RuntimeError, match="refusing to integrate a fabricated IMU sample"):
+        step(ns, ctx, 10)
+
+    source.update.assert_not_called()
+    pipeline.observe.assert_not_called()
+    assert ctx.stopped
 
 
 def test_packet_clock_continues_from_warmup_into_simulation():
@@ -516,3 +541,189 @@ def test_fullrate_callback_is_legacy_equivalent(rate):
     for (name, value), (oldname, oldvalue) in zip(ctx.writes, oldctx.writes):
         assert name == oldname
         np.testing.assert_array_equal(value, oldvalue)
+
+
+@pytest.mark.parametrize(
+    ("environ", "tracked"),
+    [
+        ({}, False),
+        ({"RACE_GUIDANCE": "scripted", "RACE_COURSE": "c1_straight"}, False),
+        ({"RACE_GUIDANCE": "truth", "RACE_COURSE": "single"}, False),
+        ({"RACE_GUIDANCE": "truth", "RACE_COURSE": "c1_straight"}, True),
+        ({"RACE_GUIDANCE": "vision", "RACE_COURSE": "single", "RACE_CAMERA": "1"}, True),
+        (
+            {
+                "RACE_GUIDANCE": "truth",
+                "RACE_COURSE": "single",
+                "RACE_CAMERA": "1",
+                "RACE_SHADOW": "1",
+            },
+            True,
+        ),
+    ],
+)
+def test_callback_execution_tracks_course_vision_and_shadow_runs(environ, tracked):
+    options = race_options_from_env(environ)
+    tree = ast.parse(MAIN.read_text())
+    nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name)
+            and target.id in {"MAX_TICKS", "callback_tracking", "callback_execution"}
+            for target in node.targets
+        )
+    ]
+    ns = {
+        "config": SimpleNamespace(simulation_time=24.0, dt=1 / 8000),
+        "CallbackExecution": CallbackExecution,
+        "truth_course_requested": (
+            options.guidance is GuidanceMode.TRUTH and options.course.name == "c1_straight"
+        ),
+        "guidance_mode": options.guidance,
+        "GuidanceMode": GuidanceMode,
+        "race_options": options,
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(MAIN), "exec"), ns)
+    if tracked:
+        assert isinstance(ns["callback_execution"], CallbackExecution)
+        assert ns["callback_execution"].expected_ticks == ns["MAX_TICKS"]
+    else:
+        assert ns["callback_execution"] is None
+
+
+def _qualified_vision_hold():
+    grader = StandoffHoldReferee(
+        course_from_name("single").gates[0],
+        duration_s=1.0,
+        threshold_m=0.50,
+        min_tracking_fraction=0.90,
+        result_label="J-HOLD",
+        guidance_input="GuidanceUpdate",
+    )
+    eligible = HoldEligibility(True, True, True, True, True)
+    for sim_time in (0.0, 0.5, 1.0):
+        grader.observe_truth((6.0, 0.0, 1.8), sim_time, eligible, tracking=True)
+    assert grader.result().passed
+    return grader
+
+
+def _qualified_truth_hold():
+    grader = StandoffHoldReferee(course_from_name("single").gates[0])
+    eligible = HoldEligibility(True, True, True, True, True)
+    for index in range(101):
+        grader.observe_truth((6.0, 0.0, 1.8), index * 0.1, eligible)
+    assert grader.result().passed
+    return grader
+
+
+def _qualified_shadow():
+    from navigation import GateEstimate, NavEstimate, TrackCode
+
+    identity = np.array([0.0, 0.0, 0.0, 1.0])
+    position = (6.0, 0.0, 1.8)
+    gate = GateEstimate(
+        0,
+        np.array([10.0, 0.0, 1.8]),
+        0.0,
+        TrackCode.TRACKING,
+        1.0,
+        0.2,
+        0.01,
+        1.0,
+        0,
+        False,
+    )
+    estimate = NavEstimate(
+        1.0,
+        True,
+        np.array(position),
+        np.zeros(3),
+        identity,
+        0.0,
+        np.zeros(3),
+        0.5,
+        gate,
+        0,
+        np.array([0.0, 0.0, 4.0, 1.0]),
+    )
+    referee = ShadowReferee({0: (10.0, 0.0, 1.8)})
+    referee.observe(
+        GuidancePhase.HOLD,
+        estimate,
+        np.array([*identity, *position]),
+        np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    )
+    assert referee.result().passed
+    return referee
+
+
+def _load_callback_wrapper(ns):
+    tree = ast.parse(MAIN.read_text())
+    functions = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name in ("emit_race_result", "emit_final_results", "sitl_post_step")
+    ]
+    ns.update(
+        race_result_emitted=[False],
+        race_result_line_count=[0],
+        referee_audit_requested=False,
+        vision_hold_result=[None],
+        vision_hold_result_emitted=[False],
+        shadow_result=[None],
+        shadow_result_emitted=[False],
+        truth_hold_result=[None],
+        truth_hold_result_emitted=[False],
+        truth_course_result=[None],
+        truth_course_result_emitted=[False],
+        simulation_started=[False],
+        callback_execution=CallbackExecution(2),
+        MAX_TICKS=2,
+    )
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(MAIN), "exec"), ns)
+
+
+@pytest.mark.parametrize("scenario", ("vision", "shadow"))
+def test_swallowed_sensor_read_failure_exits_nonzero_after_qualification(scenario, capsys):
+    ns, ctx = callback_namespace()
+    _load_callback_wrapper(ns)
+    if scenario == "vision":
+        ns["guidance_mode"] = GuidanceMode.VISION
+        ns["vision_hold_referee"] = _qualified_vision_hold()
+        ns["truth_hold_referee"] = None
+        source = Mock()
+        source.phase = GuidancePhase.HOLD
+        source.tracking = True
+        source.update.return_value = SemanticControl.safe()
+        ns["command_source"] = source
+        pass_label = "[J-HOLD] status=PASS"
+    else:
+        ns["shadow_pipeline"] = SimpleNamespace(mean_step_us=1.0, max_step_us=2.0)
+        ns["shadow_referee"] = _qualified_shadow()
+        ns["truth_hold_referee"] = _qualified_truth_hold()
+        pass_label = "[E-HOLD] status=PASS"
+
+    ctx.fail_read = True
+    try:
+        ns["sitl_post_step"](0, ctx)
+    except RuntimeError:
+        pass  # SDK logs and swallows the callback exception.
+    ns["emit_final_results"]()
+    output = capsys.readouterr().out
+    assert pass_label in output
+    if scenario == "shadow":
+        assert "[J-SHADOW] status=PASS" in output
+    assert ns["callback_execution"].failure_reason == "callback_error_RuntimeError"
+    hold = ns["vision_hold_result"][0] or ns["truth_hold_result"][0]
+    shadow = ns["shadow_result"][0]
+    assert (
+        scenario_exit_code(
+            execution_exit_code=ns["callback_execution"].exit_code,
+            hold_exit_code=hold.exit_code,
+            shadow_exit_code=None if shadow is None else shadow.exit_code,
+        )
+        == 1
+    )

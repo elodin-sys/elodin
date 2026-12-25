@@ -30,48 +30,31 @@ from pathlib import Path
 import elodin as el
 import jax.numpy as jnp
 import numpy as np
-
 from audit import AuditGuidance, AxisAudit
-from baseline import C0Result, MIN_MOTOR_RESPONSE, evaluate_c0
+from baseline import MIN_MOTOR_RESPONSE, C0Result, evaluate_c0
+from comms import (
+    MAX_RC_CHANNELS,
+    BetaflightSyncBridge,
+    RCPacket,
+)
 from config import DEFAULT_CONFIG
 from controls import (
-    DelayedRcCommand,
-    GuidanceMode,
-    GuidanceUpdate,
-    GatePose,
     RC_ANGLE,
     RC_ARMED,
-    TruthGuidanceUpdate,
-    TruthState,
+    DelayedRcCommand,
+    GatePose,
+    GuidanceMode,
+    GuidanceUpdate,
     ManualGuidance,
     RcCommand,
     ScriptedGuidance,
     SemanticControl,
+    TruthGuidanceUpdate,
+    TruthState,
     semantic_to_rc,
 )
-from race_options import race_options_from_env
-from exit_status import CallbackExecution, scenario_exit_code
-from schematic import build_schematic
-from referee import Referee, world_position_from_transform
-from guidance import GuidancePhase, TruthGuidance, TruthGuidanceConfig
-from guidance_cadence import GuidanceCadence, guidance_rate_from_env
 from course_referee import CourseQualification, TruthCourseReferee
-from hold_referee import (
-    E_HOLD_RMS_LIMIT_M,
-    E_HOLD_WINDOW_S,
-    E_STANDOFF_DISTANCE_M,
-    HoldEligibility,
-    HoldQualification,
-    StandoffHoldReferee,
-)
-from referee_audit import (
-    RefereeAuditCollector,
-    RefereeAuditResult,
-    audit_initial_condition,
-    evaluate_referee_audit,
-    referee_audit_from_env,
-)
-from race_runtime import RaceTelemetry
+from exit_status import CallbackExecution, scenario_exit_code
 from fpv_camera import (
     FAR,
     FOCAL_PX,
@@ -84,18 +67,38 @@ from fpv_camera import (
     NEAR,
     TILT_DEG,
     WIDTH,
-    sensor_rot_offset,
     FpvCamera,
+    sensor_rot_offset,
+)
+from guidance import GuidancePhase, TruthGuidance, TruthGuidanceConfig
+from guidance_cadence import GuidanceCadence, guidance_rate_from_env
+from hold_referee import (
+    E_HOLD_RMS_LIMIT_M,
+    E_HOLD_WINDOW_S,
+    E_STANDOFF_DISTANCE_M,
+    J_HOLD_RMS_LIMIT_M,
+    J_HOLD_TRACKING_FRACTION,
+    HoldEligibility,
+    HoldQualification,
+    StandoffHoldReferee,
+)
+from nav_runtime import NavTelemetry
+from race_options import race_options_from_env
+from race_runtime import RaceTelemetry
+from referee import Referee, world_position_from_transform
+from referee_audit import (
+    RefereeAuditCollector,
+    RefereeAuditResult,
+    audit_initial_condition,
+    evaluate_referee_audit,
+    referee_audit_from_env,
 )
 from replay import RecordingFailed, ReplayRecorder
+from schematic import build_schematic
+from sensors import IMU, SensorDataBuffer, create_sensor_system
+from shadow_referee import ShadowQualification, ShadowReferee
 from sim import Drone, create_physics_system
-from sensors import IMU, create_sensor_system, SensorDataBuffer
-from comms import (
-    BetaflightSyncBridge,
-    RCPacket,
-    MAX_RC_CHANNELS,
-)
-
+from vision_guidance import VisionGuidance, VisionPipeline
 
 # --- Configuration ---
 config = DEFAULT_CONFIG
@@ -116,7 +119,7 @@ try:
         ),
     )
     truth_guidance_config = TruthGuidanceConfig.for_course(race_course.name)
-    if guidance_mode is GuidanceMode.TRUTH:
+    if guidance_mode is GuidanceMode.TRUTH or guidance_mode is GuidanceMode.VISION:
         config.simulation_time = truth_guidance_config.simulation_duration_s
 except ValueError as exc:
     print(f"ERROR: {exc}", file=sys.stderr)
@@ -164,6 +167,9 @@ elif audit_requested:
 elif guidance_mode is GuidanceMode.TRUTH:
     command_source = TruthGuidance(truth_guidance_config)
     initial_control = SemanticControl.safe()
+elif guidance_mode is GuidanceMode.VISION:
+    command_source = VisionGuidance(truth_guidance_config)
+    initial_control = SemanticControl.safe()
 else:
     command_source = ManualGuidance()
     initial_control = SemanticControl.safe()
@@ -199,28 +205,28 @@ if "--no-s10" not in sys.argv:
 # --- World Creation ---
 world = el.World()
 
-drone = world.spawn(
-    [
-        el.Body(
-            world_pos=el.SpatialTransform(
-                linear=jnp.array(config.initial_position),
-                angular=el.Quaternion(jnp.array(config.initial_quaternion)),
-            ),
-            world_vel=el.SpatialMotion(
-                linear=jnp.array(config.initial_velocity),
-                angular=jnp.array(config.initial_angular_velocity),
-            ),
-            inertia=el.SpatialInertia(
-                mass=config.mass,
-                inertia=jnp.array(config.inertia_diagonal),
-            ),
+drone_parts = [
+    el.Body(
+        world_pos=el.SpatialTransform(
+            linear=jnp.array(config.initial_position),
+            angular=el.Quaternion(jnp.array(config.initial_quaternion)),
         ),
-        Drone(),
-        IMU(),
-        RaceTelemetry(),
-    ],
-    name="drone",
-)
+        world_vel=el.SpatialMotion(
+            linear=jnp.array(config.initial_velocity),
+            angular=jnp.array(config.initial_angular_velocity),
+        ),
+        inertia=el.SpatialInertia(
+            mass=config.mass,
+            inertia=jnp.array(config.inertia_diagonal),
+        ),
+    ),
+    Drone(),
+    IMU(),
+    RaceTelemetry(),
+]
+if race_options.shadow or guidance_mode is GuidanceMode.VISION:
+    drone_parts.append(NavTelemetry())
+drone = world.spawn(drone_parts, name="drone")
 
 truth_gate_poses = (
     tuple(
@@ -378,7 +384,10 @@ class SITLState:
 
 # Calculate max ticks for completion detection
 MAX_TICKS = int(config.simulation_time / config.dt)
-callback_execution = CallbackExecution(MAX_TICKS) if truth_course_requested else None
+callback_tracking = (
+    truth_course_requested or guidance_mode is GuidanceMode.VISION or race_options.shadow
+)
+callback_execution = CallbackExecution(MAX_TICKS) if callback_tracking else None
 simulation_started = [False]
 
 # Shared state (using lists for mutable closure)
@@ -408,6 +417,26 @@ truth_hold_referee = (
     if guidance_mode is GuidanceMode.TRUTH and race_course.name == "single"
     else None
 )
+vision_hold_referee = (
+    StandoffHoldReferee(
+        race_course.gates[0],
+        standoff_distance_m=E_STANDOFF_DISTANCE_M,
+        duration_s=E_HOLD_WINDOW_S,
+        threshold_m=J_HOLD_RMS_LIMIT_M,
+        max_sample_gap_s=config.dt * 1.5,
+        min_tracking_fraction=J_HOLD_TRACKING_FRACTION,
+        result_label="J-HOLD",
+        guidance_input="GuidanceUpdate",
+    )
+    if guidance_mode is GuidanceMode.VISION
+    else None
+)
+shadow_pipeline = VisionPipeline() if race_options.shadow else None
+shadow_referee = (
+    ShadowReferee({gate.index: tuple(gate.center) for gate in race_course.gates})
+    if race_options.shadow
+    else None
+)
 truth_course_referee = (
     TruthCourseReferee(max_sample_gap_s=config.dt * 1.5) if truth_course_requested else None
 )
@@ -415,6 +444,10 @@ truth_course_result: list[CourseQualification | None] = [None]
 truth_course_result_emitted = [False]
 truth_hold_result: list[HoldQualification | None] = [None]
 truth_hold_result_emitted = [False]
+vision_hold_result: list[HoldQualification | None] = [None]
+vision_hold_result_emitted = [False]
+shadow_result: list[ShadowQualification | None] = [None]
+shadow_result_emitted = [False]
 referee_audit_collector = (
     RefereeAuditCollector(tuple(float(value) for value in config.initial_position))
     if referee_audit_requested
@@ -453,6 +486,22 @@ def _recorder() -> ReplayRecorder | None:
             ),
         )
     return recorder_box[0]
+
+
+def _write_navigation(ctx, step) -> None:
+    """Write the 50 Hz navigator batch and a fresh-frame detection, if either is due."""
+
+    if step is None:
+        return
+    writes = {}
+    if step.telemetry is not None:
+        writes.update(step.telemetry)
+        if step.gate_det is None:
+            writes.pop("drone.gate_det", None)
+    if step.gate_det is not None:
+        writes["drone.gate_det"] = step.gate_det
+    if writes:
+        ctx.component_batch_operation(writes=writes)
 
 
 def finish_recording() -> None:
@@ -502,6 +551,21 @@ def emit_final_results() -> None:
         truth_hold_result[0] = result
         print(result.format())
         truth_hold_result_emitted[0] = True
+    if vision_hold_referee is not None and not vision_hold_result_emitted[0]:
+        result = vision_hold_referee.result()
+        vision_hold_result[0] = result
+        print(result.format())
+        vision_hold_result_emitted[0] = True
+    if shadow_referee is not None and not shadow_result_emitted[0]:
+        result = shadow_referee.result()
+        shadow_result[0] = result
+        print(result.format())
+        if shadow_pipeline is not None:
+            print(
+                f"[J-SHADOW-COST] mean_step_us={shadow_pipeline.mean_step_us:.1f} "
+                f"max_step_us={shadow_pipeline.max_step_us:.1f}"
+            )
+        shadow_result_emitted[0] = True
     if truth_course_referee is not None and not truth_course_result_emitted[0]:
         result = truth_course_referee.result(
             referee.result(), adapter_failure_reason=callback_execution.failure_reason
@@ -663,6 +727,14 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
         if tick > 5:
             print(f"[SITL] Warning: Could not read sensor data: {e}")
         buf.timestamp = packet_time
+        if guidance_mode is GuidanceMode.VISION or shadow_pipeline is not None:
+            message = (
+                f"sensor read failed at tick {tick}: {e}; "
+                "refusing to integrate a fabricated IMU sample"
+            )
+            print(f"[SITL] {message}")
+            ctx.stop_recipes()
+            raise RuntimeError(message) from e
 
     # Send the command retained on the previous tick. A command change resets
     # all sixteen channels, including the ten unused channels, to deterministic
@@ -758,7 +830,21 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
             "gate_count": progress.gate_count,
             "gate_inner_size": progress.gate_inner_size,
         }
-        if guidance_mode is GuidanceMode.TRUTH:
+        if guidance_mode is GuidanceMode.VISION:
+            update = GuidanceUpdate(**update_values)
+            next_control = command_source.update(update)
+            s.phase = command_source.phase.name.lower()
+            phase_code = command_source.phase_code
+            if phase_code != s.guidance_phase_code:
+                print(
+                    f"[GUIDANCE] t={t:.6f} phase={command_source.phase.name} "
+                    f"next_gate={progress.next_gate_index} "
+                    f"reason={command_source.failure_reason or 'none'}"
+                )
+                ctx.write_component("drone.guidance_mode", np.array([phase_code], dtype=np.int64))
+                s.guidance_phase_code = phase_code
+            _write_navigation(ctx, command_source.last_step)
+        elif guidance_mode is GuidanceMode.TRUTH:
             truth_state = None
             if sensor_read_succeeded and world_pos is not None and world_vel is not None:
                 try:
@@ -808,6 +894,38 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
         ctx.write_component("drone.rc_command", next_command.as_array())
         s.rc_telemetry = next_command
 
+    if shadow_pipeline is not None:
+        progress = referee.progress()
+        shadow_step = shadow_pipeline.observe(
+            GuidanceUpdate(
+                sim_time=t,
+                tick=tick,
+                gyro=gyro,
+                accel=accel,
+                barometer=barometer,
+                barometer_fresh=barometer_fresh and sensor_read_succeeded,
+                magnetometer=magnetometer,
+                magnetometer_fresh=magnetometer_fresh and sensor_read_succeeded,
+                frame=frame,
+                frame_time=frame_time,
+                frame_fresh=frame_fresh,
+                last_gate_passed=progress.last_gate_passed,
+                next_gate_index=progress.next_gate_index,
+                gate_count=progress.gate_count,
+                gate_inner_size=progress.gate_inner_size,
+            ),
+            on_pad=command_source.controller.on_pad,
+        )
+        _write_navigation(ctx, shadow_step)
+        if (
+            shadow_referee is not None
+            and shadow_step.estimate is not None
+            and sensor_read_succeeded
+            and world_pos is not None
+            and world_vel is not None
+        ):
+            shadow_referee.observe(command_source.phase, shadow_step.estimate, world_pos, world_vel)
+
     # Referee scoring is the final post-step stage. It always consumes truth,
     # independent of guidance mode, while guidance sees only the public progress
     # snapshot constructed above (therefore a pass becomes visible next tick).
@@ -840,6 +958,22 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
             ),
             gate_crossed=gate_event is not None,
             phase_fault=command_source.phase is GuidancePhase.FAULT,
+        )
+
+    if vision_hold_referee is not None:
+        vision_hold_referee.observe_truth(
+            current_truth_position,
+            t,
+            HoldEligibility(
+                phase_hold=command_source.phase is GuidancePhase.HOLD,
+                armed=command_sent.arm >= RC_ARMED,
+                angle_mode=command_sent.mode >= RC_ANGLE,
+                lockstep_response=s.lockstep_response,
+                motor_response=(s.motor_response and float(np.max(s.motors)) > MIN_MOTOR_RESPONSE),
+            ),
+            gate_crossed=gate_event is not None,
+            phase_fault=command_source.phase is GuidancePhase.FAULT,
+            tracking=command_source.tracking,
         )
 
     if truth_course_referee is not None:
@@ -978,7 +1112,10 @@ def sitl_post_step(tick: int, ctx: el.StepContext):
     """Keep fatal F callback evidence before the SDK can log/swallow PyErr.
 
     Mark normal completion only after every callback and final cleanup succeeds.
-    Other scenarios retain their existing grading and shutdown behavior.
+    Vision and shadow runs use the same sticky failure record, so a swallowed
+    callback error cannot exit 0 after a previously satisfied hold or shadow
+    qualification. Other scenarios retain their existing grading and shutdown
+    behavior.
     """
     simulation_started[0] = True
     try:
@@ -1055,7 +1192,14 @@ else:
         if callback_execution is not None
         else None,
         course_exit_code=truth_course_result[0].exit_code if truth_course_result[0] else None,
-        hold_exit_code=truth_hold_result[0].exit_code if truth_hold_result[0] else None,
+        hold_exit_code=(
+            vision_hold_result[0].exit_code
+            if vision_hold_result[0]
+            else truth_hold_result[0].exit_code
+            if truth_hold_result[0]
+            else None
+        ),
+        shadow_exit_code=shadow_result[0].exit_code if shadow_result[0] else None,
         c0_passed=c0_result[0].passed if c0_result[0] else None,
         referee_exit_code=referee_audit_result[0].exit_code if referee_audit_result[0] else None,
         axis_passed=axis_audit.passed if axis_audit is not None else None,

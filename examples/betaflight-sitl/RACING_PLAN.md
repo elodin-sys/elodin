@@ -2,7 +2,7 @@
 
 **Document status:** Authoritative living specification  
 **Last verified against repository:** 2026-11-02 (F headless qualification PASS; prior G1 qualification preserved)
-**Current resume point:** E1, G1, F, H and I are complete. J is next. L's truth-mode CI work may proceed, while vision qualification still waits for J/K.
+**Current resume point:** E1, G1, F, H, I and J are complete. K is next. L's truth-mode CI work may proceed, while vision-race qualification still waits for K.
 
 ## 1. Purpose and authority
 
@@ -145,8 +145,8 @@ The example now additionally contains:
 The camera is independently opt-in for scripted, manual, and truth guidance; it
 is observational in truth mode and never replaces copied truth state.
 
-The example does **not** currently contain vision guidance or
-perception/tracking, or race CI. Package F adds qualified headless three-gate
+The example contains vision-guided single-gate hold. It does **not** yet
+contain a vision race or race CI. Package F adds qualified headless three-gate
 geometry, shared race-profile/COMMIT behavior, powered-touchdown FINISH, and
 independent completion/safety tests; acceptance is recorded below.
 
@@ -374,13 +374,17 @@ The following environment variables form the core user-facing configuration:
 | `RACE_GUIDANCE` | `scripted`, `manual`, `truth`, `vision` | `scripted` | Selects the RC command source |
 | `RACE_COURSE` | `none`, `single`, `c1_straight` | `none` | Selects course geometry |
 | `RACE_CAMERA` | `0`, `1` | `0` | Enables the FPV camera independently for bring-up |
+| `RACE_SHADOW` | `0`, `1` | `0` | Observes the vision pipeline during a truth flight; no control authority |
 
 `manual` starts or connects to the manual controller and does not require a
 course or camera. The `RACE_MANUAL_AUDIT=1` qualification override selects an
 in-process, simulation-time command source instead and does not start that
-controller. `vision` requires `RACE_CAMERA=1` and a non-`none` course; any
-other combination fails at startup with exit status 2 and a clear message.
-`truth` requires a non-`none` course. Unknown values must fail at startup.
+controller. `vision` requires `RACE_CAMERA=1` and `RACE_COURSE=single`. Camera
+off, `none`, and `c1_straight` fail at startup with exit status 2 and a clear
+message; the vision race profile is Package K. `truth` requires a non-`none`
+course. `RACE_SHADOW=1` is accepted only with `truth`, the camera on, and a
+course; any other combination fails the same way. It does not change the truth
+command. Unknown values must fail at startup.
 Running with no environment variables must preserve the current scripted
 behavior and must not require a manual controller or GPU render server.
 
@@ -485,10 +489,10 @@ In `RACE_GUIDANCE=vision`:
   and ordered pass events are allowed;
 - the adapter constructs only the base `GuidanceUpdate`; `TruthGuidanceUpdate`,
   `TruthState`, and `GatePose` values are never built;
-- `gate_detector.py`, `navigation.py`, and `vision_guidance.py` must not import
-  `course`, `referee`, `referee_audit`, `hold_referee`, `sim`, `main`,
-  `synthetic_vision`, or `replay`. `test_vision_isolation.py` covers each
-  module as it lands.
+- `gate_detector.py`, `navigation.py`, `vision_guidance.py`, and `imu_blocks.py`
+  must not import `course`, `referee`, `referee_audit`, `hold_referee`, `sim`,
+  `main`, `synthetic_vision`, or `replay`. `test_vision_isolation.py` covers
+  each module as it lands.
 
 The referee always uses truth for scoring, including in vision mode. Package J
 must include a test that constructs a vision update and proves truth and gate
@@ -1912,7 +1916,7 @@ parameters, replay metrics if available, and all test commands.
   the synthetic suite. This host still faults the E hold and `nix develop`
   does not open, so no fresh `RACE_RECORD` bundle was scored.
 
-### [ ] J — Vision-guided single-gate hold
+### [x] J — Vision-guided single-gate hold
 
 **Objective:** Close the flight loop on rendered vision while using truth only as
 an independent grader.
@@ -1959,6 +1963,34 @@ least 90%, and guidance has no truth access.
 **Handoff:** Record shadow and closed-loop run DBs, RMS and tracking metrics,
 detector loss behavior, and whether any approved contract updates were
 required.
+
+**Verification (2026-12-21, WSL2):** Passing camera frames came from
+`target/debug/elodin` plus the nix Mesa lavapipe ICD. Dozen started and then
+lost the device with an out-of-memory error. The September editor binary
+cleared the sensor camera to sky and did not draw the gate. These runs are
+not an RTX qualification. NavParams and DetectorConfig were not retuned, and
+no acceptance bound was loosened.
+
+Shadow entry gate, `RACE_GUIDANCE=truth RACE_CAMERA=1 RACE_COURSE=single RACE_SHADOW=1`:
+
+- `betaflight_db093`: `[J-SHADOW] PASS` position RMS 0.094824 m, velocity RMS 0.021681 m/s, tracking 1.0; `[E-HOLD]` and `[FPV]` PASS.
+- `betaflight_db094`: position RMS 0.094906 m, velocity RMS 0.020244 m/s, tracking 1.0.
+- `betaflight_db097`: position RMS 0.096146 m, velocity RMS 0.021154 m/s, tracking 1.0. Step cost mean 903.5 µs, max 186197.8 µs. Wall time 478 s for 45 s simulated (0.1×).
+- Truth plus camera without shadow, `betaflight_db099`: `[E-HOLD]` PASS RMS 0.087839 m, `[FPV]` PASS, no `[J-SHADOW]` line. Wall time 536 s (0.1×).
+
+Closed-loop hold, `RACE_GUIDANCE=vision RACE_CAMERA=1 RACE_COURSE=single`, three consecutive passes:
+
+- `betaflight_db108`: `[J-HOLD] PASS` RMS 0.158183 m, tracking 1.000000, `[FPV]` PASS, exit 0.
+- `betaflight_db109`: RMS 0.158118 m, tracking 1.000000, exit 0.
+- `betaflight_db110`: RMS 0.158215 m, tracking 1.000000, exit 0.
+
+A temporary uncommitted threshold of 0.10 m made `betaflight_db111` print `[J-HOLD] FAIL` and exit 1. The shipped limit remains 0.50 m. Invalid vision combinations exit 2.
+
+Detector loss: a dropped frame coasts after 0.25 s and is LOST after 2.5 s; vision FAULT then brakes, descends to the pad plane, and disarms. On this host the pad track can also reset after ten rejected in-view frames and reacquire within about 0.2 s. While still in ARM, a cleared gate returns to the disarmed wait. After takeoff, a cleared or LOST gate faults.
+
+Approved contract updates: `RACE_SHADOW=1` is opt-in and requires truth guidance, the camera, and a course. Until K, vision requires the camera and course `single`.
+
+Post-acceptance regressions passed: C0 `betaflight_db112`, camera-off E hold `betaflight_db113`, and three further shadow runs `betaflight_db114`, `betaflight_db116`, and `betaflight_db117`. Full pytest: 601 passed.
 
 ### [ ] K — Vision-guided straight course
 
@@ -2080,18 +2112,17 @@ branch for later resumption.
 | G1 | Complete; integrated | GitHub-only base `8742b411`, source `30d2c307`; fresh matching artifacts, 270 Python tests, 754 editor tests, 5 controller tests, 17 s10 tests and eight first-attempt ordinary live gates PASS. Integrated in the current main base; see G1 brief for historical evidence/guard/framing caveats; strict alignment historical FAIL/deferred/non-gating. |
 | H | Complete | `gate_detector.py`, `replay.py`, and `evaluate_detector.py`. Pure suite passes, including synthetic 45/45 detection and the 10-frame recorded fixture. OpenCV is confined to `gate_detector.py` and added to the `.#run` shell. |
 | I | Complete | `navigation.py`, synthetic χ² NIS/NEES suite, and `evaluate_navigator.py`. 13 navigator tests and the vision-isolation extension pass. No replay bundle on this host; see the I brief. |
-| J | Ready | H and I are complete. E1's mission controller is in place; vision guidance remains. |
-| K | Blocked by J | F is qualified; no vision race |
+| J | Complete | Three shadow runs passed the 0.15 m / 0.10 m/s entry gate. Three consecutive vision holds passed `[J-HOLD]` at about 0.158 m RMS with tracking 1.0. Resume at K. |
+| K | Ready | F and J are qualified; vision race remains |
 | L | Truth CI ready; vision work waits for K | No race CI or final release cleanup |
 
 ### Resume point
 
-Packages E1, G1, F, H and I are complete. G1's historical
+Packages E1, G1, F, H, I and J are complete. G1's historical
 ordinary-operation qualification on `g1-clean` source `30d2c307` is preserved
 above; F's current powered-touchdown qualification is recorded in its brief.
-I's navigator is offline-only and can score H's `RACE_RECORD` bundles through
-`evaluate_navigator.py`. J is next. L may add truth-mode CI; vision qualification
-still depends on J/K.
+J's shadow and closed-loop hold evidence is recorded in the J brief. K is next.
+L may add truth-mode CI; vision-race qualification still depends on K.
 
 - **E1, mission controller extraction:** the initial 2026-10-23 qualification
   preserved exact original-controller replay and three passing E holds (details
@@ -2116,6 +2147,7 @@ recoverable MPEG-TS fallback, are maintained in `README.md`.
 
 | Date | Decision | Reason and affected packages |
 |---|---|---|
+| 2026-12-11 | Add opt-in `RACE_SHADOW=1` for a truth flight with the camera and a course. Until Package K, `RACE_GUIDANCE=vision` requires the camera and course `single`. | Shadow observation must not change the truth command or the default schema. The vision race profile is K, so `none`, camera off, and `c1_straight` exit 2. Affects §6.3, J, and K. |
 | 2026-11-02 | Require controlled powered touchdown before race FINISH disarm, using settled pre-arm pad-relative navigation altitude; keep public navigation inputs and the strict independent physical grader unchanged. | Explicit operator approval replaces the pad+0.15 m suspended-disarm policy: dropping from that height can violate the unchanged low-altitude descent-speed bound. FINISH keeps power through contact, then requires altitude ≤pad+0.01 m and total speed ≤0.18 m/s for 0.5 s before disarm. A below-pad control target is permitted without changing ground physics. Tilt remains an independent physical-grader check, not a controller-input guarantee. Affects F, K and shared race-profile semantics; E hold is unchanged. |
 | 2026-11-02 | OpenCV stays inside `gate_detector.py`. The `.#run` CI shell installs nixpkgs `opencv4`; local uv environments use `opencv-python-headless`. The offline evaluator may import `synthetic_vision`. Edge corners are the orange-to-hole coverage crossing, not a fixed half-pixel add. | CI pytest must import `cv2` without adding OpenCV to the Elodin SDK. The evaluator needs truth projections the detector is forbidden to import. A constant pixel shift could not hold the 0.5 px corner bound across ranges; the coverage crossing did. Affects §7.3, §9, and H. |
 | 2026-10-27 | Accept approximate scene-time alignment for G1; defer strict alignment. Selected message T is nominal image/render time on `sim_time`. | Supersedes the exact capture-alignment assumption of 2026-10-22. Keep regressions and independent review; no renderer/query/stream fix or prototype promotion. H/I may proceed after G1 integration using Section 7.4's limitation; F still requires E1. |

@@ -271,3 +271,104 @@ def test_missing_qualification_is_explicit_failure_and_nonzero() -> None:
     assert "window=na" in result.format()
     assert "rms=na" in result.format()
     assert "control=armed:false,angle:false,lockstep:false,motor:false" in result.format()
+
+
+def _vision_grader(minimum: float = 0.90):
+    return StandoffHoldReferee(
+        _single_gate(),
+        duration_s=1.0,
+        threshold_m=0.50,
+        min_tracking_fraction=minimum,
+        result_label="J-HOLD",
+        guidance_input="GuidanceUpdate",
+    )
+
+
+def test_tracking_fraction_is_time_weighted_inside_the_window() -> None:
+    grader = _vision_grader(0.50)
+    grader.observe_truth(TARGET, 0.0, ELIGIBLE, tracking=True)
+    grader.observe_truth(TARGET, 0.5, ELIGIBLE, tracking=False)
+    grader.observe_truth(TARGET, 1.0, ELIGIBLE, tracking=False)
+    result = grader.result()
+
+    assert result.tracking_fraction == pytest.approx(0.5)
+    assert result.passed
+    assert result.format().startswith("[J-HOLD] status=PASS")
+    assert "tracking=0.500000" in result.format()
+    assert "guidance_input=GuidanceUpdate" in result.format()
+
+
+def test_tracking_below_the_fraction_fails_a_tight_position_hold() -> None:
+    grader = _vision_grader(0.90)
+    grader.observe_truth(TARGET, 0.0, ELIGIBLE, tracking=True)
+    grader.observe_truth(TARGET, 0.5, ELIGIBLE, tracking=False)
+    grader.observe_truth(TARGET, 1.0, ELIGIBLE, tracking=False)
+    result = grader.result()
+
+    assert not result.passed
+    assert result.reason == "tracking"
+    assert result.exit_code == 1
+    assert "status=FAIL" in result.format()
+
+
+def test_tracking_fraction_interpolates_a_window_that_starts_mid_interval() -> None:
+    grader = _vision_grader(0.30)
+    grader.observe_truth(TARGET, 0.0, ELIGIBLE, tracking=True)
+    grader.observe_truth(TARGET, 0.6, ELIGIBLE, tracking=False)
+    grader.observe_truth(TARGET, 1.2, ELIGIBLE, tracking=False)
+    result = grader.result()
+
+    assert result.window is not None
+    assert result.window.start_time == pytest.approx(0.2)
+    assert result.tracking_fraction == pytest.approx(0.4)
+    assert result.passed
+
+
+def test_tracking_fraction_stays_time_weighted_across_a_long_window() -> None:
+    grader = StandoffHoldReferee(
+        _single_gate(),
+        duration_s=1.0,
+        threshold_m=0.50,
+        min_tracking_fraction=0.90,
+        result_label="J-HOLD",
+        guidance_input="GuidanceUpdate",
+    )
+    for index in range(1001):
+        sim_time = index / 1000.0
+        grader.observe_truth(TARGET, sim_time, ELIGIBLE, tracking=sim_time < 0.25)
+    result = grader.result()
+
+    assert result.tracking_fraction == pytest.approx(0.25)
+    assert not result.passed
+    assert result.reason == "tracking"
+
+
+def test_rms_and_tracking_must_qualify_on_the_same_window() -> None:
+    grader = _vision_grader(0.90)
+    grader.observe_truth(TARGET, 0.0, ELIGIBLE, tracking=False)
+    grader.observe_truth(TARGET, 0.5, ELIGIBLE, tracking=False)
+    grader.observe_truth(TARGET, 1.0, ELIGIBLE, tracking=True)
+    far = (8.0, 0.0, 1.8)
+    grader.observe_truth(far, 1.5, ELIGIBLE, tracking=True)
+    grader.observe_truth(far, 2.0, ELIGIBLE, tracking=True)
+    result = grader.result()
+
+    assert result.window is not None
+    assert result.window.start_time == pytest.approx(0.0)
+    assert result.window.end_time == pytest.approx(1.0)
+    assert result.window.rms_error_m == pytest.approx(0.0)
+    assert result.tracking_fraction == pytest.approx(0.0)
+    assert not result.passed
+    assert result.exit_code == 1
+
+
+def test_truth_hold_output_has_no_tracking_fields() -> None:
+    grader = StandoffHoldReferee(_single_gate(), duration_s=1.0)
+    grader.observe_truth(TARGET, 0.0, ELIGIBLE, tracking=False)
+    grader.observe_truth(TARGET, 1.0, ELIGIBLE, tracking=False)
+    result = grader.result()
+
+    assert result.passed
+    assert result.tracking_fraction is None
+    assert "tracking=" not in result.format()
+    assert "guidance_input=" not in result.format()

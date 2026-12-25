@@ -13,6 +13,8 @@ Vec3 = tuple[float, float, float]
 E_HOLD_WINDOW_S = 10.0
 E_HOLD_RMS_LIMIT_M = 0.30
 E_STANDOFF_DISTANCE_M = 4.0
+J_HOLD_RMS_LIMIT_M = 0.50
+J_HOLD_TRACKING_FRACTION = 0.90
 
 
 def _dot(a: Vec3, b: Vec3) -> float:
@@ -47,6 +49,8 @@ class _HoldSample:
     sim_time: float
     error: Vec3
     cumulative_squared_error_integral: float
+    cumulative_tracked_s: float = 0.0
+    tracking: bool | None = None
 
     @property
     def squared_error(self) -> float:
@@ -59,6 +63,7 @@ class _HoldWindow:
     end_time: float
     rms_error_m: float
     sample_count: int
+    tracking_fraction: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +82,10 @@ class HoldQualification:
     motor_seen: bool
     eligible_samples: int
     reason: str
+    label: str = "E-HOLD"
+    tracking_fraction: float | None = None
+    min_tracking_fraction: float | None = None
+    guidance_input: str | None = None
 
     @property
     def passed(self) -> bool:
@@ -85,6 +94,13 @@ class HoldQualification:
             and self.window.rms_error_m <= self.threshold_m + 1.0e-12
             and not self.gate_crossed
             and not self.guidance_fault
+            and (
+                self.min_tracking_fraction is None
+                or (
+                    self.tracking_fraction is not None
+                    and self.tracking_fraction + 1.0e-12 >= self.min_tracking_fraction
+                )
+            )
         )
 
     @property
@@ -105,13 +121,18 @@ class HoldQualification:
             duration_text = f"{self.window.end_time - self.window.start_time:.6f}"
             rms_text = f"{self.window.rms_error_m:.6f}"
         target = ",".join(f"{value:.6f}" for value in self.target_enu)
+        extra = ""
+        if self.tracking_fraction is not None:
+            extra += f" tracking={self.tracking_fraction:.6f}"
+        if self.guidance_input is not None:
+            extra += f" guidance_input={self.guidance_input}"
         return (
-            f"[E-HOLD] status={self.status} target=({target}) window={window_text} "
+            f"[{self.label}] status={self.status} target=({target}) window={window_text} "
             f"duration={duration_text} rms={rms_text} threshold={self.threshold_m:.6f} "
             f"control=armed:{str(self.armed_seen).lower()},angle:{str(self.angle_seen).lower()},"
             f"lockstep:{str(self.lockstep_seen).lower()},motor:{str(self.motor_seen).lower()} "
             f"eligible_samples={self.eligible_samples} crossing={str(self.gate_crossed).lower()} "
-            f"fault={str(self.guidance_fault).lower()} reason={self.reason}"
+            f"fault={str(self.guidance_fault).lower()} reason={self.reason}{extra}"
         )
 
 
@@ -133,6 +154,9 @@ class StandoffHoldReferee:
         threshold_m: float = E_HOLD_RMS_LIMIT_M,
         max_sample_gap_s: float | None = None,
         max_samples: int = 100_000,
+        min_tracking_fraction: float | None = None,
+        result_label: str = "E-HOLD",
+        guidance_input: str | None = None,
     ):
         values = (standoff_distance_m, duration_s, threshold_m)
         if not all(math.isfinite(value) and value > 0.0 for value in values):
@@ -167,6 +191,13 @@ class StandoffHoldReferee:
         self._angle_seen = False
         self._lockstep_seen = False
         self._motor_seen = False
+        if min_tracking_fraction is not None and (
+            not math.isfinite(min_tracking_fraction) or not 0.0 <= min_tracking_fraction <= 1.0
+        ):
+            raise ValueError("min_tracking_fraction must be in [0, 1]")
+        self._min_tracking_fraction = min_tracking_fraction
+        self._result_label = result_label
+        self._guidance_input = guidance_input
 
     @property
     def gate_crossed(self) -> bool:
@@ -180,6 +211,7 @@ class StandoffHoldReferee:
         *,
         gate_crossed: bool = False,
         phase_fault: bool = False,
+        tracking: bool | None = None,
     ) -> None:
         """Observe one sample and reset interrupted candidates deterministically."""
 
@@ -253,6 +285,7 @@ class StandoffHoldReferee:
             elif len(self._samples) >= self._max_samples:
                 self._reset_candidate("sample_capacity")
 
+        tracked = bool(tracking) if self._min_tracking_fraction is not None else None
         if self._samples:
             previous = self._samples[-1]
             delta_t = sim_time - previous.sim_time
@@ -263,9 +296,19 @@ class StandoffHoldReferee:
             if not math.isfinite(cumulative):
                 self._reset_candidate("invalid_truth")
                 return
+            tracked_s = previous.cumulative_tracked_s + (delta_t if previous.tracking else 0.0)
         else:
             cumulative = 0.0
-        self._samples.append(_HoldSample(float(sim_time), error, cumulative))
+            tracked_s = 0.0
+        self._samples.append(
+            _HoldSample(
+                float(sim_time),
+                error,
+                cumulative,
+                tracked_s,
+                tracked,
+            )
+        )
         self._evaluate_latest_window()
 
     def _reset_candidate(self, reason: str) -> None:
@@ -301,17 +344,30 @@ class StandoffHoldReferee:
             )
         squared_error_integral = end.cumulative_squared_error_integral - start_integral
         rms = math.sqrt(max(0.0, squared_error_integral / self.duration_s))
+        fraction = None
+        if self._min_tracking_fraction is not None:
+            fraction = self._tracking_fraction(start_time, first, end)
         window = _HoldWindow(
             start_time=start_time,
             end_time=end.sim_time,
             rms_error_m=rms,
             sample_count=len(self._samples),
+            tracking_fraction=fraction,
         )
         if self._best_window is None or rms < self._best_window.rms_error_m:
             self._best_window = window
-        if rms <= self.threshold_m + 1.0e-12 and self._passed_window is None:
+        tracking_ok = self._min_tracking_fraction is None or (
+            fraction is not None and fraction + 1.0e-12 >= self._min_tracking_fraction
+        )
+        if rms <= self.threshold_m + 1.0e-12 and tracking_ok and self._passed_window is None:
             self._passed_window = window
             self._reason = "qualified"
+        elif (
+            self._min_tracking_fraction is not None
+            and not tracking_ok
+            and self._passed_window is None
+        ):
+            self._reason = "tracking"
 
     def result(self) -> HoldQualification:
         """Return the first passing, otherwise the best observed rolling window."""
@@ -337,4 +393,19 @@ class StandoffHoldReferee:
             motor_seen=self._motor_seen,
             eligible_samples=self._eligible_samples,
             reason=reason,
+            label=self._result_label,
+            tracking_fraction=None if window is None else window.tracking_fraction,
+            min_tracking_fraction=self._min_tracking_fraction,
+            guidance_input=self._guidance_input,
         )
+
+    def _tracking_fraction(self, start_time: float, first: _HoldSample, end: _HoldSample) -> float:
+        """Time-weighted tracking share of ``[start_time, end]`` from the running integral."""
+
+        start_tracked = first.cumulative_tracked_s
+        if start_time > first.sim_time and first.tracking:
+            start_tracked += start_time - first.sim_time
+        duration = end.sim_time - start_time
+        if duration <= 0.0:
+            return 0.0
+        return (end.cumulative_tracked_s - start_tracked) / duration
