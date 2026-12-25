@@ -21,9 +21,6 @@ pub struct SampleSource<'a> {
     pub cache: &'a TelemetryCache,
 }
 
-/// Samples a filter search tests per call, under a millisecond's worth.
-const MAX_TESTS_PER_CALL: usize = 2_000;
-
 /// A schematic's `max_age_ms` in database microseconds.
 pub fn max_age_us(max_age_ms: Option<u64>) -> Option<i64> {
     max_age_ms.map(|ms| i64::try_from(ms.saturating_mul(1_000)).unwrap_or(i64::MAX))
@@ -155,54 +152,42 @@ impl EqlSlot {
             .collect();
         // A filter with no match yet would otherwise re-test the whole recording
         // on every UI frame.
-        let seen = self.scan.take();
-        let seen = seen.map(|scan| scan.after_changes(src.cache, &self.ids, &inputs));
-        let (seen, previous) = match seen {
-            Some(scan) if scan.stale && scan.finished(from) => (None, scan.on.then_some(scan.low)),
-            Some(scan) => {
-                let previous = scan.previous;
-                (Some(scan), previous)
-            }
-            None => (None, None),
-        };
+        let seen = self
+            .scan
+            .take()
+            .and_then(|scan| scan.surviving(src.cache, &self.ids, &inputs))
+            .filter(|scan| scan.from <= from && scan.max_age_us == max_age_us);
 
         let mut scan = FilterScan {
-            low: from,
+            from,
             through: time.0,
-            on: false,
-            stale: false,
-            previous,
+            hit: None,
+            max_age_us,
             inputs,
         };
         let mut cursor = time.0;
-        let mut tests_left = MAX_TESTS_PER_CALL;
-        while let Some(sampled) = self
-            .ids
-            .iter()
-            .filter_map(|id| src.cache.sample_at_or_before(id, Timestamp(cursor)))
-            .map(|(sampled, _)| sampled.0)
-            .max()
-            .filter(|&sampled| sampled >= from)
-        {
+        loop {
             if let Some(seen) = &seen
-                && (seen.low..=seen.through).contains(&sampled)
+                && cursor <= seen.through
+                && seen.hit.is_none_or(|hit| hit <= cursor)
             {
+                scan.from = seen.from;
                 scan.through = scan.through.max(seen.through);
-                scan.stale = seen.stale;
-                if seen.finished(from) {
-                    (scan.low, scan.on) = (seen.low, seen.on);
-                    break;
-                }
-                cursor = seen.low - 1;
-                continue;
-            }
-            if tests_left == 0 {
-                scan.low = cursor.saturating_add(1);
+                scan.hit = seen.hit;
                 break;
             }
-            tests_left -= 1;
+            let Some(sampled) = self
+                .ids
+                .iter()
+                .filter_map(|id| src.cache.sample_at_or_before(id, Timestamp(cursor)))
+                .map(|(sampled, _)| sampled.0)
+                .max()
+                .filter(|&sampled| sampled >= from)
+            else {
+                break;
+            };
             if self.is_on(src, Timestamp(sampled), max_age_us) {
-                (scan.low, scan.on) = (sampled, true);
+                scan.hit = Some(sampled);
                 break;
             }
             let Some(before) = sampled.checked_sub(1) else {
@@ -210,16 +195,9 @@ impl EqlSlot {
             };
             cursor = before;
         }
-        let on_at = if scan.on {
-            Some(scan.low)
-        } else if scan.finished(from) {
-            None
-        } else {
-            scan.previous
-                .filter(|&at| at <= time.0 && self.is_on(src, Timestamp(at), max_age_us))
-        };
+        let hit = scan.hit;
         self.scan = Some(scan);
-        let on_at = Timestamp(on_at.filter(|&at| at >= from)?);
+        let on_at = Timestamp(hit.filter(|&at| at >= from)?);
         let next = self
             .ids
             .iter()
@@ -256,48 +234,36 @@ impl InputState {
     }
 }
 
-/// An [`EqlSlot::last_on`] search, newest sample first: the filter was off at
-/// every input sample in `low..=through`, except at `low` itself when `on`.
+/// Cached result of a complete [`EqlSlot::last_on`] scan over `from..=through`.
 #[derive(Clone)]
 struct FilterScan {
-    low: i64,
+    from: i64,
     through: i64,
-    on: bool,
-    /// Older history changed underneath. Finish anyway, then search again:
-    /// restarting for every backfill page would never get to the end.
-    stale: bool,
-    /// Answer of the last finished search, given until this one finishes.
-    previous: Option<i64>,
+    /// Newest input sample in `from..=through` where the filter was on.
+    hit: Option<i64>,
+    max_age_us: Option<i64>,
     inputs: Vec<InputState>,
 }
 
 impl FilterScan {
-    fn finished(&self, from: i64) -> bool {
-        self.on || self.low <= from
-    }
-
-    /// Drops what cache changes since this scan made untrue, or marks it stale
-    /// when they start below it.
-    fn after_changes(
+    /// Retains the prefix of `from..=through` unaffected by later cache changes.
+    fn surviving(
         mut self,
         cache: &TelemetryCache,
         ids: &[ComponentId],
         now: &[InputState],
-    ) -> Self {
+    ) -> Option<Self> {
         for ((id, then), now) in ids.iter().zip(&self.inputs).zip(now) {
-            let appended = (then.newest != now.newest).then(|| then.newest.min(now.newest));
-            let rewritten = cache
-                .changed_since(id, then.revision)
-                .map(|changed| changed.0.saturating_sub(1));
-            for intact in [appended, rewritten].into_iter().flatten() {
-                if intact < self.low {
-                    self.stale = true;
-                } else {
-                    self.through = self.through.min(intact);
-                }
+            if then.newest != now.newest {
+                self.through = self.through.min(then.newest.min(now.newest));
+            }
+            if let Some(changed) = cache.changed_since(id, then.revision) {
+                let before = changed.0.checked_sub(1)?;
+                self.through = self.through.min(before);
             }
         }
-        self
+        (self.through >= self.from && self.hit.is_none_or(|hit| hit <= self.through))
+            .then_some(self)
     }
 }
 
@@ -500,8 +466,6 @@ pub(crate) mod tests {
                             sampled.0 >= oldest && reference.is_on(src, sampled, max_age_us)
                         })
                     };
-                    // A search that history changed underneath runs once more.
-                    filter.last_on(src, Timestamp(time), max_age_us);
                     assert_eq!(
                         filter.last_on(src, Timestamp(time), max_age_us),
                         (0..=time).rfind(was_on).map(Timestamp),
@@ -549,62 +513,19 @@ pub(crate) mod tests {
             assert_eq!(filter.last_on(src, Timestamp(999), None), None);
         });
         let tested = |cache: &TelemetryCache| {
-            let scan = filter.scan.clone().unwrap();
-            let scan = scan.after_changes(cache, &[id], &[InputState::now(cache, &id)]);
-            (scan.through, scan.stale)
+            filter
+                .scan
+                .clone()
+                .unwrap()
+                .surviving(cache, &[id], &[InputState::now(cache, &id)])
+                .map(|scan| scan.through)
         };
-        assert_eq!(tested(&cache), (999, false));
+        assert_eq!(tested(&cache), Some(999));
         cache.insert_live(id, Timestamp(1_000), f64s(&[1.0]));
-        assert_eq!(tested(&cache), (999, false), "an append keeps all of it");
+        assert_eq!(tested(&cache), Some(999), "an append keeps all of it");
         cache.insert(id, Timestamp(-5), f64s(&[1.0]));
-        assert_eq!(
-            tested(&cache),
-            (-6, false),
-            "backfill keeps what precedes it"
-        );
-    }
-
-    #[test]
-    fn a_distant_match_shows_while_older_history_is_still_loading() {
-        let ctx = context(&[("d.a", PrimType::F64, 1)]);
-        let id = ComponentId::new("d.a");
-        let mut cache = TelemetryCache::default();
-        let newest = 3 * MAX_TESTS_PER_CALL as i64;
-        for ts in 0..=newest {
-            cache.insert(id, Timestamp(ts), f64s(&[if ts == 0 { 1.0 } else { 0.0 }]));
-        }
-        let mut filter = slot("d.a", &ctx);
-        let mut first_shown = None;
-        for call in 0..40 {
-            // A page big enough that the cache only reports "something changed".
-            for ts in 0..300 {
-                cache.insert(id, Timestamp(-(call * 300 + ts + 1)), f64s(&[0.0]));
-            }
-            with_source(&cache, &[], |src| {
-                let shown = filter.last_on(src, Timestamp(newest), None);
-                match first_shown {
-                    None => first_shown = shown.map(|_| call),
-                    Some(_) => assert_eq!(shown, Some(Timestamp(0)), "call {call}"),
-                }
-            });
-        }
-        assert_eq!(first_shown, Some(3), "found as if nothing were loading");
-    }
-
-    #[test]
-    fn a_long_first_search_finishes_over_several_calls() {
-        let ctx = context(&[("d.a", PrimType::F64, 1)]);
-        let id = ComponentId::new("d.a");
-        let mut cache = TelemetryCache::default();
-        let newest = 3 * MAX_TESTS_PER_CALL as i64;
-        for ts in 0..=newest {
-            cache.insert(id, Timestamp(ts), f64s(&[if ts == 0 { 1.0 } else { 0.0 }]));
-        }
-        let mut filter = slot("d.a", &ctx);
-        with_source(&cache, &[], |src| {
-            let mut search = || filter.last_on(src, Timestamp(newest), None);
-            assert_eq!([search(), search(), search()], [None; 3]);
-            assert_eq!(search(), Some(Timestamp(0)), "on until the next sample");
-        });
+        assert_eq!(tested(&cache), Some(-6), "backfill keeps what precedes it");
+        cache.remove_series(&id);
+        assert_eq!(tested(&cache), None, "removal invalidates the scan");
     }
 }
