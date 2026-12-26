@@ -20,6 +20,12 @@ pub const VISIBLE_PREFETCH_LIMIT: usize = 4096;
 pub const VISIBLE_PREFETCH_LIMIT: usize = 8192;
 const MAX_VISIBLE_PREFETCH_IN_FLIGHT: usize = 32;
 const PREFETCH_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Maximum lag behind the live window end considered "live tail" for pacing.
+/// Larger uncovered gaps (e.g. late-connect catch-up or cold seeks) fetch immediately.
+const LIVE_TAIL_GAP_MICROS: i64 = 500_000;
+/// Cadence for re-polling uncovered live-tail gaps during active recording
+/// (live inserts intentionally never mark coverage).
+const LIVE_TAIL_PREFETCH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Identifies logical sparse-prefetch requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,12 +67,15 @@ pub enum PrefetchRequestState {
 #[derive(Resource, Default)]
 pub struct VisiblePrefetchState {
     pub requests: HashMap<PrefetchKey, PrefetchRequestState>,
+    /// Last live-recording window fetch per component: `(range_start, gap_start, instant)`.
+    live_tail_fetched: HashMap<ComponentId, (i64, i64, Instant)>,
     next_attempt: u64,
 }
 
 impl VisiblePrefetchState {
     pub fn clear_in_flight(&mut self) {
         self.requests.clear();
+        self.live_tail_fetched.clear();
     }
 
     pub fn request_count(&self) -> usize {
@@ -133,6 +142,50 @@ impl VisiblePrefetchState {
     pub fn cancel_component(&mut self, component_id: ComponentId) {
         self.requests
             .retain(|key, _| key.component_id() != component_id);
+        self.live_tail_fetched.remove(&component_id);
+    }
+
+    pub fn has_window_in_flight(&self, component_id: ComponentId) -> bool {
+        self.requests.iter().any(|(key, state)| {
+            matches!(key, PrefetchKey::Window { component_id: id, .. } if *id == component_id)
+                && matches!(state, PrefetchRequestState::InFlight(_))
+        })
+    }
+
+    fn should_pace_live_tail(
+        &self,
+        component_id: ComponentId,
+        sync_range: &Range<Timestamp>,
+        gap_start: Timestamp,
+        is_recording: bool,
+        now: Instant,
+    ) -> bool {
+        if !is_recording {
+            return false;
+        }
+        let Some(&(prev_start, prev_gap, last_at)) = self.live_tail_fetched.get(&component_id)
+        else {
+            return false;
+        };
+        if prev_start != sync_range.start.0
+            || now.duration_since(last_at) >= LIVE_TAIL_PREFETCH_INTERVAL
+        {
+            return false;
+        }
+        let near_live_tip = sync_range.end.0.saturating_sub(gap_start.0) <= LIVE_TAIL_GAP_MICROS;
+        let unchanged_sparse_tail = gap_start.0 == prev_gap;
+        near_live_tip || unchanged_sparse_tail
+    }
+
+    fn record_live_tail_fetch(
+        &mut self,
+        component_id: ComponentId,
+        sync_range_start: i64,
+        gap_start: i64,
+        now: Instant,
+    ) {
+        self.live_tail_fetched
+            .insert(component_id, (sync_range_start, gap_start, now));
     }
 
     fn remove(&mut self, key: PrefetchKey) {
@@ -447,12 +500,14 @@ fn prefetch_visible_blocks(
 
 /// Prefetch only plot/3D consumers (`fetch_ids`); monitors/viewport/arrows are
 /// allowlisted in `update_series_fetch_priority` and filled by live + begin→end backfill.
+#[allow(clippy::too_many_arguments)]
 pub fn prefetch_visible_window(
     sync_range: &Range<Timestamp>,
     range_key: (i64, i64),
     fetch_ids: &HashSet<ComponentId>,
     series_store: &TelemetryCache,
     schema_reg: &ComponentSchemaRegistry,
+    is_recording: bool,
     prefetch: &mut VisiblePrefetchState,
     commands: &mut Commands,
 ) {
@@ -510,9 +565,16 @@ pub fn prefetch_visible_window(
             prefetch.remove(key);
             continue;
         };
+        let now = Instant::now();
+        if prefetch.should_pace_live_tail(component_id, sync_range, gap_start, is_recording, now) {
+            continue;
+        }
         let Some(attempt) = prefetch.begin(key) else {
             continue;
         };
+        if is_recording {
+            prefetch.record_live_tail_fetch(component_id, sync_range.start.0, gap_start.0, now);
+        }
         send_visible_prefetch_page(
             key,
             attempt,
@@ -612,19 +674,26 @@ fn apply_visible_prefetch_payload_inner(
     {
         return VisiblePageOutcome::Invalid;
     }
-    for (i, &timestamp) in timestamps.iter().enumerate() {
-        if timestamps.get(i + 1) == Some(&timestamp) {
-            continue;
-        }
-        let offset = i * elem_size;
-        let Ok(view) = ComponentView::try_from_bytes_shape(
-            &buf[offset..offset + elem_size],
-            schema.shape(),
-            schema.prim_type(),
-        ) else {
-            return VisiblePageOutcome::Invalid;
-        };
-        series_store.insert(component_id, timestamp, ComponentValue::from_view(view));
+    if series_store
+        .try_insert_batch(
+            component_id,
+            timestamps
+                .iter()
+                .enumerate()
+                .filter(|(i, timestamp)| timestamps.get(i + 1) != Some(*timestamp))
+                .map(|(i, &timestamp)| {
+                    let offset = i * elem_size;
+                    ComponentView::try_from_bytes_shape(
+                        &buf[offset..offset + elem_size],
+                        schema.shape(),
+                        schema.prim_type(),
+                    )
+                    .map(|view| (timestamp, ComponentValue::from_view(view)))
+                }),
+        )
+        .is_err()
+    {
+        return VisiblePageOutcome::Invalid;
     }
     let mark_final = |store: &mut TelemetryCache| {
         if certify_empty_tail {
@@ -918,6 +987,7 @@ mod coverage_tests {
             &HashSet::from([ComponentId(2)]),
             &TelemetryCache::default(),
             &ComponentSchemaRegistry::default(),
+            false,
             &mut prefetch,
             &mut world.commands(),
         );
@@ -1133,5 +1203,109 @@ mod coverage_tests {
             panic!("expected F64");
         };
         assert_eq!(arr.buf.as_buf()[0], 42.0);
+    }
+
+    #[test]
+    fn large_prefetch_page_preserves_exact_changed_since_without_overflow() {
+        let id = ComponentId(983);
+        let mut cache = TelemetryCache::default();
+        let mut schemas = ComponentSchemaRegistry::default();
+        schemas.0.insert(
+            id,
+            impeller::schema::Schema::new(impeller::types::PrimType::F64, [0usize; 0]).unwrap(),
+        );
+        // Pre-populate a live tip at the start and end of the page.
+        cache.insert_live(
+            id,
+            Timestamp(1_000),
+            ComponentValue::F64(nox::array![0.0f64].to_dyn()),
+        );
+        cache.insert_live(
+            id,
+            Timestamp(2_000),
+            ComponentValue::F64(nox::array![1000.0f64].to_dyn()),
+        );
+        let seen = cache.revision(&id);
+
+        // Apply a 1,000-sample page (> SERIES_REVISION_LOG_LEN = 256) covering [1_000..=2_000].
+        let ts: Vec<Timestamp> = (1_000..=2_000).map(Timestamp).collect();
+        let mut buf = Vec::with_capacity(ts.len() * 8);
+        for (i, _) in ts.iter().enumerate() {
+            buf.extend_from_slice(&(i as f64).to_le_bytes());
+        }
+        let outcome = apply_visible_prefetch_payload(
+            &ts,
+            &buf,
+            id,
+            Timestamp(1_000),
+            Timestamp(2_001),
+            VISIBLE_PREFETCH_LIMIT,
+            &mut cache,
+            &schemas,
+        );
+        assert_eq!(outcome, VisiblePageOutcome::Complete);
+        assert_eq!(cache.changed_since(&id, seen), Some(Timestamp(1_001)));
+
+        // Re-applying the exact same page (all duplicates) leaves revision untouched.
+        let after = cache.revision(&id);
+        let outcome2 = apply_visible_prefetch_payload(
+            &ts,
+            &buf,
+            id,
+            Timestamp(1_000),
+            Timestamp(2_001),
+            VISIBLE_PREFETCH_LIMIT,
+            &mut cache,
+            &schemas,
+        );
+        assert_eq!(outcome2, VisiblePageOutcome::Complete);
+        assert_eq!(cache.changed_since(&id, after), None);
+    }
+
+    #[test]
+    fn live_tail_prefetch_paces_tip_and_sparse_tails_but_not_seeks_or_large_gaps() {
+        let id = ComponentId(984);
+        let mut state = VisiblePrefetchState::default();
+        let t0 = Instant::now();
+        let range = Timestamp(0)..Timestamp(10_000_000);
+
+        // First live fetch is never paced.
+        assert!(!state.should_pace_live_tail(id, &range, Timestamp(9_900_000), true, t0));
+        state.record_live_tail_fetch(id, 0, 9_900_000, t0);
+
+        // Within 250 ms at the moving live tip: paced.
+        let soon = t0 + Duration::from_millis(50);
+        let next_range = Timestamp(0)..Timestamp(10_050_000);
+        assert!(state.should_pace_live_tail(id, &next_range, Timestamp(9_950_000), true, soon));
+
+        // Closed recording is never paced.
+        assert!(!state.should_pace_live_tail(id, &next_range, Timestamp(9_950_000), false, soon));
+
+        // Seek / start change is never paced.
+        let seek_range = Timestamp(2_000_000)..Timestamp(10_050_000);
+        assert!(!state.should_pace_live_tail(id, &seek_range, Timestamp(9_950_000), true, soon));
+
+        // After pacing interval elapses: fetch immediately so 120 Hz gaps still heal.
+        let later = t0 + LIVE_TAIL_PREFETCH_INTERVAL;
+        assert!(!state.should_pace_live_tail(id, &next_range, Timestamp(9_950_000), true, later));
+
+        // Late-connect advancing large gap (>500 ms behind tip with advancing gap_start): immediate.
+        state.record_live_tail_fetch(id, 0, 0, t0);
+        assert!(!state.should_pace_live_tail(
+            id,
+            &(Timestamp(0)..Timestamp(20_000_000)),
+            Timestamp(1_000_000),
+            true,
+            soon
+        ));
+
+        // Sparse live component whose gap_start did not advance (empty tail): paced.
+        assert!(state.should_pace_live_tail(
+            id,
+            &(Timestamp(0)..Timestamp(20_000_000)),
+            Timestamp(0),
+            true,
+            soon
+        ));
     }
 }

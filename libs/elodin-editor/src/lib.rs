@@ -974,7 +974,7 @@ impl Plugin for EditorPlugin {
             )
             .add_systems(
                 Update,
-                impeller_bevy::backfill_cache.after(crate::ui::plot::update_series_fetch_priority),
+                impeller_bevy::backfill_cache.after(crate::ui::plot::queue_timestamp_read),
             )
             .add_systems(
                 Update,

@@ -49,7 +49,17 @@ pub fn supports(expr: &Expr) -> bool {
         Expr::Formula(formula, inner) => {
             matches!(
                 formula.name(),
-                "sqrt" | "abs" | "degrees" | "arccos" | "sign" | "cast" | "norm" | "atan2" | "clip"
+                "sqrt"
+                    | "abs"
+                    | "degrees"
+                    | "arccos"
+                    | "sign"
+                    | "cast"
+                    | "norm"
+                    | "atan2"
+                    | "clip"
+                    | "linear"
+                    | "angular"
             ) && supports(inner)
         }
         Expr::Time(_) | Expr::StringLiteral(_) | Expr::Last(_, _) | Expr::First(_, _) => false,
@@ -177,6 +187,14 @@ fn formula_eval(
             let min = scalar(evaluate(&elements[1], component)?, "clip")?;
             let max = scalar(evaluate(&elements[2], component)?, "clip")?;
             Ok(value.map(|value| clip_sample(value, min, max)))
+        }
+        "linear" | "angular" => {
+            let EvalValue::Vector(values) = evaluate(inner, component)? else {
+                return Err(EvalError::RequiresVector(name));
+            };
+            let range = crate::spatial_slice_range(name, values.len())
+                .ok_or(EvalError::UnsupportedFormula(name))?;
+            Ok(EvalValue::Vector(values[range].to_vec()))
         }
         _ => Err(EvalError::UnsupportedFormula(name)),
     }
@@ -312,5 +330,61 @@ mod tests {
             panic!("clip of a scalar should stay scalar");
         };
         assert!(value.is_nan());
+    }
+
+    #[test]
+    fn evaluates_spatial_linear_and_angular_slices() {
+        let pos = Arc::new(Component::new(
+            "drone.world_pos".to_string(),
+            ComponentId::new("drone.world_pos"),
+            Schema::new(PrimType::F64, vec![7_u64]).unwrap(),
+        ));
+        let vel = Arc::new(Component::new(
+            "drone.world_vel".to_string(),
+            ComponentId::new("drone.world_vel"),
+            Schema::new(PrimType::F64, vec![6_u64]).unwrap(),
+        ));
+        let ctx = Context::from_leaves([pos, vel], Timestamp(0), Timestamp(1));
+        let values = HashMap::from([
+            (
+                ComponentId::new("drone.world_pos"),
+                EvalValue::Vector(vec![0.0, 0.0, 0.0, 1.0, 3.0, 4.0, 12.0]),
+            ),
+            (
+                ComponentId::new("drone.world_vel"),
+                EvalValue::Vector(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            ),
+        ]);
+        let eval_str = |s: &str| {
+            let expr = ctx.parse_str(s).unwrap();
+            assert!(supports(&expr), "{s} should be supported by eval");
+            evaluate(&expr, &|part| {
+                values
+                    .get(&part.id)
+                    .cloned()
+                    .ok_or_else(|| EvalError::MissingComponent(part.name.clone()))
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            eval_str("drone.world_pos.linear()"),
+            EvalValue::Vector(vec![3.0, 4.0, 12.0])
+        );
+        assert_eq!(
+            eval_str("drone.world_pos.angular()"),
+            EvalValue::Vector(vec![0.0, 0.0, 0.0, 1.0])
+        );
+        assert_eq!(
+            eval_str("drone.world_vel.linear()"),
+            EvalValue::Vector(vec![4.0, 5.0, 6.0])
+        );
+        assert_eq!(
+            eval_str("drone.world_vel.angular()"),
+            EvalValue::Vector(vec![1.0, 2.0, 3.0])
+        );
+        assert_eq!(
+            eval_str("drone.world_pos.linear().norm()"),
+            EvalValue::Scalar(13.0)
+        );
     }
 }

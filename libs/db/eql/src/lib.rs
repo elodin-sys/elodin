@@ -41,7 +41,7 @@ pub mod formulas;
 use formulas::{FormulaRegistry, create_default_registry};
 
 pub use bevy_geo_frames::GeoFrame;
-pub use formulas::{CastTarget, Formula, FrameConversion, FrameConvertKind};
+pub use formulas::{CastTarget, Formula, FrameConversion, FrameConvertKind, spatial_slice_range};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AstNode<'input> {
