@@ -131,13 +131,18 @@ impl PlotDataComponent {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn push_value(
         &mut self,
+        component_id: ComponentId,
         component_view: ComponentView<'_>,
         assets: &mut Assets<Line>,
         timestamp: Timestamp,
         earliest_timestamp: Timestamp,
         archive_enabled: bool,
+        series_store: Option<&TelemetryCache>,
+        selected_range: Option<&Range<Timestamp>>,
+        following_latest: bool,
     ) {
         for (i, new_value) in component_view.iter().enumerate() {
             let Some(line) = self.lines.get(&i) else {
@@ -145,9 +150,16 @@ impl PlotDataComponent {
             };
             let new_value = new_value.as_f32();
             let mut line = assets.get_mut(line.id()).expect("missing line asset");
-            // Only accept data at timestamps beyond all existing data for this
-            // line. Live FixedRate snapshots can repeat the playhead timestamp;
-            // skipping already-covered times keeps the tip monotonic.
+            if !live_sample_in_projected_window(
+                &line.data,
+                series_store,
+                component_id,
+                timestamp,
+                selected_range,
+                following_latest,
+            ) {
+                continue;
+            }
             let mut accepted = false;
             if let Some(last) = line.data.last() {
                 if timestamp <= last.summary.end_timestamp {
@@ -164,12 +176,46 @@ impl PlotDataComponent {
                 let new_chunk = Chunk::from_initial_value(timestamp, earliest_timestamp, new_value);
                 line.data.insert(new_chunk);
             }
-            // Archive mirrors exactly the sequence accepted by the view. Monotonicity of raw is
-            // enforced by `push_raw` itself, so re-ingestion of historical timestamps (already
-            // rejected above) is doubly safe.
             line.data.push_raw(archive_enabled, timestamp, new_value);
         }
     }
+}
+
+/// Only accept live pushes that extend the line's projected window contiguously;
+/// out-of-window snapshots (e.g. from stream filter updates during playback)
+/// would weld a future timestamp onto the tail chunk and stall Extend syncs.
+fn live_sample_in_projected_window(
+    tree: &LineTree<f32>,
+    series_store: Option<&TelemetryCache>,
+    component_id: ComponentId,
+    timestamp: Timestamp,
+    selected_range: Option<&Range<Timestamp>>,
+    following_latest: bool,
+) -> bool {
+    let Some(projected) = tree.projected_range.as_ref() else {
+        return false;
+    };
+    if timestamp < projected.start || timestamp >= projected.end {
+        return false;
+    }
+    if !following_latest && selected_range.is_some_and(|range| timestamp >= range.end) {
+        return false;
+    }
+    let tree_tip = tree.latest_sample_timestamp();
+    if tree_tip.is_some_and(|last| timestamp <= last) {
+        return false;
+    }
+    let Some(series) = series_store.and_then(|store| store.series(&component_id)) else {
+        return true;
+    };
+    let after = match tree_tip {
+        Some(last) => std::ops::Bound::Excluded(last),
+        None => std::ops::Bound::Included(projected.start),
+    };
+    series
+        .range((after, std::ops::Bound::Excluded(timestamp)))
+        .next()
+        .is_none()
 }
 
 #[derive(Resource, Clone, Default)]
@@ -379,13 +425,19 @@ impl PlotLineUsers {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn pkt_handler(
     PacketHandlerInput { packet, registry }: PacketHandlerInput,
     mut collected_graph_data: ResMut<CollectedGraphData>,
     mut lines: ResMut<Assets<Line>>,
     earliest_timestamp: Res<EarliestTimestamp>,
     curve_compress: Res<CurveCompressSettings>,
+    series_store: Option<Res<TelemetryCache>>,
+    selected_range: Option<Res<SelectedTimeRange>>,
+    latest_follow: Option<Res<crate::ui::timeline::LatestFollow>>,
 ) {
+    let following_latest = latest_follow.is_some_and(|follow| follow.0);
+    let selected = selected_range.as_ref().map(|range| &range.0);
     if let OwnedPacket::Table(table) = packet
         && let Err(err) = table.sink(
             registry,
@@ -395,11 +447,15 @@ pub fn pkt_handler(
                 };
                 if let Some(timestamp) = timestamp {
                     plot_data.push_value(
+                        component_id,
                         view,
                         &mut lines,
                         timestamp,
                         earliest_timestamp.0,
                         curve_compress.archive_enabled,
+                        series_store.as_deref(),
+                        selected,
+                        following_latest,
                     );
                 }
             },
@@ -4737,6 +4793,153 @@ mod tests {
         assert_eq!(
             tree.get_nearest(Timestamp(5_500)).map(|(ts, _)| ts),
             Some(Timestamp(5_500))
+        );
+    }
+
+    #[test]
+    fn push_value_ignores_out_of_window_live_tip_so_playback_extends_cleanly() {
+        let mut cache = TelemetryCache::default();
+        let id = ComponentId::new("test.live_tip_during_playback");
+        for sec in 0..=80 {
+            insert_f64(&mut cache, id, sec * 1_000_000, sec as f64);
+        }
+
+        let mut assets = Assets::<Line>::default();
+        let handle = assets.add(Line::default());
+        let mut component = PlotDataComponent::new("test", vec!["v".to_string()]);
+        component.lines.insert(0, handle.clone());
+
+        let mut verified = HashMap::new();
+        let initial = Timestamp(5_300_000)..Timestamp(15_400_000);
+        {
+            let mut line = assets.get_mut(handle.id()).unwrap();
+            sync_line(&cache, id, &initial, &mut line.data, &mut verified);
+            assert_eq!(
+                line.data.latest_sample_timestamp(),
+                Some(Timestamp(15_000_000))
+            );
+        }
+
+        // Stream filter update delivers a live tip snapshot far past the playback window.
+        let tip_val = ComponentValue::F64(nox::array![80.0].to_dyn());
+        let selected = Timestamp(5_300_000)..Timestamp(15_300_000);
+        component.push_value(
+            id,
+            tip_val.as_view(),
+            &mut assets,
+            Timestamp(80_000_000),
+            Timestamp(0),
+            false,
+            Some(&cache),
+            Some(&selected),
+            false,
+        );
+
+        let mut line = assets.get_mut(handle.id()).unwrap();
+        assert_eq!(
+            line.data.latest_sample_timestamp(),
+            Some(Timestamp(15_000_000)),
+            "out-of-window live tip must not be welded onto the playback chunk"
+        );
+
+        // Sliding playback forward must continue extending from TelemetryCache.
+        for step in 1..=50 {
+            let start = Timestamp(5_300_000 + step * 100_000);
+            let end = Timestamp(15_400_000 + step * 100_000);
+            sync_line(&cache, id, &(start..end), &mut line.data, &mut verified);
+        }
+        assert_eq!(
+            line.data.latest_sample_timestamp(),
+            Some(Timestamp(20_000_000))
+        );
+        assert_eq!(
+            line.data.get_nearest(Timestamp(20_000_000)),
+            Some((Timestamp(20_000_000), &20.0))
+        );
+    }
+
+    #[test]
+    fn push_value_accepts_contiguous_live_follow_and_rejects_gapped_tip() {
+        let mut cache = TelemetryCache::default();
+        let id = ComponentId::new("test.live_follow_contiguity");
+        for i in 0..10 {
+            cache.insert_live(
+                id,
+                Timestamp(i * 1_000),
+                ComponentValue::F64(nox::array![i as f64].to_dyn()),
+            );
+        }
+
+        let mut assets = Assets::<Line>::default();
+        let handle = assets.add(Line::default());
+        let mut component = PlotDataComponent::new("test", vec!["v".to_string()]);
+        component.lines.insert(0, handle.clone());
+
+        let mut verified = HashMap::new();
+        let need = Timestamp(0)..Timestamp(20_000);
+        {
+            let mut line = assets.get_mut(handle.id()).unwrap();
+            sync_line(&cache, id, &need, &mut line.data, &mut verified);
+        }
+
+        // Contiguous live tick inside projected window is accepted directly.
+        let v10 = ComponentValue::F64(nox::array![10.0].to_dyn());
+        component.push_value(
+            id,
+            v10.as_view(),
+            &mut assets,
+            Timestamp(10_000),
+            Timestamp(0),
+            false,
+            Some(&cache),
+            Some(&need),
+            true,
+        );
+        assert_eq!(
+            assets
+                .get(handle.id())
+                .unwrap()
+                .data
+                .latest_sample_timestamp(),
+            Some(Timestamp(10_000))
+        );
+
+        // If TelemetryCache already holds an intermediate sample (e.g. from while paused),
+        // jumping past it is rejected so sync_line appends continuously.
+        cache.insert_live(id, Timestamp(10_000), v10);
+        cache.insert_live(
+            id,
+            Timestamp(11_000),
+            ComponentValue::F64(nox::array![11.0].to_dyn()),
+        );
+        let v12 = ComponentValue::F64(nox::array![12.0].to_dyn());
+        component.push_value(
+            id,
+            v12.as_view(),
+            &mut assets,
+            Timestamp(12_000),
+            Timestamp(0),
+            false,
+            Some(&cache),
+            Some(&need),
+            true,
+        );
+        assert_eq!(
+            assets
+                .get(handle.id())
+                .unwrap()
+                .data
+                .latest_sample_timestamp(),
+            Some(Timestamp(10_000))
+        );
+
+        cache.insert_live(id, Timestamp(12_000), v12);
+        let mut line = assets.get_mut(handle.id()).unwrap();
+        sync_line(&cache, id, &need, &mut line.data, &mut verified);
+        assert_eq!(line.data.total_points(), 13);
+        assert_eq!(
+            line.data.get_nearest(Timestamp(11_000)),
+            Some((Timestamp(11_000), &11.0))
         );
     }
 
