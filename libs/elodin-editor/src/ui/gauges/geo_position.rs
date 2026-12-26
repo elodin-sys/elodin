@@ -78,7 +78,11 @@ impl WidgetSystem for GeoPositionGaugeWidget<'_, '_> {
 
         let ts = current_timestamp.0;
         let value = binding.resolve(&entity_map, &values, &telemetry_cache, ts);
-        let title = super::gauge_title(&binding.eql, &pane.name, "Position Gauge");
+        let title = super::gauge_title(
+            &binding.eql,
+            pane.name.as_deref(),
+            super::GEO_POSITION_DEFAULT_NAME,
+        );
         // Keep inherit (`source = None`) live against `Coordinate` changes.
         let source = data.effective_source(coordinate.0);
         let combo_id = egui::Id::new(("geo_position_gauge_display", pane.entity));

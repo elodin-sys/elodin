@@ -121,7 +121,7 @@ impl SchematicParam<'_, '_> {
             Pane::Monitor(monitor) => Some(monitor.name.clone()),
             Pane::GeoPositionGauge(gauge)
             | Pane::OrientationGauge(gauge)
-            | Pane::HorizonGauge(gauge) => Some(gauge.name.clone()),
+            | Pane::HorizonGauge(gauge) => gauge.name.clone(),
             Pane::QueryTable(table) => Some(table.name.clone()),
             Pane::QueryPlot(plot) => self
                 .graph_states
