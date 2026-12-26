@@ -696,6 +696,16 @@ pub enum Panel {
     TelemetryPanel(TelemetryPanel),
 }
 
+fn gauge_label<'a>(name: Option<&'a str>, eql: &'a str, default: &'a str) -> &'a str {
+    name.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let eql = eql.trim();
+            (!eql.is_empty()).then_some(eql)
+        })
+        .unwrap_or(default)
+}
+
 impl Panel {
     pub fn label(&self) -> &str {
         match self {
@@ -706,9 +716,15 @@ impl Panel {
             Panel::ComponentMonitor(monitor) => {
                 monitor.name.as_deref().unwrap_or(&monitor.component_name)
             }
-            Panel::GeoPositionGauge(gauge) => gauge.name.as_deref().unwrap_or("Position Gauge"),
-            Panel::OrientationGauge(gauge) => gauge.name.as_deref().unwrap_or("Orientation Gauge"),
-            Panel::HorizonGauge(gauge) => gauge.name.as_deref().unwrap_or("Horizon Gauge"),
+            Panel::GeoPositionGauge(gauge) => {
+                gauge_label(gauge.name.as_deref(), &gauge.eql, "Position Gauge")
+            }
+            Panel::OrientationGauge(gauge) => {
+                gauge_label(gauge.name.as_deref(), &gauge.eql, "Orientation Gauge")
+            }
+            Panel::HorizonGauge(gauge) => {
+                gauge_label(gauge.name.as_deref(), &gauge.eql, "Horizon Gauge")
+            }
             Panel::ActionPane(action_pane) => action_pane.name.as_str(),
             Panel::QueryTable(query_table) => query_table.name.as_deref().unwrap_or("Query Table"),
             Panel::QueryPlot(query_plot) => &query_plot.name,
@@ -2762,5 +2778,26 @@ mod tests {
             artifact.hash_payload().unwrap(),
             artifact.hash_payload().unwrap()
         );
+    }
+
+    #[test]
+    fn gauge_panel_label_falls_back_from_name_to_eql_to_default() {
+        let mut gauge = HorizonGauge {
+            eql: "bdx.world_pos".into(),
+            source: None,
+            reference: None,
+            name: Some("ADI".into()),
+            node_id: NodeId::default(),
+        };
+        assert_eq!(Panel::HorizonGauge(gauge.clone()).label(), "ADI");
+
+        gauge.name = None;
+        assert_eq!(Panel::HorizonGauge(gauge.clone()).label(), "bdx.world_pos");
+
+        gauge.name = Some("  ".into());
+        assert_eq!(Panel::HorizonGauge(gauge.clone()).label(), "bdx.world_pos");
+
+        gauge.eql = "  ".into();
+        assert_eq!(Panel::HorizonGauge(gauge).label(), "Horizon Gauge");
     }
 }
