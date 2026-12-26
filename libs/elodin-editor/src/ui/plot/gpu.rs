@@ -1256,12 +1256,15 @@ fn extract_lines(
                     (index_buffer, values_bind_group)
                 };
                 let content_gen = line.content_gen();
-                let range_key = (
-                    selected_span_micros,
-                    clip_range.start.0,
-                    clip_range.end.0,
-                    width.0 as i64,
-                );
+                let range_key = match &line {
+                    LineMut::Timeseries(_) => (
+                        selected_span_micros,
+                        clip_range.start.0,
+                        clip_range.end.0,
+                        width.0 as i64,
+                    ),
+                    LineMut::XY(_) => (0, 0, 0, width.0 as i64),
+                };
                 let prev_key = cached.and_then(|g| {
                     let (sa, sb) = g.last_index_range?;
                     let (ca, cb) = g.last_clip_range?;

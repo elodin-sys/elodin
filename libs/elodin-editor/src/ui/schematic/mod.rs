@@ -928,13 +928,36 @@ pub trait EqlExt {
     fn frame_conversion_name(&self) -> Option<&'static str>;
 }
 
+fn spatial_slice_part<'a>(
+    formula_name: &str,
+    inner: &'a eql::Expr,
+) -> Option<(&'a eql::ComponentPart, std::ops::Range<usize>)> {
+    let eql::Expr::ComponentPart(part) = inner else {
+        return None;
+    };
+    let comp = part.component.as_ref()?;
+    let dims = comp.schema.dim();
+    if dims.is_empty() {
+        return None;
+    }
+    let n_elems: usize = dims.iter().copied().map(|d| d as usize).product();
+    let range = eql::spatial_slice_range(formula_name, n_elems)?;
+    Some((part, range))
+}
+
 impl EqlExt for eql::Expr {
     fn requires_plot_evaluation(&self) -> bool {
         match self {
-            eql::Expr::Formula(_, _) | eql::Expr::BinaryOp(_, _, _) => true,
-            eql::Expr::ArrayAccess(expr, _)
-            | eql::Expr::Last(expr, _)
-            | eql::Expr::First(expr, _) => expr.requires_plot_evaluation(),
+            eql::Expr::Formula(formula, inner) => {
+                spatial_slice_part(formula.name(), inner).is_none()
+            }
+            eql::Expr::BinaryOp(_, _, _) => true,
+            eql::Expr::ArrayAccess(expr, i) => match &**expr {
+                eql::Expr::Formula(formula, inner) => !spatial_slice_part(formula.name(), inner)
+                    .is_some_and(|(_, range)| *i < range.len()),
+                _ => expr.requires_plot_evaluation(),
+            },
+            eql::Expr::Last(expr, _) | eql::Expr::First(expr, _) => expr.requires_plot_evaluation(),
             eql::Expr::Tuple(exprs) => exprs.iter().any(|e| e.requires_plot_evaluation()),
             eql::Expr::ComponentPart(_)
             | eql::Expr::Time(_)
@@ -995,6 +1018,19 @@ impl EqlExt for eql::Expr {
                             ElementAffine::default(),
                         )]
                     }
+                    eql::Expr::Formula(formula, inner) => {
+                        if let Some((part, range)) = spatial_slice_part(formula.name(), inner)
+                            && *i < range.len()
+                        {
+                            vec![(
+                                ComponentPath::from_name(&part.name),
+                                range.start + *i,
+                                ElementAffine::default(),
+                            )]
+                        } else {
+                            expr.to_graph_component_affines()
+                        }
+                    }
                     // For formulas or binary ops, extract components recursively
                     _ => expr.to_graph_component_affines(),
                 }
@@ -1039,7 +1075,13 @@ impl EqlExt for eql::Expr {
                 components.extend(right.to_graph_component_affines());
                 components
             }
-            eql::Expr::Formula(_, expr) => {
+            eql::Expr::Formula(formula, expr) => {
+                if let Some((part, range)) = spatial_slice_part(formula.name(), expr) {
+                    let path = ComponentPath::from_name(&part.name);
+                    return range
+                        .map(|i| (path.clone(), i, ElementAffine::default()))
+                        .collect();
+                }
                 // Extract components from the formula's receiver/operand. The
                 // formula itself is not affine, so the transform is dropped.
                 expr.to_graph_component_affines()
@@ -1289,6 +1331,93 @@ mod frame_conversion_tests {
             .parse_str("(rocket.world_pos[4], rocket.world_pos[5])")
             .unwrap();
         assert_eq!(expr.frame_conversion_name(), None);
+    }
+
+    #[test]
+    fn spatial_linear_and_angular_map_to_direct_component_slices() {
+        let pos = Arc::new(eql::Component::new(
+            "drone.world_pos".to_string(),
+            ComponentId::new("drone.world_pos"),
+            Schema::new(PrimType::F64, vec![7u64]).unwrap(),
+        ));
+        let vel = Arc::new(eql::Component::new(
+            "drone.world_vel".to_string(),
+            ComponentId::new("drone.world_vel"),
+            Schema::new(PrimType::F64, vec![6u64]).unwrap(),
+        ));
+        let ctx = eql::Context::from_leaves([pos, vel], Timestamp(0), Timestamp(1000));
+
+        let pos_lin = ctx.parse_str("drone.world_pos.linear()").unwrap();
+        assert!(!pos_lin.requires_plot_evaluation());
+        assert_eq!(
+            pos_lin
+                .to_graph_components()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect::<Vec<_>>(),
+            vec![4, 5, 6]
+        );
+
+        let vel_lin = ctx.parse_str("drone.world_vel.linear()").unwrap();
+        assert!(!vel_lin.requires_plot_evaluation());
+        assert_eq!(
+            vel_lin
+                .to_graph_components()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect::<Vec<_>>(),
+            vec![3, 4, 5]
+        );
+
+        let pos_ang = ctx.parse_str("drone.world_pos.angular()").unwrap();
+        assert!(!pos_ang.requires_plot_evaluation());
+        assert_eq!(
+            pos_ang
+                .to_graph_components()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+
+        let vel_ang = ctx.parse_str("drone.world_vel.angular()").unwrap();
+        assert!(!vel_ang.requires_plot_evaluation());
+        assert_eq!(
+            vel_ang
+                .to_graph_components()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        let both = ctx
+            .parse_str("(drone.world_pos.linear(), drone.world_vel.linear())")
+            .unwrap();
+        assert!(!both.requires_plot_evaluation());
+        assert_eq!(
+            both.to_graph_components()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect::<Vec<_>>(),
+            vec![4, 5, 6, 3, 4, 5]
+        );
+
+        let pos_z = eql::Expr::ArrayAccess(Box::new(pos_lin), 2);
+        assert!(!pos_z.requires_plot_evaluation());
+        assert_eq!(
+            pos_z
+                .to_graph_components()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect::<Vec<_>>(),
+            vec![6]
+        );
+
+        // Compound expressions still require evaluation, via local eql::eval.
+        let norm = ctx.parse_str("drone.world_pos.linear().norm()").unwrap();
+        assert!(norm.requires_plot_evaluation());
+        assert!(eql::eval::supports(&norm));
     }
 }
 
