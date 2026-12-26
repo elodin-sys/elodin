@@ -2759,10 +2759,11 @@ impl TimeRangeBehavior {
         )
     }
 
-    /// True when the window's right edge tracks the latest recorded sample
-    /// (`FULL RANGE`, `LAST_*`), as opposed to a fixed historical span.
-    pub(crate) const fn ends_at_latest(self) -> bool {
+    /// True when the window's right edge moves with the newest sample: always
+    /// for `FULL RANGE`, and for `LAST_*` only while LIVE pins the playhead there.
+    pub(crate) const fn tracks_live_edge(self, following_latest: bool) -> bool {
         matches!(self.end, Offset::Latest(d) if d.is_zero())
+            && (!self.is_trailing_window() || following_latest)
     }
 
     /// Parse a schematic `timeline range=...` value into a time-window behavior.
@@ -3055,6 +3056,22 @@ mod time_range_tests {
         assert!(TimeRangeBehavior::LAST_5S.is_trailing_window());
         assert!(TimeRangeBehavior::last(Duration::from_secs(7)).is_trailing_window());
         assert!(!TimeRangeBehavior::FULL.is_trailing_window());
+    }
+
+    #[test]
+    fn tracks_live_edge_needs_live_only_for_trailing_windows() {
+        let fixed = TimeRangeBehavior {
+            start: Offset::Earliest(Duration::ZERO),
+            end: Offset::Fixed(timestamp_secs(10)),
+        };
+        for (behavior, playhead, live) in [
+            (TimeRangeBehavior::FULL, true, true),
+            (TimeRangeBehavior::LAST_5S, false, true),
+            (fixed, false, false),
+        ] {
+            assert_eq!(behavior.tracks_live_edge(false), playhead, "{behavior}");
+            assert_eq!(behavior.tracks_live_edge(true), live, "{behavior}");
+        }
     }
 
     #[test]

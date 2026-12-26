@@ -140,11 +140,11 @@ impl PlotDataComponent {
         timestamp: Timestamp,
         earliest_timestamp: Timestamp,
         archive_enabled: bool,
-        series_store: Option<&TelemetryCache>,
-        selected_range: Option<&Range<Timestamp>>,
+        series_store: &TelemetryCache,
+        selected_range: &Range<Timestamp>,
         tracks_live_edge: bool,
     ) {
-        let series = series_store.and_then(|store| store.series(&component_id));
+        let series = series_store.series(&component_id);
         for (i, new_value) in component_view.iter().enumerate() {
             let Some(line) = self.lines.get(&i) else {
                 continue;
@@ -188,7 +188,7 @@ fn live_sample_in_projected_window(
     tree: &LineTree<f32>,
     series: Option<&BTreeMap<Timestamp, ComponentValue>>,
     timestamp: Timestamp,
-    selected_range: Option<&Range<Timestamp>>,
+    selected_range: &Range<Timestamp>,
     tracks_live_edge: bool,
 ) -> bool {
     let Some(projected) = tree.projected_range.as_ref() else {
@@ -197,12 +197,8 @@ fn live_sample_in_projected_window(
     if timestamp < projected.start {
         return false;
     }
-    let at_live_edge =
-        tracks_live_edge && selected_range.is_none_or(|range| projected.end >= range.end);
-    if !at_live_edge
-        && (timestamp >= projected.end
-            || selected_range.is_some_and(|range| timestamp >= range.end))
-    {
+    let at_live_edge = tracks_live_edge && projected.end >= selected_range.end;
+    if !at_live_edge && timestamp >= projected.end {
         return false;
     }
     let tree_tip = tree.latest_sample_timestamp();
@@ -436,17 +432,13 @@ pub fn pkt_handler(
     mut lines: ResMut<Assets<Line>>,
     earliest_timestamp: Res<EarliestTimestamp>,
     curve_compress: Res<CurveCompressSettings>,
-    series_store: Option<Res<TelemetryCache>>,
-    selected_range: Option<Res<SelectedTimeRange>>,
-    latest_follow: Option<Res<crate::ui::timeline::LatestFollow>>,
-    behavior: Option<Res<crate::TimeRangeBehavior>>,
+    series_store: Res<TelemetryCache>,
+    selected_range: Res<SelectedTimeRange>,
+    latest_follow: Res<crate::ui::timeline::LatestFollow>,
+    behavior: Res<crate::TimeRangeBehavior>,
     replay: Option<Res<crate::ReplayMode>>,
 ) {
-    let following_latest = latest_follow.is_some_and(|follow| follow.0);
-    let tracks_live_edge = replay.is_none()
-        && behavior
-            .is_none_or(|b| b.ends_at_latest() && (!b.is_trailing_window() || following_latest));
-    let selected = selected_range.as_ref().map(|range| &range.0);
+    let tracks_live_edge = replay.is_none() && behavior.tracks_live_edge(latest_follow.0);
     if let OwnedPacket::Table(table) = packet
         && let Err(err) = table.sink(
             registry,
@@ -462,8 +454,8 @@ pub fn pkt_handler(
                         timestamp,
                         earliest_timestamp.0,
                         curve_compress.archive_enabled,
-                        series_store.as_deref(),
-                        selected,
+                        &series_store,
+                        &selected_range.0,
                         tracks_live_edge,
                     );
                 }
@@ -1064,6 +1056,8 @@ fn apply_plot_sync_plan(
                 sync_range,
                 tree,
             ));
+    // A sample on the window end is drawn, and in FULL RANGE it is the newest one.
+    let through = Timestamp(sync_range.end.0.saturating_add(1));
     match plot_sync_plan(tree.projected_span(), sync_range, rebuild) {
         PlotSyncPlan::FullRebuild => {
             tree.clear();
@@ -1071,7 +1065,7 @@ fn apply_plot_sync_plan(
                 series_store,
                 component_id,
                 element_index,
-                sync_range,
+                &(sync_range.start..through),
                 earliest,
                 tree,
                 max_points,
@@ -1085,12 +1079,12 @@ fn apply_plot_sync_plan(
                 .map_or(sync_range.start, |last| {
                     Timestamp(last.0.saturating_add(1)).max(sync_range.start)
                 });
-            if start < sync_range.end {
+            if start < through {
                 append_series_element_to_line(
                     series_store,
                     component_id,
                     element_index,
-                    &(start..sync_range.end),
+                    &(start..through),
                     earliest,
                     tree,
                 );
@@ -4839,8 +4833,8 @@ mod tests {
             Timestamp(80_000_000),
             Timestamp(0),
             false,
-            Some(&cache),
-            Some(&selected),
+            &cache,
+            &selected,
             false,
         );
 
@@ -4900,8 +4894,8 @@ mod tests {
             Timestamp(10_000),
             Timestamp(0),
             false,
-            Some(&cache),
-            Some(&need),
+            &cache,
+            &need,
             true,
         );
         assert_eq!(
@@ -4929,8 +4923,8 @@ mod tests {
             Timestamp(12_000),
             Timestamp(0),
             false,
-            Some(&cache),
-            Some(&need),
+            &cache,
+            &need,
             true,
         );
         assert_eq!(
@@ -4969,23 +4963,17 @@ mod tests {
         let mut component = PlotDataComponent::new("test", vec!["v".to_string()]);
         component.lines.insert(0, handle.clone());
 
-        // FULL RANGE projects half-open `0..LastUpdated`; the next live sample
-        // arrives at `timestamp >= projected.end` before `set_selected_range` runs.
+        // FULL RANGE projects `0..LastUpdated`, newest sample included; the next live
+        // sample arrives at `timestamp >= projected.end` before `set_selected_range` runs.
         let mut verified = HashMap::new();
-        let full_prev = Timestamp(0)..Timestamp(10_000_000);
-        {
-            let mut line = assets.get_mut(handle.id()).unwrap();
-            sync_line(&cache, id, &full_prev, &mut line.data, &mut verified);
-            assert_eq!(
-                line.data.latest_sample_timestamp(),
-                Some(Timestamp(9_000_000))
-            );
-        }
-        // Bring line tip up to 10s so there is no unprojected gap in TelemetryCache.
-        let full_tip = Timestamp(0)..Timestamp(10_000_001);
+        let full_tip = Timestamp(0)..Timestamp(10_000_000);
         {
             let mut line = assets.get_mut(handle.id()).unwrap();
             sync_line(&cache, id, &full_tip, &mut line.data, &mut verified);
+            assert_eq!(
+                line.data.latest_sample_timestamp(),
+                Some(Timestamp(10_000_000))
+            );
         }
 
         // Next live tick at 11s (>= projected.end) is accepted immediately and archived.
@@ -4997,8 +4985,8 @@ mod tests {
             Timestamp(11_000_000),
             Timestamp(0),
             true,
-            Some(&cache),
-            Some(&full_tip),
+            &cache,
+            &full_tip,
             true,
         );
         {
@@ -5021,8 +5009,8 @@ mod tests {
             Timestamp(15_000_000),
             Timestamp(0),
             true,
-            Some(&cache),
-            Some(&jumped_selected),
+            &cache,
+            &jumped_selected,
             true,
         );
         assert_eq!(
@@ -5033,6 +5021,100 @@ mod tests {
                 .latest_sample_timestamp(),
             Some(Timestamp(11_000_000))
         );
+    }
+
+    #[test]
+    fn push_value_accepts_in_window_tip_without_live_follow() {
+        let mut cache = TelemetryCache::default();
+        let id = ComponentId::new("test.trailing_tip_without_follow");
+        for i in 0..=10 {
+            cache.insert_live(
+                id,
+                Timestamp(i * 10_000),
+                ComponentValue::F64(nox::array![i as f64].to_dyn()),
+            );
+        }
+
+        let mut assets = Assets::<Line>::default();
+        let handle = assets.add(Line::default());
+        let mut component = PlotDataComponent::new("test", vec!["v".to_string()]);
+        component.lines.insert(0, handle.clone());
+
+        // LAST_* with the playhead on the tip and LIVE off: the window ends at the
+        // newest sample, and its sync range runs to the next 100 ms quantum.
+        let selected = Timestamp(0)..Timestamp(100_000);
+        let last_5s = crate::TimeRangeBehavior::last(Duration::from_secs(5));
+        let (_, sync_range) =
+            visible_sync_range(&SelectedTimeRange(selected.clone()), &last_5s).unwrap();
+        assert_eq!(sync_range, Timestamp(0)..Timestamp(200_000));
+        let mut verified = HashMap::new();
+        {
+            let mut line = assets.get_mut(handle.id()).unwrap();
+            sync_line(&cache, id, &sync_range, &mut line.data, &mut verified);
+        }
+
+        let v11 = ComponentValue::F64(nox::array![11.0].to_dyn());
+        component.push_value(
+            id,
+            v11.as_view(),
+            &mut assets,
+            Timestamp(110_000),
+            Timestamp(0),
+            false,
+            &cache,
+            &selected,
+            false,
+        );
+        assert_eq!(
+            assets
+                .get(handle.id())
+                .unwrap()
+                .data
+                .latest_sample_timestamp(),
+            Some(Timestamp(110_000)),
+            "a tip sample inside the projected window must not wait for the next sync"
+        );
+    }
+
+    #[test]
+    fn full_range_live_follow_keeps_every_tick_on_the_line() {
+        let mut cache = TelemetryCache::default();
+        let id = ComponentId::new("test.full_range_live_loop");
+        let mut assets = Assets::<Line>::default();
+        let handle = assets.add(Line::default());
+        let mut component = PlotDataComponent::new("test", vec!["v".to_string()]);
+        component.lines.insert(0, handle.clone());
+        let mut verified = HashMap::new();
+        let mut selected = Timestamp(i64::MIN)..Timestamp(i64::MAX);
+
+        // Each frame: packets (handler, then cache), then `earliest..LastUpdated`, then sync.
+        for frame in 0..20 {
+            for tick in frame * 5 + 1..=frame * 5 + 5 {
+                let timestamp = Timestamp(tick * 1_000);
+                let value = ComponentValue::F64(nox::array![tick as f64].to_dyn());
+                component.push_value(
+                    id,
+                    value.as_view(),
+                    &mut assets,
+                    timestamp,
+                    Timestamp(0),
+                    true,
+                    &cache,
+                    &selected,
+                    true,
+                );
+                cache.insert_live(id, timestamp, value);
+            }
+            let newest = Timestamp((frame * 5 + 5) * 1_000);
+            selected = Timestamp(1_000)..newest;
+            let mut line = assets.get_mut(handle.id()).unwrap();
+            sync_line(&cache, id, &selected, &mut line.data, &mut verified);
+            assert_eq!(line.data.latest_sample_timestamp(), Some(newest));
+        }
+        let line = assets.get(handle.id()).unwrap();
+        assert_eq!(line.data.total_points(), 100);
+        // Only the first frame, before any projection, goes through sync alone.
+        assert_eq!(line.data.raw_len(), 95);
     }
 
     #[test]
