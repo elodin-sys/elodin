@@ -2759,6 +2759,12 @@ impl TimeRangeBehavior {
         )
     }
 
+    /// True when the window's right edge tracks the latest recorded sample
+    /// (`FULL RANGE`, `LAST_*`), as opposed to a fixed historical span.
+    pub(crate) const fn ends_at_latest(self) -> bool {
+        matches!(self.end, Offset::Latest(d) if d.is_zero())
+    }
+
     /// Parse a schematic `timeline range=...` value into a time-window behavior.
     pub fn from_schematic_range(raw: &str) -> Option<Self> {
         let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");

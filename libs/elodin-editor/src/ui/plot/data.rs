@@ -142,8 +142,9 @@ impl PlotDataComponent {
         archive_enabled: bool,
         series_store: Option<&TelemetryCache>,
         selected_range: Option<&Range<Timestamp>>,
-        following_latest: bool,
+        tracks_live_edge: bool,
     ) {
+        let series = series_store.and_then(|store| store.series(&component_id));
         for (i, new_value) in component_view.iter().enumerate() {
             let Some(line) = self.lines.get(&i) else {
                 continue;
@@ -152,11 +153,10 @@ impl PlotDataComponent {
             let mut line = assets.get_mut(line.id()).expect("missing line asset");
             if !live_sample_in_projected_window(
                 &line.data,
-                series_store,
-                component_id,
+                series,
                 timestamp,
                 selected_range,
-                following_latest,
+                tracks_live_edge,
             ) {
                 continue;
             }
@@ -186,26 +186,30 @@ impl PlotDataComponent {
 /// would weld a future timestamp onto the tail chunk and stall Extend syncs.
 fn live_sample_in_projected_window(
     tree: &LineTree<f32>,
-    series_store: Option<&TelemetryCache>,
-    component_id: ComponentId,
+    series: Option<&BTreeMap<Timestamp, ComponentValue>>,
     timestamp: Timestamp,
     selected_range: Option<&Range<Timestamp>>,
-    following_latest: bool,
+    tracks_live_edge: bool,
 ) -> bool {
     let Some(projected) = tree.projected_range.as_ref() else {
         return false;
     };
-    if timestamp < projected.start || timestamp >= projected.end {
+    if timestamp < projected.start {
         return false;
     }
-    if !following_latest && selected_range.is_some_and(|range| timestamp >= range.end) {
+    let at_live_edge =
+        tracks_live_edge && selected_range.is_none_or(|range| projected.end >= range.end);
+    if !at_live_edge
+        && (timestamp >= projected.end
+            || selected_range.is_some_and(|range| timestamp >= range.end))
+    {
         return false;
     }
     let tree_tip = tree.latest_sample_timestamp();
     if tree_tip.is_some_and(|last| timestamp <= last) {
         return false;
     }
-    let Some(series) = series_store.and_then(|store| store.series(&component_id)) else {
+    let Some(series) = series else {
         return true;
     };
     let after = match tree_tip {
@@ -435,8 +439,13 @@ pub fn pkt_handler(
     series_store: Option<Res<TelemetryCache>>,
     selected_range: Option<Res<SelectedTimeRange>>,
     latest_follow: Option<Res<crate::ui::timeline::LatestFollow>>,
+    behavior: Option<Res<crate::TimeRangeBehavior>>,
+    replay: Option<Res<crate::ReplayMode>>,
 ) {
     let following_latest = latest_follow.is_some_and(|follow| follow.0);
+    let tracks_live_edge = replay.is_none()
+        && behavior
+            .is_none_or(|b| b.ends_at_latest() && (!b.is_trailing_window() || following_latest));
     let selected = selected_range.as_ref().map(|range| &range.0);
     if let OwnedPacket::Table(table) = packet
         && let Err(err) = table.sink(
@@ -455,7 +464,7 @@ pub fn pkt_handler(
                         curve_compress.archive_enabled,
                         series_store.as_deref(),
                         selected,
-                        following_latest,
+                        tracks_live_edge,
                     );
                 }
             },
@@ -4940,6 +4949,89 @@ mod tests {
         assert_eq!(
             line.data.get_nearest(Timestamp(11_000)),
             Some((Timestamp(11_000), &11.0))
+        );
+    }
+
+    #[test]
+    fn push_value_extends_full_range_live_edge_and_rejects_unprojected_live_jump() {
+        let mut cache = TelemetryCache::default();
+        let id = ComponentId::new("test.full_range_live_edge");
+        for i in 0..=10 {
+            cache.insert_live(
+                id,
+                Timestamp(i * 1_000_000),
+                ComponentValue::F64(nox::array![i as f64].to_dyn()),
+            );
+        }
+
+        let mut assets = Assets::<Line>::default();
+        let handle = assets.add(Line::default());
+        let mut component = PlotDataComponent::new("test", vec!["v".to_string()]);
+        component.lines.insert(0, handle.clone());
+
+        // FULL RANGE projects half-open `0..LastUpdated`; the next live sample
+        // arrives at `timestamp >= projected.end` before `set_selected_range` runs.
+        let mut verified = HashMap::new();
+        let full_prev = Timestamp(0)..Timestamp(10_000_000);
+        {
+            let mut line = assets.get_mut(handle.id()).unwrap();
+            sync_line(&cache, id, &full_prev, &mut line.data, &mut verified);
+            assert_eq!(
+                line.data.latest_sample_timestamp(),
+                Some(Timestamp(9_000_000))
+            );
+        }
+        // Bring line tip up to 10s so there is no unprojected gap in TelemetryCache.
+        let full_tip = Timestamp(0)..Timestamp(10_000_001);
+        {
+            let mut line = assets.get_mut(handle.id()).unwrap();
+            sync_line(&cache, id, &full_tip, &mut line.data, &mut verified);
+        }
+
+        // Next live tick at 11s (>= projected.end) is accepted immediately and archived.
+        let v11 = ComponentValue::F64(nox::array![11.0].to_dyn());
+        component.push_value(
+            id,
+            v11.as_view(),
+            &mut assets,
+            Timestamp(11_000_000),
+            Timestamp(0),
+            true,
+            Some(&cache),
+            Some(&full_tip),
+            true,
+        );
+        {
+            let line = assets.get(handle.id()).unwrap();
+            assert_eq!(
+                line.data.latest_sample_timestamp(),
+                Some(Timestamp(11_000_000))
+            );
+            assert_eq!(line.data.raw_len(), 1);
+        }
+
+        // Clicking LIVE from behind advances selected_range past projected.end;
+        // live push is rejected until sync_line projects the jump.
+        let jumped_selected = Timestamp(5_000_000)..Timestamp(15_000_000);
+        let v15 = ComponentValue::F64(nox::array![15.0].to_dyn());
+        component.push_value(
+            id,
+            v15.as_view(),
+            &mut assets,
+            Timestamp(15_000_000),
+            Timestamp(0),
+            true,
+            Some(&cache),
+            Some(&jumped_selected),
+            true,
+        );
+        assert_eq!(
+            assets
+                .get(handle.id())
+                .unwrap()
+                .data
+                .latest_sample_timestamp(),
+            Some(Timestamp(11_000_000))
         );
     }
 
