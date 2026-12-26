@@ -49,6 +49,11 @@ RAD_TO_DEG = 180.0 / np.pi
 MAX_RC_CHANNELS = 16
 MAX_PWM_CHANNELS = 16
 
+_FDM_STRUCT = struct.Struct("<18d")
+_RC_STRUCT = struct.Struct(f"<d{MAX_RC_CHANNELS}H")
+_SERVO_STRUCT = struct.Struct("<4f")
+_SERVO_RAW_STRUCT = struct.Struct(f"<Hxx{MAX_PWM_CHANNELS}f")
+
 
 @dataclass
 class FDMPacket:
@@ -78,29 +83,33 @@ class FDMPacket:
     # Packet format: 18 doubles = 144 bytes
     # timestamp(1) + gyro(3) + accel(3) + quat(4) + vel(3) + pos(3) + pressure(1) = 18
     _FORMAT = "<18d"
-    SIZE = struct.calcsize(_FORMAT)  # 144 bytes
+    SIZE = _FDM_STRUCT.size  # 144 bytes
 
     def pack(self) -> bytes:
         """Pack the FDM packet into bytes for UDP transmission."""
-        return struct.pack(
-            self._FORMAT,
+        g0, g1, g2 = self.imu_angular_velocity_rpy.tolist()
+        a0, a1, a2 = self.imu_linear_acceleration_xyz.tolist()
+        q0, q1, q2, q3 = self.imu_orientation_quat.tolist()
+        v0, v1, v2 = self.velocity_xyz.tolist()
+        p0, p1, p2 = self.position_xyz.tolist()
+        return _FDM_STRUCT.pack(
             self.timestamp,
-            self.imu_angular_velocity_rpy[0],
-            self.imu_angular_velocity_rpy[1],
-            self.imu_angular_velocity_rpy[2],
-            self.imu_linear_acceleration_xyz[0],
-            self.imu_linear_acceleration_xyz[1],
-            self.imu_linear_acceleration_xyz[2],
-            self.imu_orientation_quat[0],  # w
-            self.imu_orientation_quat[1],  # x
-            self.imu_orientation_quat[2],  # y
-            self.imu_orientation_quat[3],  # z
-            self.velocity_xyz[0],
-            self.velocity_xyz[1],
-            self.velocity_xyz[2],
-            self.position_xyz[0],
-            self.position_xyz[1],
-            self.position_xyz[2],
+            g0,
+            g1,
+            g2,
+            a0,
+            a1,
+            a2,
+            q0,
+            q1,
+            q2,
+            q3,
+            v0,
+            v1,
+            v2,
+            p0,
+            p1,
+            p2,
             self.pressure,
         )
 
@@ -109,7 +118,7 @@ class FDMPacket:
         """Unpack FDM packet from bytes."""
         if len(data) < cls.SIZE:
             raise ValueError(f"Data too short: {len(data)} < {cls.SIZE}")
-        values = struct.unpack(cls._FORMAT, data[: cls.SIZE])
+        values = _FDM_STRUCT.unpack_from(data)
         return cls(
             timestamp=values[0],
             imu_angular_velocity_rpy=np.array(values[1:4]),
@@ -139,18 +148,18 @@ class RCPacket:
 
     # Format: 1 double + 16 uint16 = 8 + 32 = 40 bytes
     _FORMAT = f"<d{MAX_RC_CHANNELS}H"
-    SIZE = struct.calcsize(_FORMAT)
+    SIZE = _RC_STRUCT.size
 
     def pack(self) -> bytes:
         """Pack the RC packet into bytes for UDP transmission."""
-        return struct.pack(self._FORMAT, self.timestamp, *self.channels[:MAX_RC_CHANNELS])
+        return _RC_STRUCT.pack(self.timestamp, *self.channels[:MAX_RC_CHANNELS].tolist())
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "RCPacket":
         """Unpack RC packet from bytes."""
         if len(data) < cls.SIZE:
             raise ValueError(f"Data too short: {len(data)} < {cls.SIZE}")
-        values = struct.unpack(cls._FORMAT, data[: cls.SIZE])
+        values = _RC_STRUCT.unpack_from(data)
         return cls(
             timestamp=values[0],
             channels=np.array(values[1:], dtype=np.uint16),
@@ -170,18 +179,18 @@ class ServoPacket:
 
     # Format: 4 floats = 16 bytes
     _FORMAT = "<4f"
-    SIZE = struct.calcsize(_FORMAT)
+    SIZE = _SERVO_STRUCT.size
 
     def pack(self) -> bytes:
         """Pack servo packet into bytes."""
-        return struct.pack(self._FORMAT, *self.motor_speed[:4])
+        return _SERVO_STRUCT.pack(*self.motor_speed[:4].tolist())
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "ServoPacket":
         """Unpack servo packet from bytes."""
         if len(data) < cls.SIZE:
             raise ValueError(f"Data too short: {len(data)} < {cls.SIZE}")
-        values = struct.unpack(cls._FORMAT, data[: cls.SIZE])
+        values = _SERVO_STRUCT.unpack_from(data)
         return cls(motor_speed=np.array(values))
 
 
@@ -201,19 +210,21 @@ class ServoPacketRaw:
     # C struct has uint16_t motorCount (2 bytes) followed by padding for
     # 4-byte float alignment, then float[16] array
     _FORMAT = f"<Hxx{MAX_PWM_CHANNELS}f"  # xx = 2 padding bytes
-    SIZE = struct.calcsize(_FORMAT)  # 68 bytes
+    SIZE = _SERVO_RAW_STRUCT.size  # 68 bytes
 
     def pack(self) -> bytes:
         """Pack raw servo packet into bytes."""
         # Note: struct.pack with 'xx' padding bytes doesn't require values for them
-        return struct.pack(self._FORMAT, self.motor_count, *self.pwm_output[:MAX_PWM_CHANNELS])
+        return _SERVO_RAW_STRUCT.pack(
+            self.motor_count, *self.pwm_output[:MAX_PWM_CHANNELS].tolist()
+        )
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "ServoPacketRaw":
         """Unpack raw servo packet from bytes."""
         if len(data) < cls.SIZE:
             raise ValueError(f"Data too short: {len(data)} < {cls.SIZE}")
-        values = struct.unpack(cls._FORMAT, data[: cls.SIZE])
+        values = _SERVO_RAW_STRUCT.unpack_from(data)
         return cls(
             motor_count=values[0],
             pwm_output=np.array(values[1:]),
@@ -234,6 +245,47 @@ def elodin_quaternion_to_fdm(quaternion_xyzw: np.ndarray) -> np.ndarray:
     """
     qx, qy, qz, qw = np.asarray(quaternion_xyzw)
     return np.array([qw, qx, -qy, -qz])
+
+
+def pack_fdm_components(
+    world_pos: np.ndarray,
+    world_vel: np.ndarray,
+    accel: np.ndarray | None,
+    gyro: np.ndarray | None,
+    timestamp: float,
+    gravity: float = 9.80665,
+) -> bytes:
+    """Pack Elodin component arrays directly into an FDM UDP payload without intermediate arrays."""
+    qx, qy, qz, qw, px, py, pz = world_pos.tolist()
+    wx, wy, wz, vx, vy, vz = world_vel.tolist()
+    if accel is not None:
+        ax, ay, az = accel.tolist()
+    else:
+        ax, ay, az = 0.0, 0.0, gravity
+    if gyro is not None:
+        gx, gy, gz = gyro.tolist()
+    else:
+        gx, gy, gz = wx, wy, wz
+    return _FDM_STRUCT.pack(
+        timestamp,
+        gx,
+        -gy,
+        -gz,
+        ax,
+        -ay,
+        -az,
+        qw,
+        qx,
+        -qy,
+        -qz,
+        vx,
+        vy,
+        vz,
+        px,
+        py,
+        pz,
+        101325.0 - 12.0 * pz,
+    )
 
 
 def build_fdm_from_components(
@@ -664,17 +716,23 @@ class BetaflightSyncBridge:
         # State
         self._started = False
         self._step_count = 0
-        self._last_motors = np.zeros(4)
+        self._last_motors = np.zeros(4, dtype=np.float64)
+        self._recv_buf = bytearray(ServoPacket.SIZE)
         self._current_timeout_ms = timeout_ms  # Cache current timeout to avoid redundant syscalls
+        self._rc_keepalive_s = 0.005  # 200 Hz keepalive; changes still send immediately
+        self._last_rc_channels = b""
+        self._last_rc_sent_ts = -1.0
 
     def start(self) -> None:
         """Start the bridge and prepare sockets."""
         if self._started:
             return
 
-        # Create UDP sockets for sending
+        # Connected UDP sockets skip per-packet route lookup and address packing in send()
         self._state_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._state_socket.connect((self.host, self.state_port))
         self._rc_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._rc_socket.connect((self.host, self.rc_port))
 
         # Create and bind receiving socket with timeout
         self._pwm_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -698,6 +756,8 @@ class BetaflightSyncBridge:
 
         self._started = True
         self._step_count = 0
+        self._last_rc_channels = b""
+        self._last_rc_sent_ts = -1.0
 
         print("[BetaflightSyncBridge] Started in lockstep mode")
         print(f"  FDM -> {self.host}:{self.state_port}")
@@ -756,12 +816,28 @@ class BetaflightSyncBridge:
             raise RuntimeError("Bridge not started - call start() first")
 
         # Send FDM packet (this unblocks Betaflight's GYROPID_SYNC)
-        fdm_data = fdm.pack()
-        self._state_socket.sendto(fdm_data, (self.host, self.state_port))
+        try:
+            self._state_socket.send(fdm.pack())
+        except ConnectionRefusedError:
+            if self._step_count == 0:
+                return np.zeros(4)
+            raise
 
-        # Send RC packet
-        rc_data = rc.pack()
-        self._rc_socket.sendto(rc_data, (self.host, self.rc_port))
+        # Send RC on channel change or periodic keepalive; Betaflight's udpRCThread
+        # only reads channels, so avoiding redundant 8 kHz sends saves kernel + thread wakeups.
+        rc_channels = rc.channels.tobytes()
+        if (
+            rc_channels != self._last_rc_channels
+            or rc.timestamp < self._last_rc_sent_ts
+            or rc.timestamp - self._last_rc_sent_ts >= self._rc_keepalive_s
+        ):
+            try:
+                self._rc_socket.send(rc.pack())
+                self._last_rc_channels = rc_channels
+                self._last_rc_sent_ts = rc.timestamp
+            except ConnectionRefusedError:
+                if self._step_count > 0:
+                    raise
 
         # Wait for motor response (blocking)
         # Only update timeout if explicitly changed (avoid syscall every step)
@@ -771,9 +847,10 @@ class BetaflightSyncBridge:
             self._current_timeout_ms = effective_timeout_ms
 
         try:
-            data, addr = self._pwm_socket.recvfrom(ServoPacket.SIZE)
-            packet = ServoPacket.from_bytes(data)
-            self._last_motors = packet.motor_speed.copy()
+            n = self._pwm_socket.recv_into(self._recv_buf)
+            if n < ServoPacket.SIZE:
+                raise ValueError(f"Data too short: {n} < {ServoPacket.SIZE}")
+            self._last_motors[:] = _SERVO_STRUCT.unpack_from(self._recv_buf)
             self._step_count += 1
             return self._last_motors
 

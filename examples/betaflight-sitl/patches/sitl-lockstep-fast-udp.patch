@@ -1,0 +1,278 @@
+diff --git a/src/platform/SIMULATOR/sitl.c b/src/platform/SIMULATOR/sitl.c
+index 4ca7824..336fbc3 100644
+--- a/src/platform/SIMULATOR/sitl.c
++++ b/src/platform/SIMULATOR/sitl.c
+@@ -101,11 +101,16 @@ static bool fdm_received = false;
+ 
+ static struct timespec start_time;
+ static double simRate = 1.0;
+-static pthread_t tcpWorker, udpWorker, udpWorkerRC;
+-static bool workerRunning = true;
+-static udpLink_t stateLink, pwmLink, pwmRawLink, rcLink;
++static pthread_t tcpWorker, udpWorkerRC;
++#if !ENABLE_SIMULATOR_GYROPID_SYNC
++static pthread_t udpWorker;
+ static pthread_mutex_t updateLock;
+ static pthread_mutex_t mainLoopLock;
++#else
++static bool pwmUpdatePending = false;
++#endif
++static bool workerRunning = true;
++static udpLink_t stateLink, pwmLink, pwmRawLink, rcLink;
+ static char simulator_ip[32] = "127.0.0.1";
+ 
+ static const char *configFilePath = NULL;
+@@ -258,9 +263,27 @@ const char *targetGetConfigFile(void)
+ 
+ int timeval_sub(struct timespec *result, struct timespec *x, struct timespec *y);
+ 
++static bool updateState(const fdm_packet* pkt);
++
+ int lockMainPID(void)
+ {
++#if ENABLE_SIMULATOR_GYROPID_SYNC
++    // Receive FDM packets directly on the main thread in lockstep mode to avoid
++    // an extra cross-thread wakeup and 100% CPU busy-spin on every 8 kHz tick.
++    const uint32_t timeout_ms = fdm_received ? 2 : 0;
++    const int n = udpRecv(&stateLink, &fdmPkt, sizeof(fdm_packet), timeout_ms);
++    if (n == (int)sizeof(fdm_packet)) {
++        if (!fdm_received) {
++            printf("[SITL] new fdm %d t:%f from %s:%d\n", n, fdmPkt.timestamp,
++                   inet_ntoa(stateLink.recv.sin_addr), stateLink.recv.sin_port);
++            fdm_received = true;
++        }
++        return updateState(&fdmPkt) ? 0 : 1;
++    }
++    return 1;
++#else
+     return pthread_mutex_trylock(&mainLoopLock);
++#endif
+ }
+ 
+ #define RAD2DEG (180.0 / M_PI)
+@@ -272,7 +295,7 @@ static void sendMotorUpdate(void)
+     udpSend(&pwmLink, &pwmPkt, sizeof(servo_packet));
+ }
+ 
+-static void updateState(const fdm_packet* pkt)
++static bool updateState(const fdm_packet* pkt)
+ {
+     static double last_timestamp = 0; // in seconds
+     static uint64_t last_realtime = 0; // in uS
+@@ -281,17 +304,20 @@ static void updateState(const fdm_packet* pkt)
+     struct timespec now_ts;
+     clock_gettime(CLOCK_MONOTONIC, &now_ts);
+ 
+-    const uint64_t realtime_now = micros64_real();
++    const uint64_t realtime_now =
++        (uint64_t)((now_ts.tv_sec - start_time.tv_sec) * 1000000LL
++                   + (now_ts.tv_nsec - start_time.tv_nsec) / 1000LL);
+     if (realtime_now > last_realtime + 500*1e3) { // 500ms timeout
+         last_timestamp = pkt->timestamp;
+         last_realtime = realtime_now;
++        last_ts = now_ts;
+         sendMotorUpdate();
+-        return;
++        return false;
+     }
+ 
+     const double deltaSim = pkt->timestamp - last_timestamp;  // in seconds
+     if (deltaSim < 0) { // don't use old packet
+-        return;
++        return false;
+     }
+ 
+     int16_t x,y,z;
+@@ -408,6 +434,7 @@ static void updateState(const fdm_packet* pkt)
+ #endif
+ 
+ #if defined(USE_VIRTUAL_GPS)
++    if (featureIsEnabled(FEATURE_GPS) || gpxEnabled) {
+     const double longitude = pkt->position_xyz[0];
+     const double latitude = pkt->position_xyz[1];
+     const double altitude = pkt->position_xyz[2];
+@@ -460,6 +487,7 @@ static void updateState(const fdm_packet* pkt)
+             gpxTrackWrite(correctedLat, correctedLon, altitude);
+         }
+     }
++    }
+ #endif
+ 
+ #if ENABLE_SIMULATOR_IMU_SYNC
+@@ -476,7 +504,7 @@ static void updateState(const fdm_packet* pkt)
+ //    printf("simRate = %lf, millis64 = %lu, millis64_real = %lu, deltaSim = %lf\n", simRate, millis64(), millis64_real(), deltaSim*1e6);
+ 
+     last_timestamp = pkt->timestamp;
+-    last_realtime = micros64_real();
++    last_realtime = realtime_now;
+ 
+     last_ts.tv_sec = now_ts.tv_sec;
+     last_ts.tv_nsec = now_ts.tv_nsec;
+@@ -511,13 +539,16 @@ static void updateState(const fdm_packet* pkt)
+ #endif
+     }
+ 
+-    pthread_mutex_unlock(&updateLock); // can send PWM output now
+-
+ #if ENABLE_SIMULATOR_GYROPID_SYNC
+-    pthread_mutex_unlock(&mainLoopLock); // can run main loop
++    pwmUpdatePending = true;
++    return true;
++#else
++    pthread_mutex_unlock(&updateLock); // can send PWM output now
++    return true;
+ #endif
+ }
+ 
++#if !ENABLE_SIMULATOR_GYROPID_SYNC
+ static void* udpThread(void* data)
+ {
+     UNUSED(data);
+@@ -537,6 +568,7 @@ static void* udpThread(void* data)
+     printf("udpThread end!!\n");
+     return NULL;
+ }
++#endif
+ 
+ static void *udpRCThread(void *data)
+ {
+@@ -591,6 +623,7 @@ void systemInit(void)
+ 
+     SystemCoreClock = 500 * 1e6; // virtual 500MHz
+ 
++#if !ENABLE_SIMULATOR_GYROPID_SYNC
+     if (pthread_mutex_init(&updateLock, NULL) != 0) {
+         printf("Create updateLock error!\n");
+         exit(1);
+@@ -600,6 +633,7 @@ void systemInit(void)
+         printf("Create mainLoopLock error!\n");
+         exit(1);
+     }
++#endif
+ 
+     ret = pthread_create(&tcpWorker, NULL, tcpThread, NULL);
+     if (ret != 0) {
+@@ -619,11 +653,13 @@ void systemInit(void)
+     ret = udpInit(&rcLink, NULL, PORT_RC, true);
+     printf("[SITL] start UDP server for RC input @%d...%d\n", PORT_RC, ret);
+ 
++#if !ENABLE_SIMULATOR_GYROPID_SYNC
+     ret = pthread_create(&udpWorker, NULL, udpThread, NULL);
+     if (ret != 0) {
+         printf("Create udpWorker error!\n");
+         exit(1);
+     }
++#endif
+ 
+     ret = pthread_create(&udpWorkerRC, NULL, udpRCThread, NULL);
+     if (ret != 0) {
+@@ -637,7 +673,9 @@ void systemReset(void)
+     printf("[system]Reset!\n");
+     workerRunning = false;
+     pthread_join(tcpWorker, NULL);
++#if !ENABLE_SIMULATOR_GYROPID_SYNC
+     pthread_join(udpWorker, NULL);
++#endif
+     exit(0);
+ }
+ void systemResetToBootloader(bootloaderRequestType_e requestType)
+@@ -647,7 +685,9 @@ void systemResetToBootloader(bootloaderRequestType_e requestType)
+     printf("[system]ResetToBootloader!\n");
+     workerRunning = false;
+     pthread_join(tcpWorker, NULL);
++#if !ENABLE_SIMULATOR_GYROPID_SYNC
+     pthread_join(udpWorker, NULL);
++#endif
+     exit(0);
+ }
+ 
+@@ -873,7 +913,12 @@ static void pwmCompleteMotorUpdate(void)
+     }
+ 
+     // get one "fdm_packet" can only send one "servo_packet"!!
++#if ENABLE_SIMULATOR_GYROPID_SYNC
++    if (!pwmUpdatePending) return;
++    pwmUpdatePending = false;
++#else
+     if (pthread_mutex_trylock(&updateLock) != 0) return;
++#endif
+     udpSend(&pwmLink, &pwmPkt, sizeof(servo_packet));
+     udpSend(&pwmRawLink, &pwmRawPkt, sizeof(servo_packet_raw));
+ }
+diff --git a/src/platform/SIMULATOR/udplink.c b/src/platform/SIMULATOR/udplink.c
+index 21658f6..87c7a20 100644
+--- a/src/platform/SIMULATOR/udplink.c
++++ b/src/platform/SIMULATOR/udplink.c
+@@ -22,9 +22,9 @@ int udpInit(udpLink_t* link, const char* addr, int port, bool isServer)
+     }
+ 
+     setsockopt(link->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)); // can multi-bind
+-    fcntl(link->fd, F_SETFL, fcntl(link->fd, F_GETFL, 0) | O_NONBLOCK); // nonblock
+ 
+     link->isServer = isServer;
++    link->timeout_ms = 0;
+     memset(&link->si, 0, sizeof(link->si));
+     link->si.sin_family = AF_INET;
+     link->si.sin_port = htons(port);
+@@ -40,32 +40,34 @@ int udpInit(udpLink_t* link, const char* addr, int port, bool isServer)
+         if (bind(link->fd, (const struct sockaddr *)&link->si, sizeof(link->si)) == -1) {
+             return -1;
+         }
++    } else {
++        fcntl(link->fd, F_SETFL, fcntl(link->fd, F_GETFL, 0) | O_NONBLOCK); // nonblock
++        (void)connect(link->fd, (const struct sockaddr *)&link->si, sizeof(link->si));
+     }
+     return 0;
+ }
+ 
+ int udpSend(udpLink_t* link, const void* data, size_t size)
+ {
++    if (!link->isServer) {
++        return send(link->fd, data, size, 0);
++    }
+     return sendto(link->fd, data, size, 0, (struct sockaddr *)&link->si, sizeof(link->si));
+ }
+ 
+ int udpRecv(udpLink_t* link, void* data, size_t size, uint32_t timeout_ms)
+ {
+-    fd_set fds;
+-    struct timeval tv;
+-
+-    FD_ZERO(&fds);
+-    FD_SET(link->fd, &fds);
+-
+-    tv.tv_sec = timeout_ms / 1000;
+-    tv.tv_usec = (timeout_ms % 1000) * 1000UL;
+-
+-    if (select(link->fd+1, &fds, NULL, NULL, &tv) != 1) {
+-        return -1;
++    socklen_t len = sizeof(link->recv);
++    if (timeout_ms == 0) {
++        return recvfrom(link->fd, data, size, MSG_DONTWAIT, (struct sockaddr *)&link->recv, &len);
++    }
++    if (link->timeout_ms != timeout_ms) {
++        struct timeval tv;
++        tv.tv_sec = timeout_ms / 1000;
++        tv.tv_usec = (timeout_ms % 1000) * 1000UL;
++        setsockopt(link->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++        link->timeout_ms = timeout_ms;
+     }
+ 
+-    socklen_t len = sizeof(link->si);;
+-    int ret;
+-    ret = recvfrom(link->fd, data, size, 0, (struct sockaddr *)&link->si, &len);
+-    return ret;
++    return recvfrom(link->fd, data, size, 0, (struct sockaddr *)&link->recv, &len);
+ }
+diff --git a/src/platform/SIMULATOR/udplink.h b/src/platform/SIMULATOR/udplink.h
+index 0c40c5b..8d376ef 100644
+--- a/src/platform/SIMULATOR/udplink.h
++++ b/src/platform/SIMULATOR/udplink.h
+@@ -26,6 +26,7 @@ typedef struct {
+     int port;
+     char* addr;
+     bool isServer;
++    uint32_t timeout_ms;
+ } udpLink_t;
+ 
+ int udpInit(udpLink_t* link, const char* addr, int port, bool isServer);

@@ -55,17 +55,34 @@ where
     let (mut debouncer, mut file_events) = AsyncDebouncer::new_with_channel(timeout, None)
         .await
         .map_err(io::Error::other)?;
-    let flat_map = dirs.flat_map(ignore::Walk::new);
-    let files = flat_map;
-    for res in files {
-        let Ok(watch_dir) = res else {
-            continue;
-        };
-        debouncer
-            .watcher()
-            .watch(watch_dir.path(), RecursiveMode::NonRecursive)
-            .map_err(io::Error::other)?;
-    }
+    let roots: Vec<PathBuf> = dirs.collect();
+    let ignore_filter = if cfg!(target_os = "macos") {
+        // FSEvents is natively recursive; notify 5 tears down and restarts its
+        // stream per `.watch()` call, so watch each root once and filter events.
+        for dir in &roots {
+            debouncer
+                .watcher()
+                .watch(dir, RecursiveMode::Recursive)
+                .map_err(io::Error::other)?;
+        }
+        Some(WatchIgnore::new(&roots))
+    } else {
+        for dir in &roots {
+            for watch_dir in watchable_dirs(dir) {
+                debouncer
+                    .watcher()
+                    .watch(&watch_dir, RecursiveMode::NonRecursive)
+                    .map_err(io::Error::other)?;
+            }
+        }
+        None
+    };
+    let accepts = |event: &async_watcher::notify::Event| {
+        ignore_filter
+            .as_ref()
+            .is_none_or(|filter| filter.allows_event(event))
+            && accepts(event)
+    };
     let mut proc_cancel_token;
     while !cancel_token.is_cancelled() {
         proc_cancel_token = cancel_token.child_token();
@@ -118,6 +135,85 @@ where
     }
 
     Ok(())
+}
+
+/// Non-ignored directories under `root`, excluding nested git repos (e.g. submodules).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn watchable_dirs(root: &std::path::Path) -> Vec<PathBuf> {
+    if !root.is_dir() {
+        return root
+            .exists()
+            .then(|| root.to_path_buf())
+            .into_iter()
+            .collect();
+    }
+    ignore::WalkBuilder::new(root)
+        .filter_entry(|entry| entry.depth() == 0 || !entry.path().join(".git").exists())
+        .build()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_some_and(|ft| ft.is_dir()))
+        .map(|entry| entry.into_path())
+        .collect()
+}
+
+/// Filters recursive watch events against `.gitignore`, `.git`, and nested repos.
+struct WatchIgnore {
+    roots: Vec<(PathBuf, ignore::gitignore::Gitignore)>,
+}
+
+impl WatchIgnore {
+    fn new(roots: &[PathBuf]) -> Self {
+        let roots = roots
+            .iter()
+            .map(|root| {
+                let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                let base = if canon.is_dir() {
+                    canon.clone()
+                } else {
+                    canon.parent().unwrap_or(&canon).to_path_buf()
+                };
+                let mut builder = ignore::gitignore::GitignoreBuilder::new(&base);
+                let mut ancestors: Vec<PathBuf> = base.ancestors().map(PathBuf::from).collect();
+                ancestors.reverse();
+                for dir in ancestors {
+                    let gi = dir.join(".gitignore");
+                    if gi.is_file() {
+                        let _ = builder.add(gi);
+                    }
+                }
+                let matcher = builder
+                    .build()
+                    .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty());
+                (canon, matcher)
+            })
+            .collect();
+        Self { roots }
+    }
+
+    fn allows_path(&self, path: &std::path::Path) -> bool {
+        if path.components().any(|c| c.as_os_str() == ".git") {
+            return false;
+        }
+        let Some((root, matcher)) = self.roots.iter().find(|(r, _)| path.starts_with(r)) else {
+            return true;
+        };
+        if let Ok(rel) = path.strip_prefix(root) {
+            let mut cur = root.clone();
+            for comp in rel.components() {
+                cur.push(comp);
+                if cur.is_dir() && cur.join(".git").exists() {
+                    return false;
+                }
+            }
+        }
+        !matcher
+            .matched_path_or_any_parents(path, path.is_dir())
+            .is_ignore()
+    }
+
+    fn allows_event(&self, event: &async_watcher::notify::Event) -> bool {
+        event.paths.is_empty() || event.paths.iter().any(|p| self.allows_path(p))
+    }
 }
 
 type FileEvents = Result<Vec<async_watcher::DebouncedEvent>, Vec<async_watcher::notify::Error>>;
@@ -233,6 +329,33 @@ mod tests {
         assert!(!python_source_changed(
             &Event::new(EventKind::Any).add_path("__pycache__/sim.pyc".into())
         ));
+    }
+
+    #[test]
+    fn watchable_dirs_keeps_dirs_and_skips_nested_git_repos() {
+        let dir = std::env::temp_dir().join(format!("s10-watchable-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.py"), "x = 1\n").unwrap();
+        std::fs::create_dir_all(dir.join("submod/nested")).unwrap();
+        std::fs::write(dir.join("submod/.git"), "gitdir: ../.git/modules/submod\n").unwrap();
+        std::fs::write(dir.join("submod/nested/file.c"), "").unwrap();
+
+        let watched = watchable_dirs(&dir);
+        assert!(watched.contains(&dir));
+        assert!(watched.contains(&dir.join("src")));
+        assert!(!watched.contains(&dir.join("src/main.py")));
+        assert!(!watched.iter().any(|p| p.starts_with(dir.join("submod"))));
+
+        std::fs::write(dir.join(".gitignore"), "ignored/\n").unwrap();
+        std::fs::create_dir_all(dir.join("ignored")).unwrap();
+        let filter = WatchIgnore::new(std::slice::from_ref(&dir));
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        assert!(filter.allows_path(&canon.join("src/main.py")));
+        assert!(!filter.allows_path(&canon.join("submod/nested/file.c")));
+        assert!(!filter.allows_path(&canon.join("ignored/out.bin")));
+        assert!(!filter.allows_path(&canon.join(".git/HEAD")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
