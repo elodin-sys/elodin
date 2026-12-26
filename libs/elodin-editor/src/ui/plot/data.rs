@@ -144,7 +144,11 @@ impl PlotDataComponent {
         selected_range: &Range<Timestamp>,
         tracks_live_edge: bool,
     ) {
-        let series = series_store.series(&component_id);
+        // Once per component: at 8 kHz a lookup per line is measurable.
+        let cached_before = series_store
+            .series(&component_id)
+            .and_then(|series| series.range(..timestamp).next_back())
+            .map(|(&cached, _)| cached);
         for (i, new_value) in component_view.iter().enumerate() {
             let Some(line) = self.lines.get(&i) else {
                 continue;
@@ -153,7 +157,7 @@ impl PlotDataComponent {
             let mut line = assets.get_mut(line.id()).expect("missing line asset");
             if !live_sample_in_projected_window(
                 &line.data,
-                series,
+                cached_before,
                 timestamp,
                 selected_range,
                 tracks_live_edge,
@@ -184,9 +188,11 @@ impl PlotDataComponent {
 /// Only accept live pushes that extend the line's projected window contiguously;
 /// out-of-window snapshots (e.g. from stream filter updates during playback)
 /// would weld a future timestamp onto the tail chunk and stall Extend syncs.
+/// `cached_before` is the newest cached sample older than `timestamp`; one the
+/// line does not hold yet is left for the sync to append in order.
 fn live_sample_in_projected_window(
     tree: &LineTree<f32>,
-    series: Option<&BTreeMap<Timestamp, ComponentValue>>,
+    cached_before: Option<Timestamp>,
     timestamp: Timestamp,
     selected_range: &Range<Timestamp>,
     tracks_live_edge: bool,
@@ -201,21 +207,10 @@ fn live_sample_in_projected_window(
     if !at_live_edge && timestamp >= projected.end {
         return false;
     }
-    let tree_tip = tree.latest_sample_timestamp();
-    if tree_tip.is_some_and(|last| timestamp <= last) {
-        return false;
+    match tree.latest_sample_timestamp() {
+        Some(tip) => timestamp > tip && cached_before.is_none_or(|cached| cached <= tip),
+        None => cached_before.is_none_or(|cached| cached < projected.start),
     }
-    let Some(series) = series else {
-        return true;
-    };
-    let after = match tree_tip {
-        Some(last) => std::ops::Bound::Excluded(last),
-        None => std::ops::Bound::Included(projected.start),
-    };
-    series
-        .range((after, std::ops::Bound::Excluded(timestamp)))
-        .next()
-        .is_none()
 }
 
 #[derive(Resource, Clone, Default)]
