@@ -144,11 +144,14 @@ impl PlotDataComponent {
         selected_range: &Range<Timestamp>,
         tracks_live_edge: bool,
     ) {
-        // Once per component: at 8 kHz a lookup per line is measurable.
-        let cached_before = series_store
-            .series(&component_id)
-            .and_then(|series| series.range(..timestamp).next_back())
-            .map(|(&cached, _)| cached);
+        // Once per component, newest entry first: at 8 kHz a range lookup is measurable.
+        let cached_before = series_store.series(&component_id).and_then(|series| {
+            series
+                .last_key_value()
+                .filter(|(newest, _)| **newest < timestamp)
+                .or_else(|| series.range(..timestamp).next_back())
+                .map(|(&cached, _)| cached)
+        });
         for (i, new_value) in component_view.iter().enumerate() {
             let Some(line) = self.lines.get(&i) else {
                 continue;
