@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from comms import (
+    BetaflightSyncBridge,
     FDMPacket,
     RCPacket,
     ServoPacket,
@@ -122,3 +123,58 @@ def test_pack_fdm_components_matches_build_fdm_from_components() -> None:
         copy=False,
     )
     assert buf.build_fdm().pack() == expected
+
+
+def test_sync_bridge_recovers_from_delayed_connected_udp_connection_refused() -> None:
+    """Delayed ICMP port-unreachable on connected FDM/RC UDP sockets must not abort lockstep."""
+    servo_payload = ServoPacket(motor_speed=np.array([0.1, 0.2, 0.3, 0.4])).pack()
+
+    class _FlakySendSocket:
+        def __init__(self, fail_once: bool) -> None:
+            self.fail_once = fail_once
+            self.sent: list[bytes] = []
+
+        def send(self, data: bytes) -> int:
+            if self.fail_once:
+                self.fail_once = False
+                raise ConnectionRefusedError("delayed ICMP port unreachable")
+            self.sent.append(data)
+            return len(data)
+
+    class _StubRecvSocket:
+        def __init__(self, timeout_once: bool = False) -> None:
+            self.timeout_once = timeout_once
+
+        def settimeout(self, _timeout: float) -> None:
+            pass
+
+        def recv_into(self, buf: bytearray) -> int:
+            if self.timeout_once:
+                self.timeout_once = False
+                raise TimeoutError("timed out")
+            buf[: len(servo_payload)] = servo_payload
+            return len(servo_payload)
+
+    bridge = BetaflightSyncBridge(timeout_ms=10)
+    bridge._started = True
+    bridge._step_count = 5  # Simulate mid-run / post-step-0 lockstep.
+    state_sock = _FlakySendSocket(fail_once=True)
+    rc_sock = _FlakySendSocket(fail_once=True)
+    bridge._state_socket = state_sock  # type: ignore[assignment]
+    bridge._rc_socket = rc_sock  # type: ignore[assignment]
+    bridge._pwm_socket = _StubRecvSocket()  # type: ignore[assignment]
+
+    fdm = FDMPacket(timestamp=1.0)
+    rc = RCPacket(timestamp=1.0)
+    motors = bridge.step(fdm, rc)
+
+    np.testing.assert_allclose(motors, [0.1, 0.2, 0.3, 0.4], atol=1e-6)
+    assert len(state_sock.sent) == 1
+    assert len(rc_sock.sent) == 1
+    assert bridge._step_count == 6
+
+    # If Betaflight truly stops responding after a refused send, step() raises TimeoutError.
+    bridge._state_socket = _FlakySendSocket(fail_once=True)  # type: ignore[assignment]
+    bridge._pwm_socket = _StubRecvSocket(timeout_once=True)  # type: ignore[assignment]
+    with pytest.raises(TimeoutError):
+        bridge.step(FDMPacket(timestamp=1.1), RCPacket(timestamp=1.1))

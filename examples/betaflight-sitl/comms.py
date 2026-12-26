@@ -815,13 +815,18 @@ class BetaflightSyncBridge:
         if not self._started:
             raise RuntimeError("Bridge not started - call start() first")
 
-        # Send FDM packet (this unblocks Betaflight's GYROPID_SYNC)
+        # Send FDM packet (this unblocks Betaflight's GYROPID_SYNC).
+        # Connected UDP surfaces delayed ICMP port-unreachable from an earlier
+        # send on the next send() and clears SO_ERROR without transmitting, so
+        # retry once; if Betaflight is gone, recv_into below raises TimeoutError.
+        fdm_bytes = fdm.pack()
         try:
-            self._state_socket.send(fdm.pack())
+            self._state_socket.send(fdm_bytes)
         except ConnectionRefusedError:
-            if self._step_count == 0:
-                return np.zeros(4)
-            raise
+            try:
+                self._state_socket.send(fdm_bytes)
+            except ConnectionRefusedError:
+                pass
 
         # Send RC on channel change or periodic keepalive; Betaflight's udpRCThread
         # only reads channels, so avoiding redundant 8 kHz sends saves kernel + thread wakeups.
@@ -831,13 +836,18 @@ class BetaflightSyncBridge:
             or rc.timestamp < self._last_rc_sent_ts
             or rc.timestamp - self._last_rc_sent_ts >= self._rc_keepalive_s
         ):
+            rc_bytes = rc.pack()
             try:
-                self._rc_socket.send(rc.pack())
+                self._rc_socket.send(rc_bytes)
                 self._last_rc_channels = rc_channels
                 self._last_rc_sent_ts = rc.timestamp
             except ConnectionRefusedError:
-                if self._step_count > 0:
-                    raise
+                try:
+                    self._rc_socket.send(rc_bytes)
+                    self._last_rc_channels = rc_channels
+                    self._last_rc_sent_ts = rc.timestamp
+                except ConnectionRefusedError:
+                    pass
 
         # Wait for motor response (blocking)
         # Only update timeout if explicitly changed (avoid syscall every step)

@@ -156,9 +156,12 @@ fn watchable_dirs(root: &std::path::Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Filters recursive watch events against `.gitignore`, `.git`, and nested repos.
+/// Filters recursive watch events against `.gitignore` (including nested files),
+/// `.git`, and nested repos.
 struct WatchIgnore {
     roots: Vec<(PathBuf, ignore::gitignore::Gitignore)>,
+    nested:
+        std::sync::Mutex<std::collections::HashMap<PathBuf, Option<ignore::gitignore::Gitignore>>>,
 }
 
 impl WatchIgnore {
@@ -187,28 +190,84 @@ impl WatchIgnore {
                 (canon, matcher)
             })
             .collect();
-        Self { roots }
+        Self {
+            roots,
+            nested: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn nested_matcher(&self, dir: &std::path::Path) -> Option<ignore::gitignore::Gitignore> {
+        let mut cache = self.nested.lock().expect("watch ignore cache poisoned");
+        if let Some(cached) = cache.get(dir) {
+            return cached.clone();
+        }
+        let gi = dir.join(".gitignore");
+        let matcher = if gi.is_file() {
+            let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
+            let _ = builder.add(gi);
+            builder.build().ok()
+        } else {
+            None
+        };
+        cache.insert(dir.to_path_buf(), matcher.clone());
+        matcher
     }
 
     fn allows_path(&self, path: &std::path::Path) -> bool {
         if path.components().any(|c| c.as_os_str() == ".git") {
             return false;
         }
-        let Some((root, matcher)) = self.roots.iter().find(|(r, _)| path.starts_with(r)) else {
+        if path.file_name().is_some_and(|name| name == ".gitignore")
+            && let Some(parent) = path.parent()
+        {
+            self.nested
+                .lock()
+                .expect("watch ignore cache poisoned")
+                .remove(parent);
+        }
+        let Some((root, root_matcher)) = self
+            .roots
+            .iter()
+            .filter(|(r, _)| path.starts_with(r))
+            .max_by_key(|(r, _)| r.components().count())
+        else {
             return true;
         };
-        if let Ok(rel) = path.strip_prefix(root) {
-            let mut cur = root.clone();
-            for comp in rel.components() {
-                cur.push(comp);
-                if cur.is_dir() && cur.join(".git").exists() {
-                    return false;
-                }
+        let Ok(rel) = path.strip_prefix(root) else {
+            return true;
+        };
+        let comps: Vec<_> = rel.components().collect();
+        if comps.is_empty() {
+            return !root_matcher.matched(path, path.is_dir()).is_ignore();
+        }
+        // Check each prefix shallow-to-deep using matchers from deepest-to-shallowest:
+        // matches git semantics (nested .gitignore overrides parent, and an ignored
+        // parent directory prevents un-ignoring descendants).
+        let mut cur = root.clone();
+        let mut active: Vec<ignore::gitignore::Gitignore> = Vec::new();
+        for (idx, comp) in comps.iter().enumerate() {
+            cur.push(comp);
+            let is_last = idx + 1 == comps.len();
+            let is_dir = if is_last { cur.is_dir() } else { true };
+            if is_dir && cur.join(".git").exists() {
+                return false;
+            }
+            let decision = active
+                .iter()
+                .rev()
+                .find_map(|m| match m.matched(&cur, is_dir) {
+                    ignore::Match::None => None,
+                    other => Some(other),
+                })
+                .unwrap_or_else(|| root_matcher.matched(&cur, is_dir));
+            if decision.is_ignore() {
+                return false;
+            }
+            if !is_last && let Some(m) = self.nested_matcher(&cur) {
+                active.push(m);
             }
         }
-        !matcher
-            .matched_path_or_any_parents(path, path.is_dir())
-            .is_ignore()
+        true
     }
 
     fn allows_event(&self, event: &async_watcher::notify::Event) -> bool {
@@ -355,6 +414,33 @@ mod tests {
         assert!(!filter.allows_path(&canon.join("submod/nested/file.c")));
         assert!(!filter.allows_path(&canon.join("ignored/out.bin")));
         assert!(!filter.allows_path(&canon.join(".git/HEAD")));
+
+        // Nested .gitignore excludes generated subdirectories under a watched root.
+        std::fs::create_dir_all(dir.join("docs/public/public")).unwrap();
+        std::fs::write(dir.join("docs/public/.gitignore"), "public/\n").unwrap();
+        std::fs::write(dir.join("docs/public/public/index.html"), "<html/>").unwrap();
+        std::fs::write(dir.join("docs/public/index.md"), "# docs\n").unwrap();
+        assert!(!filter.allows_path(&canon.join("docs/public/public/index.html")));
+        assert!(filter.allows_path(&canon.join("docs/public/index.md")));
+
+        // Nested whitelist overrides parent file ignore, while an ignored parent dir stays ignored.
+        std::fs::write(dir.join(".gitignore"), "ignored/\n*.log\n").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/.gitignore"), "!important.log\n").unwrap();
+        std::fs::write(dir.join("sub/important.log"), "ok").unwrap();
+        std::fs::write(dir.join("sub/debug.log"), "no").unwrap();
+        std::fs::write(dir.join("ignored/.gitignore"), "!keep.txt\n").unwrap();
+        std::fs::write(dir.join("ignored/keep.txt"), "no").unwrap();
+        let filter2 = WatchIgnore::new(std::slice::from_ref(&dir));
+        assert!(filter2.allows_path(&canon.join("sub/important.log")));
+        assert!(!filter2.allows_path(&canon.join("sub/debug.log")));
+        assert!(!filter2.allows_path(&canon.join("ignored/keep.txt")));
+
+        // Editing a nested .gitignore invalidates its cached matcher.
+        std::fs::write(dir.join("docs/public/.gitignore"), "").unwrap();
+        assert!(filter.allows_path(&canon.join("docs/public/.gitignore")));
+        assert!(filter.allows_path(&canon.join("docs/public/public/index.html")));
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

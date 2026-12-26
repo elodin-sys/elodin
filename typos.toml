@@ -41,6 +41,7 @@
 "gae" = "gae"
 "GAE" = "GAE"
 "empy" = "empy"
+"writeable" = "writeable"
 
 [files]
 extend-exclude = [
