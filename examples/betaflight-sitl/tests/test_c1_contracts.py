@@ -118,6 +118,13 @@ def shutdown_namespace(*, execution_started=True):
         "race_result_line_count": [0],
         "referee_audit_requested": False,
         "truth_hold_referee": None,
+        "vision_hold_referee": None,
+        "vision_hold_result": [None],
+        "vision_hold_result_emitted": [False],
+        "shadow_referee": None,
+        "shadow_pipeline": None,
+        "shadow_result": [None],
+        "shadow_result_emitted": [False],
         "command_source": SimpleNamespace(
             phase=SimpleNamespace(name="FINISH"), failure_reason=None
         ),
@@ -152,6 +159,8 @@ def assert_actual_entrypoint_exit(ns, expected_exit):
         "scenario_exit_code": scenario_exit_code,
         "c0_result": [None],
         "truth_hold_result": [None],
+        "vision_hold_result": [None],
+        "shadow_result": [None],
         "referee_audit_result": [None],
         "axis_audit": None,
         "fpv_report": [None],

@@ -32,10 +32,9 @@ def test_unknown_guidance_fails_at_startup(value: str) -> None:
         guidance_mode_from_env({"RACE_GUIDANCE": value})
 
 
-def test_truth_guidance_is_enabled_and_vision_remains_reserved() -> None:
+def test_truth_and_vision_guidance_modes_are_accepted() -> None:
     assert guidance_mode_from_env({"RACE_GUIDANCE": "truth"}) is GuidanceMode.TRUTH
-    with pytest.raises(ValueError, match="vision.*reserved.*not implemented"):
-        guidance_mode_from_env({"RACE_GUIDANCE": "vision"})
+    assert guidance_mode_from_env({"RACE_GUIDANCE": "vision"}) is GuidanceMode.VISION
 
 
 def test_semantic_input_maps_to_aetr_aux_channel_order() -> None:

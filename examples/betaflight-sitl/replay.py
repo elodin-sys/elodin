@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from imu_blocks import ImuBlockMean
 
 FORMAT_VERSION = 1
 _FRAME_CHUNK = 30
@@ -92,10 +93,7 @@ class ReplayRecorder:
         self._ring_vel = np.zeros((self._ring_len, 6), dtype=np.float64)
         self._ring_count = 0
         self._ring_index = 0
-        self._gyro_block = np.zeros((self.block_ticks, 3), dtype=np.float64)
-        self._accel_block = np.zeros((self.block_ticks, 3), dtype=np.float64)
-        self._block_fill = 0
-        self._block_origin: int | None = None
+        self._imu = ImuBlockMean(self.block_ticks)
         self._imu_time: list[float] = []
         self._gyro_mean: list[np.ndarray] = []
         self._accel_mean: list[np.ndarray] = []
@@ -285,28 +283,16 @@ class ReplayRecorder:
         return positions[index].copy(), velocities[index].copy()
 
     def _push_imu(self, tick: int, sim_time: float, gyro: np.ndarray, accel: np.ndarray) -> None:
-        gyro_vec = np.array(gyro, dtype=np.float64, copy=True).reshape(-1)
-        accel_vec = np.array(accel, dtype=np.float64, copy=True).reshape(-1)
-        if gyro_vec.shape[0] < 3 or accel_vec.shape[0] < 3:
+        means = self._imu.push(tick, gyro, accel)
+        if means is None:
             return
-        if self._block_fill == 0:
-            self._block_origin = tick
-        elif tick != self._block_origin + self._block_fill:
-            self._block_fill = 0
-            self._block_origin = tick
-        self._gyro_block[self._block_fill] = gyro_vec[:3]
-        self._accel_block[self._block_fill] = accel_vec[:3]
-        self._block_fill += 1
-        if self._block_fill < self.block_ticks:
-            return
+        gyro_mean, accel_mean = means
         position, velocity = self._latest_truth()
         self._imu_time.append(sim_time)
-        self._gyro_mean.append(self._gyro_block.mean(axis=0).copy())
-        self._accel_mean.append(self._accel_block.mean(axis=0).copy())
+        self._gyro_mean.append(gyro_mean)
+        self._accel_mean.append(accel_mean)
         self._imu_pos.append(position)
         self._imu_vel.append(velocity)
-        self._block_fill = 0
-        self._block_origin = None
 
     def _store_frame(self, frame: np.ndarray, frame_time: float) -> None:
         if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 4:

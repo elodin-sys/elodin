@@ -18,6 +18,7 @@ The simulation provides:
 - **Opt-in Truth Hold**: `RACE_GUIDANCE=truth RACE_COURSE=single` holds 4 m before one gate
 - **Truth Guidance Cadence**: The truth three-gate course defaults to 100 Hz outer guidance; physics/IMU/Betaflight stay at 8 kHz
 - **Opt-in Truth Course**: `RACE_GUIDANCE=truth RACE_COURSE=c1_straight` runs the qualified headless three-gate race profile
+- **Opt-in Vision Hold**: `RACE_GUIDANCE=vision RACE_CAMERA=1 RACE_COURSE=single` holds 4 m before one gate from camera, IMU, barometer, and magnetometer
 
 ```
 ┌─────────────────────┐        UDP        ┌─────────────────────┐
@@ -358,9 +359,9 @@ navigation should use `position_body`.
 whose origin is the body origin at the end of the pad interval. It reads IMU,
 barometer, magnetometer, detector candidates, the on-pad flag, and
 `next_gate_index`. It does not see pixels, truth, or the simulation context.
-`relative_body()` is the body-FLU gate position and velocity that later
-guidance will fly. Live flight and the `nav_*` database writes stay in a
-later package.
+`relative_body()` is the body-FLU gate position and velocity that vision
+guidance flies. Shadow and vision runs write `drone.nav_est`, `drone.nav_gate`,
+`drone.nav_diag`, `drone.gate_det`, and `drone.gate_rel_est`.
 
 Bearing noise is `0.08°`. Depth noise is `0.012 · (range / 4 m)²` metres,
 floored at 1 cm and capped at 8 m. A candidate is associated when its
@@ -377,6 +378,32 @@ python3 examples/betaflight-sitl/evaluate_navigator.py --bundle /tmp/race-record
 With no bundle the command exits 0. A bundle is scored from sensor data and
 detector candidates; truth is used only for the printed position error,
 bearing error, track time, and coast time.
+
+### Vision-guided single-gate hold
+
+Vision results are labeled by sensor set: "camera, IMU, barometer, and
+magnetometer on the companion; referee pass events used for gate sequencing".
+Truth stays in the independent grader.
+
+```bash
+# Shadow observer: truth still flies; the navigator only publishes telemetry.
+RACE_GUIDANCE=truth RACE_CAMERA=1 RACE_COURSE=single RACE_SHADOW=1 \
+  elodin run examples/betaflight-sitl/main.py
+
+# Closed-loop hold. Camera off, course none, and c1_straight exit 2.
+RACE_GUIDANCE=vision RACE_CAMERA=1 RACE_COURSE=single \
+  elodin run examples/betaflight-sitl/main.py
+```
+
+The pipeline averages IMU samples over 16 ticks, runs the detector only on a
+fresh frame, and steps the navigator and mission controller at 500 Hz.
+`RACE_SHADOW=1` requires truth guidance, the camera, and a course. It prints
+`[J-SHADOW]` and does not change the truth command. Vision prints `[J-HOLD]`:
+PASS means a continuous 10 s window at or under 0.50 m 3D RMS with the track
+TRACKING for at least 90% of that window. Arming waits until the gate is
+TRACKING. A cleared pad track before takeoff returns to that wait. After
+takeoff, LOST or a cleared gate enters FAULT, descends to the pad plane, and
+disarms. The vision race profile is Package K.
 
 ### Race Course and Referee
 
@@ -517,7 +544,8 @@ Incomplete, interrupted, unsafe, or faulted truth C1 runs fail nonzero. Ordinary
 scripted/manual course incompletion remains observational; E hold retains its
 separate acceptance. Camera acceptance, if enabled, is an additional check.
 See [RACING_PLAN.md](RACING_PLAN.md) for the current qualification status and
-remaining limitations; no vision-guided racing is implemented.
+remaining limitations. Vision-guided single-gate hold is implemented; vision
+racing is Package K.
 
 #### Package C referee qualification
 

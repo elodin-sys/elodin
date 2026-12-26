@@ -7,7 +7,13 @@ import pytest
 from controls import GuidanceUpdate
 
 _EXAMPLE = Path(__file__).resolve().parents[1]
-_VISION_MODULES = ("vision.py", "gate_detector.py", "navigation.py")
+_VISION_MODULES = (
+    "vision.py",
+    "gate_detector.py",
+    "navigation.py",
+    "vision_guidance.py",
+    "imu_blocks.py",
+)
 _FORBIDDEN_FOR_VISION = {
     "course",
     "referee",

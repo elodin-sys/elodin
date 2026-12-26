@@ -14,10 +14,10 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 import numpy as np
-
 from guidance import TrackState
 from vision import FPV_INTRINSICS, FPV_MOUNT, GateCandidate, gate_object_corners
 
+_INVALID_DETECTION = np.array([0.0, 0.0, -1.0, 0.0], dtype=np.float64)
 _G = 9.81
 _GRAVITY_L = np.array([0.0, 0.0, -_G], dtype=np.float64)
 _NORTH_L = np.array([0.0, 1.0, 0.0], dtype=np.float64)
@@ -103,6 +103,7 @@ class NavEstimate:
     position_sigma_m: float
     gate: GateEstimate | None
     dropped_vision_samples: int
+    detection: np.ndarray
 
     def relative_body(self) -> np.ndarray:
         """Body-FLU ``[px, py, pz, vx, vy, vz]`` of Section 7.8, or zeros when invalid."""
@@ -124,7 +125,7 @@ class NavEstimate:
         if self.gate is None or self.gate.track is TrackCode.EMPTY:
             nav_gate = np.zeros(6, dtype=np.float64)
             gate_rel = np.zeros(6, dtype=np.float64)
-            gate_det = np.array([0.0, 0.0, -1.0, 0.0], dtype=np.float64)
+            gate_det = _INVALID_DETECTION.copy()
             nis = 0.0
             streak = 0.0
             sigma = 0.0
@@ -144,16 +145,7 @@ class NavEstimate:
                 dtype=np.float64,
             )
             gate_rel = self.relative_body()
-            bearing = gate_rel[:3]
-            norm = float(np.linalg.norm(bearing))
-            if norm < 1e-9:
-                azimuth = elevation = 0.0
-                range_m = -1.0
-            else:
-                azimuth = math.atan2(bearing[1], bearing[0])
-                elevation = math.atan2(bearing[2], math.hypot(bearing[0], bearing[1]))
-                range_m = norm
-            gate_det = np.array([azimuth, elevation, range_m, 1.0], dtype=np.float64)
+            gate_det = np.asarray(self.detection, dtype=np.float64).reshape(4).copy()
             nis = self.gate.last_nis
             streak = float(self.gate.rejection_streak)
             sigma = self.gate.relative_sigma_m
@@ -202,6 +194,7 @@ class GateNavigator:
         self._last_telemetry: float | None = None
         self._yaw_rate = 0.0
         self._last_accel_l = np.zeros(3, dtype=np.float64)
+        self._gate_det = _INVALID_DETECTION.copy()
 
     def estimate(self, sim_time: float) -> NavEstimate:
         gate = None
@@ -233,6 +226,7 @@ class GateNavigator:
             position_sigma_m=math.sqrt(max(0.0, float(np.trace(self._P[0:3, 0:3])) / 3.0)),
             gate=gate,
             dropped_vision_samples=self._dropped,
+            detection=self._gate_det.copy(),
         )
 
     def due_telemetry(self, sim_time: float) -> dict[str, np.ndarray] | None:
@@ -394,6 +388,7 @@ class GateNavigator:
                 continue
             usable.append(located)
         if not usable:
+            self._gate_det = _INVALID_DETECTION.copy()
             if self._track is not TrackCode.EMPTY and self._predicted_fully_visible():
                 self._rejection_streak += 1
                 if self._rejection_streak >= self.params.reset_streak:
@@ -419,12 +414,14 @@ class GateNavigator:
                 best_d2 = distance
                 best = (candidate, residual, covariance, measurement, distance)
         if best is None or best_d2 > self.params.association_d2:
+            self._gate_det = _INVALID_DETECTION.copy()
             if self._predicted_fully_visible():
                 self._rejection_streak += 1
                 if self._rejection_streak >= self.params.reset_streak:
                     self._clear_gate()
             return
         _candidate, residual, covariance, measurement, distance = best
+        self._remember_detection(_candidate)
         self._joseph(residual, measurement, covariance)
         self._last_nis = distance
         self._last_update = sim_time
@@ -497,6 +494,7 @@ class GateNavigator:
         self._last_nis = 0.0
         self._rejection_streak = 0
         self._hit_times = [sim_time]
+        self._remember_detection(candidate)
         self._update_yaw(candidate)
         self._passed = False
 
@@ -622,6 +620,26 @@ class GateNavigator:
         self._passed = False
         self._yaw = 0.0
         self._yaw_var = math.radians(20.0) ** 2
+        self._gate_det = _INVALID_DETECTION.copy()
+
+    def _remember_detection(self, candidate: GateCandidate) -> None:
+        """Body-FLU azimuth, elevation, range, and confidence of the associated candidate."""
+
+        pose = candidate.pose
+        if pose is None:
+            self._gate_det = _INVALID_DETECTION.copy()
+            return
+        bearing = np.asarray(pose.bearing_body, dtype=np.float64).reshape(3)
+        horizontal = math.hypot(float(bearing[0]), float(bearing[1]))
+        self._gate_det = np.array(
+            [
+                math.atan2(float(bearing[1]), float(bearing[0])),
+                math.atan2(float(bearing[2]), horizontal),
+                float(pose.range_m),
+                float(candidate.confidence),
+            ],
+            dtype=np.float64,
+        )
 
     def _joseph(
         self, residual: np.ndarray, measurement: np.ndarray, covariance: np.ndarray

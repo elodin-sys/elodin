@@ -19,6 +19,7 @@ class RaceOptions:
     course: Course
     camera_enabled: bool
     record_dir: Path | None = None
+    shadow: bool = False
 
 
 def _record_dir(environ: Mapping[str, str], *, camera_enabled: bool) -> Path | None:
@@ -40,6 +41,29 @@ def _record_dir(environ: Mapping[str, str], *, camera_enabled: bool) -> Path | N
     return path
 
 
+def _shadow_enabled(
+    environ: Mapping[str, str],
+    *,
+    guidance: GuidanceMode,
+    course: Course,
+    camera_enabled: bool,
+) -> bool:
+    """``RACE_SHADOW=1`` observes vision during a truth flight and does not fly."""
+
+    if "RACE_SHADOW" not in environ:
+        return False
+    raw = environ["RACE_SHADOW"].strip()
+    if raw not in ("0", "1"):
+        raise ValueError("RACE_SHADOW must be '0' or '1'")
+    if raw == "0":
+        return False
+    if guidance is not GuidanceMode.TRUTH or not camera_enabled or course.name == "none":
+        raise ValueError(
+            "RACE_SHADOW=1 requires RACE_GUIDANCE='truth', RACE_CAMERA=1, and a course"
+        )
+    return True
+
+
 def race_options_from_env(environ: Mapping[str, str] = os.environ) -> RaceOptions:
     guidance = guidance_mode_from_env(environ)
     course = course_from_env(environ)
@@ -50,9 +74,15 @@ def race_options_from_env(environ: Mapping[str, str] = os.environ) -> RaceOption
     if camera not in ("0", "1"):
         raise ValueError(f"RACE_CAMERA must be '0' or '1', got {camera!r}")
     camera_enabled = camera == "1"
+    if guidance is GuidanceMode.VISION:
+        if not camera_enabled:
+            raise ValueError("RACE_GUIDANCE='vision' requires RACE_CAMERA=1")
+        if course.name != "single":
+            raise ValueError("RACE_GUIDANCE='vision' requires RACE_COURSE='single'")
     return RaceOptions(
         guidance,
         course,
         camera_enabled,
         _record_dir(environ, camera_enabled=camera_enabled),
+        _shadow_enabled(environ, guidance=guidance, course=course, camera_enabled=camera_enabled),
     )
