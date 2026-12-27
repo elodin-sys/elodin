@@ -536,6 +536,23 @@ impl TelemetryCache {
         self.relocate_block_bytes(id, from, to, sample_bytes);
     }
 
+    /// Drops the one-second blocks before the one holding each series' sample at `ts`.
+    /// That sample can be old: a component that stops changing has no newer one.
+    pub fn drop_before(&mut self, ts: Timestamp) {
+        let mut stale = Vec::new();
+        for (&id, series) in &self.components {
+            let Some((held, _)) = series.range(..=ts).next_back() else {
+                continue;
+            };
+            if let Some(blocks) = self.block_bytes.get(&id) {
+                stale.extend(blocks.range(..block_start(held.0)).map(|(&b, _)| (id, b)));
+            }
+        }
+        for (id, block) in stale {
+            self.drop_block(id, block);
+        }
+    }
+
     pub fn drop_block(&mut self, id: ComponentId, start: i64) {
         if let Some(confirmations) = self.predecessor_confirmations.get_mut(&id) {
             confirmations.remove(&start);
@@ -3351,6 +3368,26 @@ mod series_store_allowlist_tests {
             Timestamp(micros),
             ComponentValue::F64(nox::array![1.0f64].to_dyn()),
         );
+    }
+
+    #[test]
+    fn drop_before_keeps_the_held_sample_of_every_series() {
+        let moving = ComponentId(1);
+        let still = ComponentId(2);
+        let mut cache = TelemetryCache::default();
+        sample(&mut cache, still, 0);
+        for second in 0..5 {
+            sample(&mut cache, moving, second * 1_000_000);
+        }
+
+        cache.drop_before(Timestamp(3_500_000));
+
+        let times = |id| -> Vec<i64> {
+            let series = cache.series(&id).expect("series kept");
+            series.keys().map(|ts| ts.0).collect()
+        };
+        assert_eq!(times(moving), [3_000_000, 4_000_000]);
+        assert_eq!(times(still), [0]);
     }
 
     #[test]

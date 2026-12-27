@@ -1571,6 +1571,10 @@ fn render_server_runner(mut app: App) -> AppExit {
             .take()
             .expect("a rendered cadence tick must remain pending until completion");
         perf.skipped_ticks_total += mark_scheduled_render_complete(&mut schedules, &completed);
+        // Renders only move forward, and nothing here reads the past.
+        app.world_mut()
+            .resource_mut::<impeller_bevy::TelemetryCache>()
+            .drop_before(completed.timestamp);
         last_idle_full_update = Instant::now();
         if perf.last_periodic_log.elapsed() >= Duration::from_secs(10) {
             perf.last_periodic_log = Instant::now();
