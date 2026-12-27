@@ -520,8 +520,10 @@ fn place_tiles(
     root: Res<BigSpaceRootEntity>,
     geo: Res<GeoContext>,
     grid: Res<FloatingOriginSettings>,
+    headless: Option<Res<crate::sensor_camera::HeadlessMode>>,
     tiles: Query<(Entity, &CesiumPrimitive), Added<CesiumPrimitive>>,
 ) {
+    let pickable = headless.is_none();
     for (entity, tile) in &tiles {
         let (scale, rotation, translation) = tile.ecef_from_mesh.to_scale_rotation_translation();
         // Streaming happens after PreUpdate's geographic synchronization. Set
@@ -529,7 +531,8 @@ fn place_tiles(
         let local = GeoFrame::bevy_M_(&GeoFrame::ECEF, &geo) * tile.ecef_from_mesh;
         let (_, local_rotation, local_position) = local.to_scale_rotation_translation();
         let (cell, local_translation) = grid.translation_to_grid(local_position);
-        commands.entity(entity).insert((
+        let mut cmd = commands.entity(entity);
+        cmd.insert((
             Transform {
                 translation: local_translation,
                 rotation: local_rotation.as_quat(),
@@ -543,10 +546,12 @@ fn place_tiles(
             GeoRotation::absolute(GeoFrame::ECEF, rotation),
             cell,
             ChildOf(root.0),
+        ));
+        if pickable {
             // Mesh picking is opt-in in the editor. Without this marker, zoom
             // falls back to the aircraft anchor instead of the ground hit.
-            Pickable::default(),
-        ));
+            cmd.insert(Pickable::default());
+        }
     }
 }
 

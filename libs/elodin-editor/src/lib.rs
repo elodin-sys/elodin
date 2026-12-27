@@ -317,7 +317,7 @@ mod stream_filter {
         #[default]
         FullResolution,
         /// Limit the headless render-server stream to its fastest camera.
-        #[cfg_attr(not(target_family = "unix"), allow(dead_code))]
+        #[allow(dead_code)]
         CameraMaxFps,
     }
 

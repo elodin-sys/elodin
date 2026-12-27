@@ -314,7 +314,7 @@ impl Msg for StoreAsset {
     const ID: PacketId = [224, 40];
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "bevy", derive(bevy::prelude::Resource))]
 pub struct DbConfig {
     pub recording: bool,

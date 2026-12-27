@@ -1798,22 +1798,31 @@ fn sink_inner(
             }
             OwnedPacket::Msg(m) if m.id == DumpMetadataResp::ID => {
                 let metadata = m.parse::<DumpMetadataResp>()?;
-                for metadata in metadata.component_metadata.into_iter() {
-                    let path = ComponentPath::from_name(&metadata.name);
-                    ensure_component_path_hierarchy(
-                        &mut world_sink.entity_map,
-                        &mut world_sink.metadata_reg,
-                        &mut world_sink.commands,
-                        &path,
-                        world_sink.db_components_root.as_ref().map(|r| **r),
-                    );
-                    world_sink.path_reg.0.insert(metadata.component_id, path);
-                    world_sink
-                        .metadata_reg
-                        .insert(metadata.component_id, metadata);
+                for item in metadata.component_metadata.into_iter() {
+                    let id = item.component_id;
+                    let path = ComponentPath::from_name(&item.name);
+                    let path_changed = world_sink.path_reg.as_ref().0.get(&id) != Some(&path);
+                    let meta_changed = world_sink.metadata_reg.as_ref().get(&id) != Some(&item);
+                    if path_changed || meta_changed {
+                        ensure_component_path_hierarchy(
+                            &mut world_sink.entity_map,
+                            &mut world_sink.metadata_reg,
+                            &mut world_sink.commands,
+                            &path,
+                            world_sink.db_components_root.as_ref().map(|r| **r),
+                        );
+                    }
+                    if path_changed {
+                        world_sink.path_reg.0.insert(id, path);
+                    }
+                    if meta_changed {
+                        world_sink.metadata_reg.insert(id, item);
+                    }
                 }
-                *world_sink.db_config = metadata.db_config.clone();
-                world_sink.commands.write_message(DbMessage::UpdateConfig);
+                if *world_sink.db_config.as_ref() != metadata.db_config {
+                    *world_sink.db_config = metadata.db_config.clone();
+                    world_sink.commands.write_message(DbMessage::UpdateConfig);
+                }
             }
             OwnedPacket::Msg(m) if m.id == LastUpdated::ID => {
                 let m = m.parse::<LastUpdated>()?;

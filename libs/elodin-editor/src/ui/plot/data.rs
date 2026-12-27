@@ -1417,6 +1417,19 @@ pub(crate) fn sensor_camera_world_pos_ids(configs: &SensorCameraConfigs) -> Hash
         .collect()
 }
 
+#[derive(Default)]
+pub struct CachedAdapterIds {
+    initialized: bool,
+    ids: HashSet<ComponentId>,
+}
+
+type PriorityRegistryParams<'w, 's> = (
+    Res<'w, ComponentPathRegistry>,
+    Res<'w, ComponentAdapters>,
+    Local<'s, EqlComponentIds>,
+    Local<'s, CachedAdapterIds>,
+);
+
 /// Keep SeriesStore allowlist in sync with enabled plot / 3D / UI consumers.
 /// Reclaims RAM when IDs leave the allowlist so re-subscribe re-fetches cleanly.
 #[allow(clippy::too_many_arguments)]
@@ -1431,11 +1444,7 @@ pub fn update_series_fetch_priority(
     vector_arrows: Query<&VectorArrow3d>,
     eql_ctx: Res<EqlContext>,
     // Grouped to stay within Bevy's 16-parameter system limit.
-    (path_reg, adapters, mut eql_ids): (
-        Res<ComponentPathRegistry>,
-        Res<ComponentAdapters>,
-        Local<EqlComponentIds>,
-    ),
+    (path_reg, adapters, mut eql_ids, mut cached_adapter_ids): PriorityRegistryParams,
     cache_panes: CachePanes,
     (sensor_cameras, headless): (
         Res<SensorCameraConfigs>,
@@ -1451,8 +1460,12 @@ pub fn update_series_fetch_priority(
     ),
 ) {
     eql_ids.sync(&eql_ctx);
-    let adapter_leaves: HashSet<ComponentId> = adapters.keys().copied().collect();
-    let mut extras = viewport_adapter_component_ids(&path_reg, &adapter_leaves);
+    if !cached_adapter_ids.initialized || path_reg.is_changed() || adapters.is_changed() {
+        let adapter_leaves: HashSet<ComponentId> = adapters.keys().copied().collect();
+        cached_adapter_ids.ids = viewport_adapter_component_ids(&path_reg, &adapter_leaves);
+        cached_adapter_ids.initialized = true;
+    }
+    let mut extras = cached_adapter_ids.ids.clone();
     extras.extend(sensor_camera_world_pos_ids(&sensor_cameras));
     if headless.is_some() {
         extras.insert(crate::sensor_camera::SIM_TICK_ID);
@@ -1474,6 +1487,9 @@ pub fn update_series_fetch_priority(
         ),
         extras,
     );
+    if priority.as_ref().high == next {
+        return;
+    }
     for id in priority.high.difference(&next).copied().collect::<Vec<_>>() {
         cache.remove_series(&id);
         backfill.clear_component(id);
