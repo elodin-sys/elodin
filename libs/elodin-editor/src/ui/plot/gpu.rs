@@ -482,7 +482,7 @@ impl LineHandle {
     }
 }
 
-#[derive(Component, Deref, Debug, Clone, ExtractComponent)]
+#[derive(Component, Deref, Debug, Clone, PartialEq, ExtractComponent)]
 #[require(SyncToRenderWorld)]
 pub struct LineVisibleRange(pub Range<Timestamp>);
 

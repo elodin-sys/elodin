@@ -278,7 +278,6 @@ impl WorldBuilder {
                         // nice is the leader; the group sweep reaps the render server.
                         own_process_group: true,
                     },
-                    no_watch: true,
                 }),
             );
         }
@@ -1116,7 +1115,6 @@ impl WorldBuilder {
                         rt.block_on(run_recipe_with_token(
                             "world".to_string(),
                             group,
-                            false,
                             false,
                             s10_token,
                         ))
@@ -2745,7 +2743,6 @@ mod test {
                     ready_timeout: Some("1s".into()),
                     own_process_group: false,
                 },
-                no_watch: true,
             }),
         );
         let ::s10::Recipe::Group(group) = builder.sim_recipe(

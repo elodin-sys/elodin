@@ -3,7 +3,7 @@ name = "s10"
 license = "MIT OR Apache-2.0"
 description = "Process orchestrator and build runner for simulation and development workflows"
 readme = "README.md"
-keywords = ["orchestrator", "process", "watch", "cli", "build"]
+keywords = ["orchestrator", "process", "cli", "build"]
 categories = ["command-line-utilities", "development-tools"]
 edition = "2024"
 version.workspace = true
@@ -52,10 +52,6 @@ clap.features = ["derive"]
 # logs
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }
-
-# watch
-async-watcher.version = "0.3"
-ignore.version = "0.4"
 
 # python run
 which = "6.0.3"

@@ -14,18 +14,6 @@ use std::{
 use stellarator::util::CancelToken;
 
 #[cfg(not(target_os = "windows"))]
-pub use s10::cli::RecipeExecution;
-
-// s10 is not supported on Windows, but the editor's public API and Windows
-// simulation stub still use this type.
-#[cfg(target_os = "windows")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RecipeExecution {
-    Once,
-    Watch,
-}
-
-#[cfg(not(target_os = "windows"))]
 pub async fn run_recipe(
     cache_dir: PathBuf,
     path: PathBuf,
@@ -36,6 +24,8 @@ pub async fn run_recipe(
         path,
         cancel_token,
         SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 2240),
+        false,
+        false,
     )
     .await
 }
@@ -46,26 +36,6 @@ pub async fn run_recipe_at(
     path: PathBuf,
     cancel_token: CancelToken,
     addr: SocketAddr,
-) -> miette::Result<()> {
-    run_recipe_at_with_execution(
-        cache_dir,
-        path,
-        cancel_token,
-        addr,
-        RecipeExecution::Watch,
-        false,
-        false,
-    )
-    .await
-}
-
-#[cfg(not(target_os = "windows"))]
-pub async fn run_recipe_at_with_execution(
-    cache_dir: PathBuf,
-    path: PathBuf,
-    cancel_token: CancelToken,
-    addr: SocketAddr,
-    execution: RecipeExecution,
     interactive: bool,
     terrain_offline: bool,
 ) -> miette::Result<()> {
@@ -152,20 +122,18 @@ pub async fn run_recipe_at_with_execution(
         }
         // A group that ends cancels its token, and a replan must not end the launch.
         let attempt = s10::CancellationToken::new();
-        let run = s10::cli::execute_recipe_with_token_in_cgroup(
-            "sim".to_string(),
-            recipe,
-            execution,
-            false,
-            attempt.clone(),
-            cgroup.clone(),
-        );
+        let run = async {
+            recipe
+                .run("sim".to_string(), false, attempt.clone(), cgroup.clone())
+                .await?;
+            Ok(())
+        };
         let stop = async {
             cancel_token.wait().await;
             attempt.cancel();
             std::future::pending().await
         };
-        let result = future::or(run, stop).await;
+        let result: miette::Result<()> = future::or(run, stop).await;
         let replan = result
             .as_ref()
             .is_err_and(|err| matches!(err.downcast_ref(), Some(s10::Error::Replan)));
@@ -363,7 +331,6 @@ mod tests {
                 Recipe::Process(ProcessRecipe {
                     cmd: "elodin".into(),
                     process_args: process_args(["render-server"]),
-                    no_watch: true,
                 }),
             )]),
         });
@@ -389,7 +356,6 @@ mod tests {
                     Recipe::Process(ProcessRecipe {
                         cmd: "python".to_string(),
                         process_args: empty_process_args(),
-                        no_watch: false,
                     }),
                 ),
                 (
@@ -397,7 +363,6 @@ mod tests {
                     Recipe::Process(ProcessRecipe {
                         cmd: "elodin".to_string(),
                         process_args: process_args(["render-server", "--addr", "[::]:2240"]),
-                        no_watch: true,
                     }),
                 ),
             ]),
@@ -434,7 +399,6 @@ mod tests {
                         "--addr",
                         "[::]:2240",
                     ]),
-                    no_watch: true,
                 }),
             )]),
         });
@@ -460,7 +424,6 @@ mod tests {
                 Recipe::Process(ProcessRecipe {
                     cmd: "custom-render-server".to_string(),
                     process_args: process_args(["serve"]),
-                    no_watch: true,
                 }),
             )]),
         });

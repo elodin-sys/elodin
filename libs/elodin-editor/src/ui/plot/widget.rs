@@ -2100,8 +2100,7 @@ pub fn sync_derived_graphs(
                     .try_insert(LineHandle::Timeseries(handle))
                     .try_insert(LineUniform::new(graph_state.line_width, color.into_bevy()))
                     .try_insert(graph_state.graph_type)
-                    .try_insert(LineWidgetWidth(graph_state.widget_width as usize))
-                    .try_insert(graph_state.visible_range.clone());
+                    .try_insert(LineWidgetWidth(graph_state.widget_width as usize));
             } else {
                 let entity = commands
                     .spawn(LineBundle {
@@ -2299,8 +2298,7 @@ pub fn sync_kernel_graphs(
                     .try_insert(LineHandle::Timeseries(handle))
                     .try_insert(LineUniform::new(graph_state.line_width, color.into_bevy()))
                     .try_insert(graph_state.graph_type)
-                    .try_insert(LineWidgetWidth(graph_state.widget_width as usize))
-                    .try_insert(graph_state.visible_range.clone());
+                    .try_insert(LineWidgetWidth(graph_state.widget_width as usize));
             } else {
                 let entity = commands
                     .spawn(LineBundle {
@@ -2330,6 +2328,24 @@ pub fn sync_kernel_graphs(
         for key in stale {
             if let Some((entity, _)) = graph_state.enabled_lines.remove(&key) {
                 commands.entity(entity).despawn();
+            }
+        }
+    }
+}
+
+/// Appending to a derived or kernel line leaves its entity alone, so without this its
+/// clip range stays where the last full evaluation left it and new samples are hidden.
+pub fn sync_evaluated_line_ranges(
+    graph_states: Query<&GraphState>,
+    mut line_ranges: Query<&mut LineVisibleRange>,
+) {
+    for graph_state in &graph_states {
+        if graph_state.derived.is_none() && graph_state.kernel.is_none() {
+            continue;
+        }
+        for (line, _) in graph_state.enabled_lines.values() {
+            if let Ok(mut range) = line_ranges.get_mut(*line) {
+                range.set_if_neq(graph_state.visible_range.clone());
             }
         }
     }
@@ -2968,13 +2984,15 @@ pub fn graph_touch(
 #[cfg(test)]
 mod short_window_y_tests {
     use super::{
-        despawn_stale_enabled_lines, has_timeseries_selection, should_update_short_window_y,
+        LineVisibleRange, despawn_stale_enabled_lines, has_timeseries_selection,
+        should_update_short_window_y, sync_evaluated_line_ranges,
     };
     use crate::{
         plugins::render_layer_alloc::RenderLayerAllocator,
         ui::plot::{DerivedGraph, GraphBundle, KernelGraph},
     };
     use bevy::{ecs::system::SystemState, prelude::*};
+    use impeller::types::Timestamp;
     use impeller_bevy::ComponentPath;
     use impeller_wkt::DisplayKernelBinding;
     use std::collections::BTreeMap;
@@ -2999,6 +3017,41 @@ mod short_window_y_tests {
             last_range: None,
         });
         assert!(has_timeseries_selection(&graph_state));
+    }
+
+    #[test]
+    fn derived_line_clip_range_follows_the_graph_between_evaluations() {
+        let mut allocator = RenderLayerAllocator::default();
+        let mut graph_state =
+            GraphBundle::try_new(&mut allocator, BTreeMap::new(), "speed".to_string())
+                .expect("render layer")
+                .graph_state;
+        let path = ComponentPath::from_name("derived.speed");
+        graph_state.derived = Some(DerivedGraph {
+            source: "drone.world_vel.norm()".to_string(),
+            expr: eql::Expr::FloatLiteral(0.0),
+            dependencies: Vec::new(),
+            lines: Vec::new(),
+            colors: Vec::new(),
+            path: path.clone(),
+            last_generation: 0,
+            last_range: None,
+        });
+        let mut world = World::new();
+        let at_connect = LineVisibleRange(Timestamp(0)..Timestamp(10));
+        let line = world.spawn(at_connect).id();
+        graph_state
+            .enabled_lines
+            .insert((path, 0), (line, bevy_egui::egui::Color32::WHITE));
+        let now = LineVisibleRange(Timestamp(0)..Timestamp(20));
+        graph_state.visible_range = now.clone();
+        world.spawn(graph_state);
+
+        world
+            .run_system_cached(sync_evaluated_line_ranges)
+            .expect("system runs");
+
+        assert_eq!(world.get::<LineVisibleRange>(line), Some(&now));
     }
 
     #[test]

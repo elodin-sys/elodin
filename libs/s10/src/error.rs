@@ -27,13 +27,9 @@ pub enum Error {
     SimBuildFailed(Option<i32>),
     #[error("the sim's recipes differ from the plan it was launched under")]
     Replan,
-    #[error("join error")]
-    JoinError,
     #[error(transparent)]
     #[diagnostic(transparent)]
     Process(#[from] ProcessError),
-    #[error(transparent)]
-    Ignore(#[from] ignore::Error),
     #[error("neither uv or python could be found")]
     #[diagnostic(
         help = "please install either uv (https://github.com/astral-sh/uv) or python 3 > 3.10"

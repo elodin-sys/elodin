@@ -382,12 +382,13 @@ impl StartupLayout<'_, '_> {
             let cache_dir = dirs().cache_dir().to_owned();
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Runtime::new().unwrap();
-                rt.block_on(crate::run::run_recipe(
+                if let Err(err) = rt.block_on(crate::run::run_recipe(
                     cache_dir,
                     file,
                     stellarator::util::CancelToken::default(),
-                ))
-                .unwrap();
+                )) {
+                    error!(?err, "simulation failed");
+                }
             });
         }
         self.connect(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 2240), true);
