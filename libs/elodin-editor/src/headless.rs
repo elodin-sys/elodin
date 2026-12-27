@@ -1255,7 +1255,6 @@ impl BoundedSamples {
 struct HeadlessRenderPerf {
     sim_to_render_start_ms: BoundedSamples,
     render_and_emit_ms: BoundedSamples,
-    emit_total_lag_ms: BoundedSamples,
     frames_total: u64,
     idle_main_updates_total: u64,
     skipped_ticks_total: u64,
@@ -1268,7 +1267,6 @@ impl HeadlessRenderPerf {
         Self {
             sim_to_render_start_ms: BoundedSamples::new(),
             render_and_emit_ms: BoundedSamples::new(),
-            emit_total_lag_ms: BoundedSamples::new(),
             frames_total: 0,
             idle_main_updates_total: 0,
             skipped_ticks_total: 0,
@@ -1288,7 +1286,6 @@ impl HeadlessRenderPerf {
         }
         let (w50, w95, wmax) = self.sim_to_render_start_ms.percentiles();
         let (r50, r95, rmax) = self.render_and_emit_ms.percentiles();
-        let (e50, e95, emax) = self.emit_total_lag_ms.percentiles();
         let idle_per_frame = self.idle_main_updates_total as f64 / frames as f64;
         let rb = crate::sensor_camera::sensor_stage_timings_snapshot();
         let (cesium_vis, cesium_res) = world
@@ -1301,7 +1298,6 @@ impl HeadlessRenderPerf {
                 idle_updates_per_frame = format_args!("{idle_per_frame:.1}"),
                 wakeup_ms = format_args!("{w50:.2}/{w95:.2}/{wmax:.2}"),
                 render_ms = format_args!("{r50:.2}/{r95:.2}/{rmax:.2}"),
-                emit_lag_ms = format_args!("{e50:.2}/{e95:.2}/{emax:.2}"),
                 rb_map_ms = format_args!("{:.2}/{:.2}", rb.map_wait_mean_ms, rb.map_wait_max_ms),
                 rb_copy_ms = format_args!("{:.2}/{:.2}", rb.copy_mean_ms, rb.copy_max_ms),
                 agc_ms = format_args!("{:.2}/{:.2}", rb.agc_mean_ms, rb.agc_max_ms),
@@ -1315,7 +1311,6 @@ impl HeadlessRenderPerf {
                 idle_updates_per_frame = format_args!("{idle_per_frame:.1}"),
                 wakeup_ms = format_args!("{w50:.2}/{w95:.2}/{wmax:.2}"),
                 render_ms = format_args!("{r50:.2}/{r95:.2}/{rmax:.2}"),
-                emit_lag_ms = format_args!("{e50:.2}/{e95:.2}/{emax:.2}"),
                 rb_map_ms = format_args!("{:.2}/{:.2}", rb.map_wait_mean_ms, rb.map_wait_max_ms),
                 rb_copy_ms = format_args!("{:.2}/{:.2}", rb.copy_mean_ms, rb.copy_max_ms),
                 agc_ms = format_args!("{:.2}/{:.2}", rb.agc_mean_ms, rb.agc_max_ms),
@@ -1423,14 +1418,14 @@ fn render_server_runner(mut app: App) -> AppExit {
 
     loop {
         if let Some(exit) = app.should_exit() {
-            flush_pending_sensor_frames(&mut app, &mut encoders, &mut perf);
+            flush_pending_sensor_frames(&mut app, &mut encoders);
             perf.log_summary(app.world(), true);
             encoders.clear();
             return exit;
         }
         // Readback finishes after the schedule advances; drain here so a
         // paused/stopped sim still publishes the last in-flight frames.
-        emit_completed_frames(&mut app, &mut encoders, &mut perf);
+        emit_completed_frames(&mut app, &mut encoders);
 
         if !cameras_warmed {
             run_headless_update(&mut app);
@@ -1488,7 +1483,7 @@ fn render_server_runner(mut app: App) -> AppExit {
                 .0
                 .is_empty()
             {
-                emit_completed_frames(&mut app, &mut encoders, &mut perf);
+                emit_completed_frames(&mut app, &mut encoders);
             }
             if last_idle_full_update.elapsed() >= Duration::from_millis(50) {
                 run_headless_main_update(&mut app);
@@ -1549,7 +1544,7 @@ fn render_server_runner(mut app: App) -> AppExit {
 
         let wakeup_ms = (sim_ts.0 - render_ts.0).max(0) as f64 / 1000.0;
         let render_start = Instant::now();
-        render_and_emit(&mut app, render_ts, due_names, &mut encoders, &mut perf);
+        render_and_emit(&mut app, render_ts, due_names, &mut encoders);
         let render_elapsed = render_start.elapsed();
         render_time += render_elapsed;
         rendered_frames += 1;
@@ -1619,7 +1614,6 @@ fn render_and_emit(
     sim_ts: Timestamp,
     due_names: &[String],
     encoders: &mut HashMap<String, SensorH264Worker>,
-    perf: &mut HeadlessRenderPerf,
 ) {
     app.world_mut().resource_mut::<CurrentTimestamp>().0 = sim_ts;
     set_cameras_active(app.world_mut(), due_names, true);
@@ -1628,14 +1622,10 @@ fn render_and_emit(
     set_readback_armed(app.world_mut(), due_names, false);
     set_cameras_active(app.world_mut(), due_names, false);
 
-    emit_completed_frames(app, encoders, perf);
+    emit_completed_frames(app, encoders);
 }
 
-fn emit_completed_frames(
-    app: &mut App,
-    encoders: &mut HashMap<String, SensorH264Worker>,
-    perf: &mut HeadlessRenderPerf,
-) {
+fn emit_completed_frames(app: &mut App, encoders: &mut HashMap<String, SensorH264Worker>) {
     let frames = collect_frames(app);
     let (temp_frames, db_frames): (Vec<_>, Vec<_>) = frames
         .into_iter()
@@ -1646,22 +1636,10 @@ fn emit_completed_frames(
         .collect();
     update_auto_agc(app.world_mut(), &temp_frames);
     let db_frames = dispatch_sensor_frames(app, db_frames, encoders);
-    if !db_frames.is_empty()
-        && let Some(now_sim_ts) = sim_playhead(app.world())
-    {
-        for (_, frame_ts, _) in &db_frames {
-            perf.emit_total_lag_ms
-                .push((now_sim_ts.0 - frame_ts.0).max(0) as f64 / 1000.0);
-        }
-    }
     push_frames_to_db(app, &db_frames);
 }
 
-fn flush_pending_sensor_frames(
-    app: &mut App,
-    encoders: &mut HashMap<String, SensorH264Worker>,
-    perf: &mut HeadlessRenderPerf,
-) {
+fn flush_pending_sensor_frames(app: &mut App, encoders: &mut HashMap<String, SensorH264Worker>) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while app.world().resource::<SensorReadbackStatus>().pending() > 0 {
         if Instant::now() >= deadline {
@@ -1671,10 +1649,10 @@ fn flush_pending_sensor_frames(
             );
             break;
         }
-        emit_completed_frames(app, encoders, perf);
+        emit_completed_frames(app, encoders);
         std::thread::sleep(Duration::from_millis(1));
     }
-    emit_completed_frames(app, encoders, perf);
+    emit_completed_frames(app, encoders);
 }
 
 fn render_without_emit(app: &mut App, sim_ts: Timestamp, due_names: &[String]) {
