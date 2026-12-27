@@ -691,7 +691,7 @@
 </ul>
 <h2 id="how-you-launch-changes-the-behavior">How you launch changes the behavior</h2>
 <table><thead><tr><th>Launch</th><th>What happens</th></tr></thead><tbody>
-<tr><td><code>elodin editor main.py</code></td><td>Plans the run, starts recipes and the sim, and <strong>watches files</strong>. Saving a file in the sim's directory restarts the sim, and saving a file in a <code>cargo</code> recipe's crate rebuilds and restarts that recipe. Process recipes are not restarted.</td></tr>
+<tr><td><code>elodin editor main.py</code></td><td>Plans the run, starts recipes and the sim, and opens the editor. Run it again to pick up code changes. The editor closes if the sim fails.</td></tr>
 <tr><td><code>elodin run main.py</code></td><td>Same plan, run <strong>once</strong>. Exits with the simulation's status.</td></tr>
 <tr><td><code>elodin monte-carlo run main.py …</code></td><td>Plans <strong>once</strong>, then patches the plan for each run with per-worker ports and environment. See <a href="https://docs.elodin.systems/reference/s10/#sitl-patterns">SITL patterns</a>.</td></tr>
 <tr><td><code>python main.py run</code></td><td>No plan. The Python process <em>is</em> the simulation, and recipes run on a background thread. <code>depends_on</code> ordering between recipes still applies, but <strong>the simulation does not wait for readiness probes</strong>.</td></tr>
@@ -782,7 +782,7 @@
     </div>
 </div>
 <ul>
-<li>From Python, <code>restart_policy</code> defaults to <code>Never</code> and processes are never restarted on file changes.</li>
+<li>From Python, <code>restart_policy</code> defaults to <code>Never</code>.</li>
 <li><code>Ready.log(...)</code> only works inside <code>elodin monte-carlo</code> campaigns.</li>
 <li><code>Ready.tcp</code> needs an IP literal such as <code>127.0.0.1:9000</code>. <code>localhost:9000</code> is rejected.</li>
 <li><code>${...}</code> placeholders are not expanded in <code>cmd</code> or <code>env</code> values.</li>
@@ -790,7 +790,6 @@
 <li><code>ctx.stop_recipes()</code> does nothing under the <code>elodin</code> CLI.</li>
 <li><code>cargo</code> recipes run <code>target/debug/&lt;package name&gt;</code>. Passing <code>bin=</code> changes what is built, not what is run, so keep the binary name equal to the package name.</li>
 <li><code>sim</code> and <code>render-server</code> are reserved recipe names. Elodin adds the render server automatically when the world has <a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/examples/sensor-camera">sensor cameras</a>.</li>
-<li>In the editor, saving <code>main.py</code> restarts the simulation. A save that changes its <code>world.recipe(...)</code> calls also restarts the recipes with the new plan.</li>
 <li>s10 orchestration is not available on Windows.</li>
 </ul>
 <h2 id="debugging">Debugging</h2>

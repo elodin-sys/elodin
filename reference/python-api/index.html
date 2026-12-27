@@ -1328,7 +1328,7 @@ are returned so the same simulation still runs normally.</p>
 </div>
 </li>
 <li>
-<p><code>component_batch_operation(reads=[], writes=None, write_timestamps=None, read_timestamps=None)</code> -&gt; <code>dict[str, numpy.ndarray]</code></p>
+<p><code>component_batch_operation(reads=None, writes=None, write_timestamps=None, read_timestamps=None)</code> -&gt; <code>dict[str, numpy.ndarray]</code></p>
 <p>Perform multiple component reads and writes in a single database operation. This is more efficient than calling <code>read_component</code>/<code>write_component</code> multiple times, as it only acquires the database lock once for all operations.</p>
 <ul>
 <li><code>reads</code> : <code>list[str]</code>, list of component names to read (e.g., <code>["drone.accel", "drone.gyro"]</code>)</li>
