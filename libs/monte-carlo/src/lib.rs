@@ -2056,7 +2056,6 @@ async fn preflight_static_ports(template: &ports::SlotTemplate, slot: &ResourceS
 async fn release_ports_and_run_recipe(
     run_id: String,
     recipe: s10::Recipe,
-    watch: bool,
     release: bool,
     token: CancellationToken,
     admission_permit: Option<s10::admission::AdmissionPermit>,
@@ -2071,7 +2070,6 @@ async fn release_ports_and_run_recipe(
     s10::cli::run_recipe_with_token_admitted_in_cgroup(
         run_id,
         recipe,
-        watch,
         release,
         token,
         admission_permit,
@@ -2166,7 +2164,6 @@ async fn run_one(
         let fut = release_ports_and_run_recipe(
             row.run_id.clone(),
             recipe,
-            false,
             false,
             token.clone(),
             admission_permit,

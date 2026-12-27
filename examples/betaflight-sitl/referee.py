@@ -145,12 +145,9 @@ class Referee:
         self._previous_position: Vec3 | None = None
         self._previous_sim_time: float | None = None
         self._pass_times: list[float] = []
+        self._progress = self._build_progress()
 
-    @property
-    def pass_times(self) -> tuple[float, ...]:
-        return tuple(self._pass_times)
-
-    def progress(self) -> RaceProgress:
+    def _build_progress(self) -> RaceProgress:
         passed = len(self._pass_times)
         count = len(self._course.gates)
         return RaceProgress(
@@ -159,6 +156,13 @@ class Referee:
             gate_count=count,
             gate_inner_size=self._course.inner_size,
         )
+
+    @property
+    def pass_times(self) -> tuple[float, ...]:
+        return tuple(self._pass_times)
+
+    def progress(self) -> RaceProgress:
+        return self._progress
 
     def observe_truth(
         self, current_position: Sequence[float], sim_time: float
@@ -193,6 +197,7 @@ class Referee:
                     sim_time - self._previous_sim_time
                 )
                 self._pass_times.append(pass_time)
+                self._progress = self._build_progress()
                 event = GatePassEvent(gate_index=gate.index, pass_time=pass_time)
 
         self._previous_position = position

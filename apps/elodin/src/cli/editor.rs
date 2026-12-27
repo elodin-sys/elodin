@@ -391,7 +391,6 @@ impl Cli {
         args: &Args,
         rt: Runtime,
         cancel_token: CancelToken,
-        execution: elodin_editor::run::RecipeExecution,
         interactive: bool,
     ) -> miette::Result<JoinHandle<miette::Result<()>>> {
         let sim = args.sim.clone();
@@ -419,16 +418,14 @@ impl Cli {
                 match &sim {
                     Simulator::File(path) => {
                         let mut res = None;
-                        let mut recipe_fut =
-                            Box::pin(elodin_editor::run::run_recipe_at_with_execution(
-                                cache_dir,
-                                path.clone(),
-                                cancel_token.clone(),
-                                sim_addr,
-                                execution,
-                                interactive,
-                                terrain_offline,
-                            ));
+                        let mut recipe_fut = Box::pin(elodin_editor::run::run_recipe_at(
+                            cache_dir,
+                            path.clone(),
+                            cancel_token.clone(),
+                            sim_addr,
+                            interactive,
+                            terrain_offline,
+                        ));
                         let mut interrupted = None;
                         tokio::select! {
                             r = &mut recipe_fut => res = Some(r),
@@ -474,7 +471,6 @@ impl Cli {
         _args: &Args,
         rt: Runtime,
         cancel_token: CancelToken,
-        _execution: elodin_editor::run::RecipeExecution,
         _interactive: bool,
     ) -> miette::Result<JoinHandle<miette::Result<()>>> {
         Ok(std::thread::spawn(move || {
@@ -499,13 +495,7 @@ impl Cli {
 
         let cancel_token = CancelToken::new();
         let db_server = embedded_database(&args, cancel_token.clone())?;
-        let thread = self.run_sim(
-            &args,
-            rt,
-            cancel_token.clone(),
-            elodin_editor::run::RecipeExecution::Watch,
-            true,
-        )?;
+        let thread = self.run_sim(&args, rt, cancel_token.clone(), true)?;
         let mut app = self.editor_app()?;
         app.insert_resource(policy);
         match &args.sim {
@@ -568,13 +558,7 @@ impl Cli {
 
         let cancel_token = CancelToken::new();
         let db_server = embedded_database(&args, cancel_token.clone())?;
-        let thread = self.run_sim(
-            &args,
-            rt,
-            cancel_token.clone(),
-            elodin_editor::run::RecipeExecution::Once,
-            false,
-        )?;
+        let thread = self.run_sim(&args, rt, cancel_token.clone(), false)?;
         let result = thread
             .join()
             .map_err(|_| miette!("simulation thread panicked"))

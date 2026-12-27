@@ -1,6 +1,5 @@
 use crate::CancellationToken;
 use cargo_metadata::camino::Utf8PathBuf;
-use core::iter;
 use futures::{
     FutureExt,
     future::{BoxFuture, maybe_done},
@@ -29,10 +28,7 @@ use crate::{
     cgroup::CgroupScope,
     error::Error,
     probe::{ReadyProbe, expand_env, parse_duration},
-    watch::{WatchExitPolicy, watch},
 };
-
-pub const DEFAULT_WATCH_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -137,22 +133,6 @@ impl Recipe {
             Recipe::Sim(s) => s.run(cancel_token, cgroup).boxed(),
         }
     }
-
-    pub fn watch(
-        self,
-        name: String,
-        release: bool,
-        cancel_token: CancellationToken,
-        cgroup: Option<Arc<CgroupScope>>,
-    ) -> BoxFuture<'static, Result<(), Error>> {
-        match self {
-            Recipe::Cargo(c) => c.watch(name, release, cancel_token, cgroup).boxed(),
-            Recipe::Process(p) => p.watch(name, cancel_token, cgroup).boxed(),
-            Recipe::Group(g) => g.watch(release, cancel_token, cgroup).boxed(),
-            #[cfg(not(target_os = "windows"))]
-            Recipe::Sim(s) => s.watch(cancel_token, cgroup).boxed(),
-        }
-    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default)]
@@ -202,58 +182,6 @@ impl GroupRecipe {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(run_with_readiness(
-                    name,
-                    r,
-                    release,
-                    token,
-                    cgroup.clone(),
-                    dependencies,
-                    ready_tx,
-                ))
-            })
-            .collect::<Result<_, Error>>()?;
-
-        await_group_members(recipes, cancel_token).await
-    }
-
-    async fn watch(
-        self,
-        release: bool,
-        cancel_token: CancellationToken,
-        cgroup: Option<Arc<CgroupScope>>,
-    ) -> Result<(), Error> {
-        // One readiness channel per recipe. Receivers don't keep a channel open,
-        // so clone them up front for dependency wiring, then move each Sender into
-        // its own task as the sole owner: when a task ends without signaling ready,
-        // the channel closes and dependents observe it instead of blocking forever.
-        let mut channels = self
-            .recipes
-            .keys()
-            .map(|name| (name.clone(), sync_watch::channel(false)))
-            .collect::<HashMap<_, _>>();
-        let receivers = channels
-            .iter()
-            .map(|(name, (_, rx))| (name.clone(), rx.clone()))
-            .collect::<HashMap<_, _>>();
-        let recipes: JoinSet<_> = self
-            .recipes
-            .into_iter()
-            .map(|(name, r)| {
-                let token = cancel_token.clone();
-                let (ready_tx, _) = channels
-                    .remove(&name)
-                    .expect("recipe has a readiness signal");
-                let dependencies = r
-                    .depends_on()
-                    .iter()
-                    .map(|dep| {
-                        receivers
-                            .get(dep)
-                            .map(|rx| (dep.clone(), rx.clone()))
-                            .ok_or_else(|| Error::UnresolvedRecipe(dep.clone()))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(watch_with_readiness(
                     name,
                     r,
                     release,
@@ -330,7 +258,7 @@ async fn run_with_readiness(
 /// Performs a recipe's build phase (if any) up front so it does not overlap the
 /// readiness probe. A built Cargo recipe becomes a prebuilt `Process` recipe so
 /// the subsequent `run` only spawns the binary. Non-Cargo recipes pass through
-/// unchanged. Only used on the `run` path; `watch` keeps its own rebuild loop.
+/// unchanged.
 async fn prebuild(
     recipe: Recipe,
     release: bool,
@@ -342,40 +270,10 @@ async fn prebuild(
             Ok(Recipe::Process(ProcessRecipe {
                 cmd: bin.to_string(),
                 process_args: cargo.process_args,
-                no_watch: true,
             }))
         }
         other => Ok(other),
     }
-}
-
-async fn watch_with_readiness(
-    name: String,
-    mut recipe: Recipe,
-    release: bool,
-    cancel_token: CancellationToken,
-    cgroup: Option<Arc<CgroupScope>>,
-    dependencies: Vec<(String, sync_watch::Receiver<bool>)>,
-    ready_tx: sync_watch::Sender<bool>,
-) -> (RecipeRole, Result<(), Error>) {
-    let role = recipe.role();
-    let result = async {
-        let probe = expand_ready_probe(&recipe);
-        let ready_timeout = recipe.ready_timeout().map(str::to_string);
-        let log_path = recipe.log_path().map(PathBuf::from);
-        wait_for_dependencies(&name, dependencies).await?;
-
-        // Warm the initial Cargo build before readiness; watch still rebuilds on changes.
-        if probe.is_some()
-            && let Recipe::Cargo(cargo) = &mut recipe
-        {
-            cargo.build(release, cancel_token.clone()).await?;
-        }
-        let mut run_fut = recipe.watch(name, release, cancel_token, cgroup);
-        mark_ready_or_wait(probe, ready_timeout, log_path, ready_tx, &mut run_fut).await
-    }
-    .await;
-    (role, result)
 }
 
 /// Resolves a recipe's readiness probe placeholders against its env (overlaid
@@ -438,7 +336,6 @@ pub struct ProcessRecipe {
     pub cmd: String,
     #[serde(flatten)]
     pub process_args: ProcessArgs,
-    pub no_watch: bool,
 }
 
 impl ProcessRecipe {
@@ -452,26 +349,6 @@ impl ProcessRecipe {
             .run(name, self.cmd, cancel_token, cgroup)
             .await?;
         Ok(())
-    }
-
-    pub async fn watch(
-        self,
-        name: String,
-        cancel_token: CancellationToken,
-        cgroup: Option<Arc<CgroupScope>>,
-    ) -> Result<(), Error> {
-        if self.no_watch {
-            return self.run(name, cancel_token, cgroup).await;
-        }
-        let dirs = self.process_args.watch_dirs();
-        watch(
-            DEFAULT_WATCH_TIMEOUT,
-            |token| self.clone().run(name.clone(), token, cgroup.clone()),
-            cancel_token,
-            dirs,
-            WatchExitPolicy::WaitForChange,
-        )
-        .await
     }
 }
 
@@ -690,10 +567,6 @@ impl ProcessArgs {
             }
         }
     }
-
-    pub fn watch_dirs(&self) -> impl Iterator<Item = PathBuf> {
-        self.cwd.clone().into_iter().map(PathBuf::from)
-    }
 }
 
 #[derive(Error, Diagnostic, Debug)]
@@ -876,39 +749,6 @@ impl CargoRecipe {
             .await?;
         Ok(())
     }
-
-    pub async fn watch(
-        self,
-        name: String,
-        release: bool,
-        cancel_token: CancellationToken,
-        cgroup: Option<Arc<CgroupScope>>,
-    ) -> Result<(), Error> {
-        let dirs = self.watch_dirs();
-
-        watch(
-            DEFAULT_WATCH_TIMEOUT,
-            |token| {
-                self.clone()
-                    .run(name.clone(), release, token, cgroup.clone())
-            },
-            cancel_token,
-            dirs,
-            WatchExitPolicy::WaitForChange,
-        )
-        .await
-    }
-
-    pub fn watch_dirs(&self) -> impl Iterator<Item = PathBuf> {
-        iter::once(if self.path.is_dir() {
-            self.path.clone()
-        } else {
-            let path = std::fs::canonicalize(&self.path).expect("failed to canoncilize path");
-            path.parent()
-                .expect("manifest path didn't have a parent")
-                .to_path_buf()
-        })
-    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -946,7 +786,6 @@ mod tests {
                 ready_timeout: None,
                 own_process_group: false,
             },
-            no_watch: false,
         })
     }
 
@@ -971,7 +810,6 @@ mod tests {
                 ready_timeout: None,
                 own_process_group: true,
             },
-            no_watch: false,
         });
         recipe
             .run("pg-test".to_string(), false, CancellationToken::new(), None)

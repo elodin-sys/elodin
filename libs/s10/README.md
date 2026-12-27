@@ -6,7 +6,6 @@ A process orchestrator and build runner for managing Elodin simulations, flight 
 
 S10 is a task runner designed to streamline the development experience when working with Elodin projects. It provides:
 - **Recipe-Based Configuration** - Define reusable tasks in TOML
-- **Watch Mode** - Auto-restart on file changes for rapid iteration
 - **Process Groups** - Run multiple interdependent processes together
 - **Colored Output** - Track multiple process outputs with clear visual distinction
 - **Liveness Monitoring** - Ensure processes stay healthy
@@ -28,7 +27,7 @@ S10 uses TOML files to define recipes. It searches for configuration in this ord
 type = "sim"
 path = "../../examples/cube-sat/main.py"
 
-# Cargo project with auto-rebuild
+# Cargo project
 [flight-software]
 type = "cargo"
 path = "../fsw/sensor-fw"
@@ -45,7 +44,6 @@ type = "process"
 cmd = "python3"
 args = ["ground_station.py"]
 cwd = "./ground"
-no_watch = false
 restart_policy = "never"
 
 # Group multiple recipes
@@ -96,7 +94,6 @@ restart_policy = "instant"   # "instant" or "never"
 ```
 
 Features:
-- Automatic rebuild in watch mode
 - Release mode support (`--release` flag)
 - Workspace-aware with package selection
 - Inherits cargo environment variables
@@ -112,7 +109,6 @@ cmd = "my-command"
 args = ["arg1", "arg2"]
 cwd = "/path/to/dir"        # Working directory
 env = { KEY = "value" }     # Environment variables
-no_watch = false            # Disable watch mode for this recipe
 restart_policy = "instant"  # "instant" or "never"
 depends_on = ["database"]   # Optional: wait for recipes that report ready
 ready = { type = "tcp", addr = "127.0.0.1:9000" } # tcp/unix/file/log/delay
@@ -165,9 +161,6 @@ s10
 # Run specific recipe
 s10 my-recipe
 
-# Run in watch mode (auto-restart on file changes)
-s10 --watch
-
 # Build in release mode (for cargo recipes)
 s10 --release
 
@@ -175,18 +168,10 @@ s10 --release
 s10 -c custom.toml my-recipe
 
 # Combine flags
-s10 --watch --release flight-software
+s10 --release -c custom.toml flight-software
 ```
 
 ## Features
-
-### Watch Mode
-
-When `--watch` is enabled, S10 monitors the filesystem and automatically restarts recipes when files change:
-- Uses debouncing (200ms default) to batch rapid changes
-- Respects `.gitignore` patterns
-- Recursively watches project directories
-- Can be disabled per-recipe with `no_watch = true`
 
 ### Colored Output
 
@@ -243,7 +228,7 @@ type = "group"
 refs = ["sim", "fsw"]
 ```
 
-Run with `s10 dev --watch` for a complete development loop with auto-reload.
+Run with `s10 dev`.
 
 ## Environment Variables
 
@@ -270,7 +255,7 @@ type = "sim"
 path = "my_sim.py"
 ```
 
-Run: `s10 --watch`
+Run: `s10`
 
 ### Multi-Process Development
 
@@ -291,7 +276,7 @@ type = "group"
 refs = ["backend", "frontend"]
 ```
 
-Run: `s10 dev --watch`
+Run: `s10 dev`
 
 ### Hardware-in-the-Loop Testing
 
@@ -338,7 +323,7 @@ S10 follows these principles:
 
 When adding new recipe types:
 1. Define the recipe struct in `src/recipe.rs`
-2. Implement `run()` and `watch()` methods
+2. Implement a `run()` method
 3. Add to the `Recipe` enum
 4. Update this README with examples
 
@@ -349,7 +334,6 @@ S10 is integrated throughout the Elodin ecosystem:
 ### Elodin Editor
 The primary consumer of S10. When running `elodin editor main.py`:
 - Automatically generates S10 recipes from Python simulations via the `plan` command
-- Runs in watch mode by default for live development
 - Coordinates simulation and visualization processes
 
 ### Python Simulations
@@ -365,21 +349,20 @@ Python simulations using `nox-py` can:
 elodin editor examples/drone/main.py
 
 # Or run standalone with S10
-s10 --watch  # Uses default recipe from s10.toml
+s10  # Uses default recipe from s10.toml
 
 # Python simulation generates its own recipe
 python sim.py plan ./build/
-s10 -c ./build/s10.toml sim --watch
+s10 -c ./build/s10.toml sim
 ```
 
 ### Key Integration Points
 - **Auto-generation**: Python files can generate S10 recipes on-the-fly
-- **Watch by Default**: Editor runs with file watching for rapid iteration
 - **Process Coordination**: Manages simulation, visualization, and telemetry together
 - **Liveness Monitoring**: Heartbeat system detects and recovers from hung processes
 - **Colored Output**: Multiplexes outputs from all processes with clear visual separation
 
-While S10 supports complex orchestration scenarios, its primary role in Elodin is streamlining the simulation development workflow with automatic rebuilding, restarting, and process management.
+While S10 supports complex orchestration scenarios, its primary role in Elodin is streamlining the simulation development workflow with process management.
 
 ## License
 

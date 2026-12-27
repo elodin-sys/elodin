@@ -77,6 +77,19 @@ pub(crate) fn orientation_flag(expr: &Expr) -> Result<bool, Error> {
     }
 }
 
+/// Element slice extracted by spatial projection formulas (`linear()`, `angular()`).
+/// SpatialTransform (7): angular = 0..4, linear = 4..7.
+/// SpatialMotion (6): angular = 0..3, linear = 3..6.
+pub fn spatial_slice_range(name: &str, len: usize) -> Option<std::ops::Range<usize>> {
+    match (name, len) {
+        ("linear", 7) => Some(4..7),
+        ("linear", 6) => Some(3..6),
+        ("angular", 7) => Some(0..4),
+        ("angular", 6) => Some(0..3),
+        _ => None,
+    }
+}
+
 pub trait Formula: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &'static str;
 

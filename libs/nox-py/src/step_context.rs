@@ -11,7 +11,7 @@ use impeller::types::{ComponentId, PrimType, Timestamp};
 use numpy::{PyArray1, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PySequence, PyString};
 use s10::CancellationToken;
 
 use crate::Error;
@@ -36,6 +36,32 @@ fn is_annexb_access_unit(payload: &[u8]) -> bool {
     }
     let kind = header & 0x1f;
     (1..=21).contains(&kind)
+}
+
+/// Stack-backed copy for small component payloads (all scalar/pose/IMU vectors are <= 64 B)
+/// so batch reads avoid per-component heap allocations while holding the DB lock.
+enum ReadSample {
+    Inline([u8; 64], u8),
+    Heap(Vec<u8>),
+}
+
+impl ReadSample {
+    fn from_slice(buf: &[u8]) -> Self {
+        if buf.len() <= 64 {
+            let mut inline = [0u8; 64];
+            inline[..buf.len()].copy_from_slice(buf);
+            Self::Inline(inline, buf.len() as u8)
+        } else {
+            Self::Heap(buf.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline(buf, len) => &buf[..usize::from(*len)],
+            Self::Heap(buf) => buf.as_slice(),
+        }
+    }
 }
 
 /// Helper function to convert a byte buffer to a numpy array based on primitive type.
@@ -390,6 +416,106 @@ mod tests {
             );
             let err = ctx.read_video_at(py, "cam.h264", 32, "rgba").unwrap_err();
             assert!(PyErr::from(err).is_instance_of::<pyo3::exceptions::PyValueError>(py));
+        });
+    }
+
+    #[test]
+    fn component_batch_operation_handles_inline_heap_and_timestamps() {
+        use elodin_db::ComponentSchema;
+        use pyo3::types::PyList;
+
+        pyo3::prepare_freethreaded_python();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let db = Arc::new(DB::create(db_path.clone()).unwrap());
+        let small_id = ComponentId::new("drone.accel");
+        let large_id = ComponentId::new("drone.wide");
+        db.with_state_mut(|state| {
+            state
+                .insert_component(
+                    small_id,
+                    ComponentSchema::new(PrimType::F64, &[3]),
+                    &db_path,
+                )
+                .unwrap();
+            state
+                .insert_component(
+                    large_id,
+                    ComponentSchema::new(PrimType::F64, &[12]),
+                    &db_path,
+                )
+                .unwrap();
+        });
+        let ctx = StepContext::new(
+            db,
+            Timestamp(100),
+            1,
+            None,
+            Default::default(),
+            new_video_readers(),
+        );
+        Python::with_gil(|py| {
+            // Empty reads=None works.
+            let empty = ctx
+                .component_batch_operation(py, None, None, None, None)
+                .unwrap();
+            assert!(empty.is_empty());
+
+            // Write inline (24 B) and heap (96 B) components with custom write_timestamps.
+            let writes = PyDict::new(py);
+            writes
+                .set_item(
+                    "drone.accel",
+                    PyArray1::from_vec(py, vec![1.0_f64, 2.0, 3.0]),
+                )
+                .unwrap();
+            let wide: Vec<f64> = (0..12).map(|i| i as f64).collect();
+            writes
+                .set_item("drone.wide", PyArray1::from_vec(py, wide.clone()))
+                .unwrap();
+            let write_ts = PyDict::new(py);
+            write_ts.set_item("drone.accel", 50_i64).unwrap();
+            ctx.component_batch_operation(py, None, Some(&writes), Some(&write_ts), None)
+                .unwrap();
+
+            // Write a newer sample at t=100, then read t=50 via read_timestamps.
+            let writes2 = PyDict::new(py);
+            writes2
+                .set_item(
+                    "drone.accel",
+                    PyArray1::from_vec(py, vec![9.0_f64, 8.0, 7.0]),
+                )
+                .unwrap();
+            let reads = PyList::new(py, ["drone.accel", "drone.wide"]).unwrap();
+            let read_ts = PyDict::new(py);
+            read_ts.set_item("drone.accel", 60_i64).unwrap();
+            let out = ctx
+                .component_batch_operation(
+                    py,
+                    Some(reads.as_sequence()),
+                    Some(&writes2),
+                    None,
+                    Some(&read_ts),
+                )
+                .unwrap();
+            let got_small: Vec<f64> = out
+                .get_item("drone.accel")
+                .unwrap()
+                .unwrap()
+                .call_method0("tolist")
+                .unwrap()
+                .extract()
+                .unwrap();
+            let got_large: Vec<f64> = out
+                .get_item("drone.wide")
+                .unwrap()
+                .unwrap()
+                .call_method0("tolist")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(got_small, vec![1.0, 2.0, 3.0]);
+            assert_eq!(got_large, wide);
         });
     }
 }
@@ -829,94 +955,118 @@ impl StepContext {
     /// Note:
     ///     Write timestamps must be monotonically increasing per component. Writing
     ///     with a timestamp less than the last write will raise an error (TimeTravel).
-    #[pyo3(signature = (reads=vec![], writes=None, write_timestamps=None, read_timestamps=None))]
+    #[pyo3(signature = (reads=None, writes=None, write_timestamps=None, read_timestamps=None))]
     fn component_batch_operation<'py>(
         &self,
         py: Python<'py>,
-        reads: Vec<String>,
+        reads: Option<&Bound<'py, PySequence>>,
         writes: Option<&Bound<'py, PyDict>>,
         write_timestamps: Option<&Bound<'py, PyDict>>,
         read_timestamps: Option<&Bound<'py, PyDict>>,
     ) -> Result<Bound<'py, PyDict>, Error> {
         self.count_operation();
-        // Pre-parse all component IDs outside the lock
-        let read_ids: Vec<(String, ComponentId)> = reads
-            .iter()
-            .map(|name| (name.clone(), ComponentId::new(name)))
-            .collect();
+        // Pre-parse component IDs outside the lock without cloning Rust Strings.
+        let read_ids: Vec<(Bound<'py, PyString>, ComponentId)> = if let Some(reads) = reads {
+            let len = reads.len().unwrap_or(0);
+            let mut ids = Vec::with_capacity(len);
+            for item in reads.try_iter()? {
+                let item = item?;
+                let py_name = item.downcast_into::<PyString>().map_err(|e| {
+                    Error::PyO3(pyo3::exceptions::PyTypeError::new_err(format!(
+                        "read component name must be a string: {}",
+                        e
+                    )))
+                })?;
+                let pair_id = ComponentId::new(py_name.to_str()?);
+                ids.push((py_name, pair_id));
+            }
+            ids
+        } else {
+            Vec::new()
+        };
 
-        // Pre-extract timestamps from Python dict outside the lock
-        let timestamps: HashMap<String, i64> = if let Some(ts_dict) = write_timestamps {
-            let mut ts_map = HashMap::new();
+        // Pre-extract optional timestamp overrides outside the lock.
+        let timestamps: Option<HashMap<ComponentId, i64>> = if let Some(ts_dict) = write_timestamps
+            && !ts_dict.is_empty()
+        {
+            let mut ts_map = HashMap::with_capacity(ts_dict.len());
             for (key, value) in ts_dict.iter() {
-                let name: String = key.extract().map_err(|e| {
+                let name = key.downcast::<PyString>().map_err(|e| {
                     Error::PyO3(pyo3::exceptions::PyValueError::new_err(format!(
                         "write_timestamps key must be a string: {}",
                         e
                     )))
                 })?;
+                let name_str = name.to_str()?;
                 let ts: i64 = value.extract().map_err(|e| {
                     Error::PyO3(pyo3::exceptions::PyValueError::new_err(format!(
                         "write_timestamps value for '{}' must be an integer: {}",
-                        name, e
+                        name_str, e
                     )))
                 })?;
-                ts_map.insert(name, ts);
+                ts_map.insert(ComponentId::new(name_str), ts);
             }
-            ts_map
+            Some(ts_map)
         } else {
-            HashMap::new()
+            None
         };
 
-        let read_ts_map: HashMap<String, i64> = if let Some(ts_dict) = read_timestamps {
-            let mut ts_map = HashMap::new();
+        let read_ts_map: Option<HashMap<ComponentId, i64>> = if let Some(ts_dict) = read_timestamps
+            && !ts_dict.is_empty()
+        {
+            let mut ts_map = HashMap::with_capacity(ts_dict.len());
             for (key, value) in ts_dict.iter() {
-                let name: String = key.extract().map_err(|e| {
+                let name = key.downcast::<PyString>().map_err(|e| {
                     Error::PyO3(pyo3::exceptions::PyValueError::new_err(format!(
                         "read_timestamps key must be a string: {}",
                         e
                     )))
                 })?;
+                let name_str = name.to_str()?;
                 let ts: i64 = value.extract().map_err(|e| {
                     Error::PyO3(pyo3::exceptions::PyValueError::new_err(format!(
                         "read_timestamps value for '{}' must be an integer: {}",
-                        name, e
+                        name_str, e
                     )))
                 })?;
-                ts_map.insert(name, ts);
+                ts_map.insert(ComponentId::new(name_str), ts);
             }
-            ts_map
+            Some(ts_map)
         } else {
-            HashMap::new()
+            None
         };
 
         // Get the default timestamp once
         let default_ts = self.timestamp.0;
 
         // Pre-extract write data from Python dict outside the lock
-        let write_data: Vec<(String, ComponentId, Vec<u8>)> = if let Some(writes_dict) = writes {
-            let mut data = Vec::new();
+        let write_data: Vec<(Bound<'py, PyString>, ComponentId, Vec<u8>)> = if let Some(writes_dict) =
+            writes
+            && !writes_dict.is_empty()
+        {
+            let mut data = Vec::with_capacity(writes_dict.len());
             for (key, value) in writes_dict.iter() {
-                let name: String = key.extract().map_err(|e| {
+                let py_name = key.downcast_into::<PyString>().map_err(|e| {
                     Error::PyO3(pyo3::exceptions::PyValueError::new_err(format!(
                         "write key must be a string: {}",
                         e
                     )))
                 })?;
-                let pair_id = ComponentId::new(&name);
+                let name_str = py_name.to_str()?;
+                let pair_id = ComponentId::new(name_str);
 
                 // Extract numpy array data
                 let array = value.downcast::<PyUntypedArray>().map_err(|_| {
                     Error::PyO3(pyo3::exceptions::PyValueError::new_err(format!(
                         "write value for '{}' must be a numpy array",
-                        name
+                        name_str
                     )))
                 })?;
 
                 let buf = unsafe {
                     if !array.is_c_contiguous() {
                         return Err(Error::PyO3(pyo3::exceptions::PyValueError::new_err(
-                            format!("array for '{}' must be c-style contiguous", name),
+                            format!("array for '{}' must be c-style contiguous", name_str),
                         )));
                     }
                     let obj = &*array.as_array_ptr();
@@ -926,7 +1076,7 @@ impl StepContext {
                     std::slice::from_raw_parts(obj.data as *const u8, len).to_vec()
                 };
 
-                data.push((name, pair_id, buf));
+                data.push((py_name, pair_id, buf));
             }
             data
         } else {
@@ -934,7 +1084,7 @@ impl StepContext {
         };
 
         // Single lock acquisition for all operations
-        let read_results: HashMap<String, (Vec<u8>, PrimType)> =
+        let read_results: Vec<(ReadSample, PrimType)> =
             self.db.with_state(|state| -> Result<_, Error> {
                 // Process all writes first
                 for (name, pair_id, buf) in &write_data {
@@ -959,7 +1109,10 @@ impl StepContext {
                     }
 
                     // Use per-component timestamp if provided, otherwise use default
-                    let ts = timestamps.get(name).copied().unwrap_or(default_ts);
+                    let ts = timestamps
+                        .as_ref()
+                        .and_then(|map| map.get(pair_id).copied())
+                        .unwrap_or(default_ts);
                     component
                         .time_series
                         .push_buf(Timestamp(ts), buf)
@@ -967,7 +1120,7 @@ impl StepContext {
                 }
 
                 // Process all reads
-                let mut results = HashMap::new();
+                let mut results = Vec::with_capacity(read_ids.len());
                 for (name, pair_id) in &read_ids {
                     let component = state.get_component(*pair_id).ok_or_else(|| {
                         Error::PyO3(pyo3::exceptions::PyRuntimeError::new_err(format!(
@@ -976,7 +1129,10 @@ impl StepContext {
                         )))
                     })?;
 
-                    let buf: &[u8] = match read_ts_map.get(name).copied() {
+                    let buf: &[u8] = match read_ts_map
+                        .as_ref()
+                        .and_then(|map| map.get(pair_id).copied())
+                    {
                         None => {
                             component
                                 .time_series
@@ -1001,17 +1157,16 @@ impl StepContext {
                             })?,
                     };
 
-                    let prim_type = component.schema.prim_type;
-                    results.insert(name.clone(), (buf.to_vec(), prim_type));
+                    results.push((ReadSample::from_slice(buf), component.schema.prim_type));
                 }
 
                 Ok(results)
             })?;
 
-        // Convert results to Python dict outside the lock
+        // Convert results to Python dict outside the lock, reusing the input PyString keys.
         let result_dict = PyDict::new(py);
-        for (name, (buf, prim_type)) in read_results {
-            let array = buf_to_numpy_array(py, &buf, prim_type);
+        for ((name, _), (sample, prim_type)) in read_ids.iter().zip(&read_results) {
+            let array = buf_to_numpy_array(py, sample.as_slice(), *prim_type);
             result_dict.set_item(name, array)?;
         }
 

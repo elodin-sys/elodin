@@ -608,18 +608,21 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
     manual_input_poll = isinstance(command_source, ManualGuidance) and (
         tick % _manual_input_tick_interval == 0
     )
-    reads = _component_reads.copy()
-    if barometer_fresh:
-        reads.append("drone.baro")
-    if magnetometer_fresh:
-        reads.append("drone.mag")
-    if manual_input_poll:
-        reads.append("drone.manual_control")
     audit_telemetry_poll = (
         referee_audit_collector is not None and referee_audit_collector.telemetry_due(tick)
     )
-    if audit_telemetry_poll:
-        reads.extend(["drone.last_gate_passed", "drone.gate_pass_times"])
+    if barometer_fresh or magnetometer_fresh or manual_input_poll or audit_telemetry_poll:
+        reads = _component_reads.copy()
+        if barometer_fresh:
+            reads.append("drone.baro")
+        if magnetometer_fresh:
+            reads.append("drone.mag")
+        if manual_input_poll:
+            reads.append("drone.manual_control")
+        if audit_telemetry_poll:
+            reads.extend(["drone.last_gate_passed", "drone.gate_pass_times"])
+    else:
+        reads = _component_reads
     sensor_read_succeeded = False
     try:
         sensor_data = ctx.component_batch_operation(reads=reads)
@@ -627,7 +630,17 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
         gyro = sensor_data["drone.gyro"]
         world_pos = sensor_data["drone.world_pos"]
         world_vel = sensor_data["drone.world_vel"]
-        current_truth_position = world_position_from_transform(world_pos)
+        # Freeze freshly owned arrays so GuidanceUpdate can reuse them without copying.
+        if isinstance(accel, np.ndarray):
+            accel.setflags(write=False)
+        if isinstance(gyro, np.ndarray):
+            gyro.setflags(write=False)
+        if (
+            race_course.gates
+            or referee_audit_collector is not None
+            or truth_hold_referee is not None
+        ):
+            current_truth_position = world_position_from_transform(world_pos)
         if referee_audit_collector is not None:
             referee_audit_collector.record_truth_read(current_truth_position)
         if audit_telemetry_poll:
@@ -640,13 +653,18 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
             s.barometer = float(sensor_data["drone.baro"][0])
             barometer = s.barometer
         if magnetometer_fresh:
-            s.magnetometer = sensor_data["drone.mag"]
-            magnetometer = s.magnetometer
+            mag = sensor_data["drone.mag"]
+            if isinstance(mag, np.ndarray):
+                mag.setflags(write=False)
+            s.magnetometer = mag
+            magnetometer = mag
         if manual_input_poll:
             s.manual_values = sensor_data["drone.manual_control"]
             manual_values = s.manual_values
         sensor_read_succeeded = True
-        s.max_altitude = max(s.max_altitude, float(world_pos[6]))
+        alt_z = float(world_pos[6])
+        if alt_z > s.max_altitude:
+            s.max_altitude = alt_z
 
         # The batch operation returned new owned arrays. The FDM buffer keeps
         # those arrays only until they are replaced on the next tick, so another
@@ -682,13 +700,24 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
         steps_before = b.step_count
         s.motors = b.step(fdm, _rc_packet)
         s.lockstep_response = b.step_count > steps_before
-        if s.lockstep_response:
-            s.lockstep_steps += 1
-            motor_values = np.asarray(s.motors)
-            s.motor_response = bool(
-                motor_values.shape == (4,) and np.all(np.isfinite(motor_values))
-            )
-        s.max_motor = max(s.max_motor, float(np.max(s.motors)))
+        if isinstance(s.motors, np.ndarray) and s.motors.shape == (4,):
+            m0, m1, m2, m3 = s.motors.tolist()
+            if s.lockstep_response:
+                s.lockstep_steps += 1
+                s.motor_response = (
+                    (m0 - m0 == 0.0) and (m1 - m1 == 0.0) and (m2 - m2 == 0.0) and (m3 - m3 == 0.0)
+                )
+            m_max = max(m0, m1, m2, m3)
+            if m_max > s.max_motor:
+                s.max_motor = m_max
+        else:
+            if s.lockstep_response:
+                s.lockstep_steps += 1
+                motor_values = np.asarray(s.motors)
+                s.motor_response = bool(
+                    motor_values.shape == (4,) and np.all(np.isfinite(motor_values))
+                )
+            s.max_motor = max(s.max_motor, float(np.max(s.motors)))
         ctx.write_component("drone.motor_command", s.motors)
         if axis_audit is not None:
             axis_audit.observe(command_sent, gyro, s.motors)
@@ -741,36 +770,35 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
         if forced and not scheduled:
             guidance_cadence.forced_updates += 1
         progress = referee.progress()
-        update_values = {
-            "sim_time": t,
-            "tick": tick,
-            "gyro": gyro,
-            "accel": accel,
-            "barometer": barometer,
-            "barometer_fresh": barometer_fresh and sensor_read_succeeded,
-            "magnetometer": magnetometer,
-            "magnetometer_fresh": magnetometer_fresh and sensor_read_succeeded,
-            "frame": frame,
-            "frame_time": frame_time,
-            "frame_fresh": frame_fresh,
-            "last_gate_passed": progress.last_gate_passed,
-            "next_gate_index": progress.next_gate_index,
-            "gate_count": progress.gate_count,
-            "gate_inner_size": progress.gate_inner_size,
-        }
+        baro_ok = barometer_fresh and sensor_read_succeeded
+        mag_ok = magnetometer_fresh and sensor_read_succeeded
         if guidance_mode is GuidanceMode.TRUTH:
             truth_state = None
             if sensor_read_succeeded and world_pos is not None and world_vel is not None:
                 try:
                     truth_state = TruthState(
-                        position_enu=tuple(float(value) for value in world_pos[4:7]),
-                        velocity_enu=tuple(float(value) for value in world_vel[3:6]),
-                        orientation_xyzw=tuple(float(value) for value in world_pos[:4]),
+                        position_enu=tuple(world_pos[4:7].tolist()),
+                        velocity_enu=tuple(world_vel[3:6].tolist()),
+                        orientation_xyzw=tuple(world_pos[:4].tolist()),
                     )
                 except (TypeError, ValueError, IndexError):
                     truth_state = None
             truth_update = TruthGuidanceUpdate(
-                **update_values,
+                sim_time=t,
+                tick=tick,
+                gyro=gyro,
+                accel=accel,
+                barometer=barometer,
+                barometer_fresh=baro_ok,
+                magnetometer=magnetometer,
+                magnetometer_fresh=mag_ok,
+                frame=frame,
+                frame_time=frame_time,
+                frame_fresh=frame_fresh,
+                last_gate_passed=progress.last_gate_passed,
+                next_gate_index=progress.next_gate_index,
+                gate_count=progress.gate_count,
+                gate_inner_size=progress.gate_inner_size,
                 truth_state=truth_state,
                 gate_poses=truth_gate_poses,
             )
@@ -786,7 +814,23 @@ def _sitl_post_step(tick: int, ctx: el.StepContext):
                 ctx.write_component("drone.guidance_mode", np.array([phase_code], dtype=np.int64))
                 s.guidance_phase_code = phase_code
         else:
-            update = GuidanceUpdate(**update_values)
+            update = GuidanceUpdate(
+                sim_time=t,
+                tick=tick,
+                gyro=gyro,
+                accel=accel,
+                barometer=barometer,
+                barometer_fresh=baro_ok,
+                magnetometer=magnetometer,
+                magnetometer_fresh=mag_ok,
+                frame=frame,
+                frame_time=frame_time,
+                frame_fresh=frame_fresh,
+                last_gate_passed=progress.last_gate_passed,
+                next_gate_index=progress.next_gate_index,
+                gate_count=progress.gate_count,
+                gate_inner_size=progress.gate_inner_size,
+            )
             if isinstance(command_source, (ScriptedGuidance, AuditGuidance)):
                 next_control = command_source.update(update)
                 s.phase = command_source.phase

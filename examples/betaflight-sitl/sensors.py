@@ -40,7 +40,7 @@ import jax.random as rng
 import numpy as np
 
 from config import DroneConfig
-from comms import FDMPacket, build_fdm_from_components
+from comms import pack_fdm_components
 
 
 class Noise:
@@ -634,6 +634,20 @@ def extract_from_history(df, tick: int = -1) -> dict:
     return result
 
 
+class _DirectFDMPacket:
+    """Zero-allocation FDM view that packs straight from SensorDataBuffer arrays."""
+
+    __slots__ = ("_buf", "timestamp")
+
+    def __init__(self, buf: "SensorDataBuffer"):
+        self._buf = buf
+        self.timestamp = buf.timestamp
+
+    def pack(self) -> bytes:
+        b = self._buf
+        return pack_fdm_components(b.world_pos, b.world_vel, b.accel, b.gyro, self.timestamp)
+
+
 class SensorDataBuffer:
     """
     Buffer for accumulating sensor data during simulation.
@@ -651,6 +665,7 @@ class SensorDataBuffer:
         self.gyro = np.array([0.0, 0.0, 0.0])
         self.baro = np.array([0.0])
         self.timestamp = 0.0
+        self._direct_fdm = _DirectFDMPacket(self)
 
     def update(
         self,
@@ -683,15 +698,10 @@ class SensorDataBuffer:
         if timestamp is not None:
             self.timestamp = timestamp
 
-    def build_fdm(self) -> FDMPacket:
-        """Build FDM packet from current buffer state."""
-        return build_fdm_from_components(
-            self.world_pos,
-            self.world_vel,
-            self.accel,
-            self.gyro,
-            self.timestamp,
-        )
+    def build_fdm(self) -> _DirectFDMPacket:
+        """Build FDM packet view from current buffer state without allocating arrays."""
+        self._direct_fdm.timestamp = self.timestamp
+        return self._direct_fdm
 
 
 if __name__ == "__main__":

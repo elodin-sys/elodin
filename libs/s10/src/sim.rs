@@ -1,5 +1,4 @@
 use crate::CancellationToken;
-use std::iter;
 use std::process::Stdio;
 use std::sync::Arc;
 #[allow(unused_imports)]
@@ -13,13 +12,9 @@ use tokio::process::Command;
 use tracing::debug;
 use which::which;
 
-use crate::DEFAULT_WATCH_TIMEOUT;
 use crate::cgroup::CgroupScope;
+use crate::error::Error;
 use crate::probe::ReadyProbe;
-use crate::{
-    error::Error,
-    watch::{WatchExitPolicy, python_source_changed, watch_filtered},
-};
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::{collections::HashSet, fs};
@@ -261,34 +256,6 @@ impl SimRecipe {
                 }
             }
         }
-    }
-
-    pub async fn watch(
-        self,
-        cancel_token: CancellationToken,
-        cgroup: Option<Arc<CgroupScope>>,
-    ) -> Result<(), Error> {
-        let dir = if self.path.is_dir() {
-            self.path.clone()
-        } else {
-            let path = std::fs::canonicalize(&self.path)?;
-            path.parent()
-                .expect("path does not have a parent directory")
-                .to_path_buf()
-        };
-        watch_filtered(
-            DEFAULT_WATCH_TIMEOUT,
-            |token| {
-                let this = self.clone();
-                let cgroup = cgroup.clone();
-                async move { this.run(token, cgroup).await }
-            },
-            cancel_token,
-            iter::once(dir),
-            WatchExitPolicy::ReturnOnSuccess,
-            python_source_changed,
-        )
-        .await
     }
 }
 

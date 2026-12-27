@@ -14,6 +14,15 @@ Elodin is an open-source platform for rapid design, testing, and simulation of a
 - Run all activities from the repository root.
 - When running cargo test -p elodin-db, prevent crashing with flags: "CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 RAYON_NUM_THREADS=1"
 
+- Always use simple English
+- Always strive for simplicity, less code is better.
+- Minimal diff: Only change code required for the task. Never refactor, reformat, or rename unrelated code.
+- Boring over clever: Write straightforward, readable code. Avoid abstractions or helpers for single-use logic.
+- Flat control flow: Use guard clauses and early returns.
+- Single responsibility: Keep functions small and focused. Use explicit, intent-revealing names.
+- No dead code: Delete unused imports, variables, and commented-out code completely.
+- Comments explain *why*, not *what*:** Only document the non-obvious or edge cases.
+
 ## Quick Start
 
 ### Python SDK (always build first, so binaries pick it up)

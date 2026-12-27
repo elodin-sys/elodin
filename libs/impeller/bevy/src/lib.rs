@@ -177,6 +177,53 @@ impl TelemetryCache {
         }
     }
 
+    /// Insert a batch of historical samples for one component, recording a single
+    /// revision entry at the oldest newly-inserted timestamp so large pages do not
+    /// overflow the revision log. Stops on the first `Err` after recording any
+    /// samples already inserted.
+    pub fn try_insert_batch<E>(
+        &mut self,
+        component_id: ComponentId,
+        samples: impl IntoIterator<Item = Result<(Timestamp, ComponentValue), E>>,
+    ) -> Result<usize, E> {
+        let mut oldest_inserted: Option<Timestamp> = None;
+        let mut inserted = 0usize;
+        let mut error = None;
+        for sample in samples {
+            match sample {
+                Ok((ts, value)) => {
+                    if self.insert_value(component_id, ts, value) {
+                        oldest_inserted = Some(oldest_inserted.map_or(ts, |prev| prev.min(ts)));
+                        inserted += 1;
+                    }
+                }
+                Err(err) => {
+                    error = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(oldest) = oldest_inserted {
+            self.bump_revision(component_id, oldest);
+        }
+        match error {
+            Some(err) => Err(err),
+            None => Ok(inserted),
+        }
+    }
+
+    /// Insert a batch of historical samples for one component with a single
+    /// revision entry at the oldest newly-inserted timestamp.
+    pub fn insert_batch(
+        &mut self,
+        component_id: ComponentId,
+        samples: impl IntoIterator<Item = (Timestamp, ComponentValue)>,
+    ) -> usize {
+        let Ok(inserted) =
+            self.try_insert_batch::<Infallible>(component_id, samples.into_iter().map(Ok));
+        inserted
+    }
+
     /// A live sample: only one at or behind the series' newest changes the revision.
     /// At the newest it replaces: a first tick shares the initial state's timestamp.
     pub fn insert_live(&mut self, component_id: ComponentId, ts: Timestamp, value: ComponentValue) {
@@ -1235,7 +1282,8 @@ pub fn backfill_cache(
         if dispatched >= available {
             break;
         }
-        if backfill.requested.contains(&component_id) {
+        if backfill.requested.contains(&component_id) || prefetch.has_window_in_flight(component_id)
+        {
             continue;
         }
         backfill.requested.insert(component_id);
@@ -1298,25 +1346,28 @@ fn send_backfill_page(commands: &mut Commands, component_id: ComponentId, start:
             let count = timestamps.len();
             let mut last_ts = start;
 
-            for (i, &timestamp) in timestamps.iter().enumerate() {
-                if timestamps.get(i + 1) == Some(&timestamp) {
-                    continue;
-                }
-                let offset = i * elem_size;
-                if offset + elem_size > data.len() {
-                    break;
-                }
-                let bytes = &data[offset..offset + elem_size];
-                if let Ok(view) = impeller::types::ComponentView::try_from_bytes_shape(
-                    bytes,
-                    schema.shape(),
-                    schema.prim_type(),
-                ) {
-                    let value = ComponentValue::from_view(view);
-                    cache.insert(component_id, timestamp, value);
-                    last_ts = timestamp;
-                }
-            }
+            cache.insert_batch(
+                component_id,
+                timestamps
+                    .iter()
+                    .enumerate()
+                    .take_while(|(i, _)| i * elem_size + elem_size <= data.len())
+                    .filter_map(|(i, &timestamp)| {
+                        if timestamps.get(i + 1) == Some(&timestamp) {
+                            return None;
+                        }
+                        let offset = i * elem_size;
+                        let bytes = &data[offset..offset + elem_size];
+                        let view = impeller::types::ComponentView::try_from_bytes_shape(
+                            bytes,
+                            schema.shape(),
+                            schema.prim_type(),
+                        )
+                        .ok()?;
+                        last_ts = timestamp;
+                        Some((timestamp, ComponentValue::from_view(view)))
+                    }),
+            );
 
             if count > 0 {
                 let (cover_start, cover_end) = backfill_page_coverage(page_start, last_ts);
@@ -1331,8 +1382,17 @@ fn send_backfill_page(commands: &mut Commands, component_id: ComponentId, start:
             }
 
             if count >= BACKFILL_CHUNK_SIZE {
-                // Continue from the beginning forward — usable incrementally.
-                send_backfill_page(&mut cmds, component_id, Timestamp(last_ts.0 + 1));
+                // Skip spans already covered by visible-window prefetch so late-connect
+                // does not re-fetch the same history twice.
+                let next_start = Timestamp(last_ts.0.saturating_add(1));
+                if let Some(gap_start) =
+                    cache.first_uncovered(&component_id, &(next_start..Timestamp(i64::MAX)))
+                {
+                    send_backfill_page(&mut cmds, component_id, gap_start);
+                } else {
+                    backfill.complete.insert(component_id);
+                    load_state.components_complete = backfill.complete.len();
+                }
             } else {
                 backfill.complete.insert(component_id);
                 load_state.components_complete = backfill.complete.len();
@@ -3501,6 +3561,72 @@ mod series_store_allowlist_tests {
         assert!(tips.advance(id, Timestamp(0), &[1]), "same time, new value");
         assert!(!tips.advance(id, Timestamp(0), &[1]), "resend");
         assert!(tips.advance(id, Timestamp(5), &[1]), "new time");
+    }
+
+    #[test]
+    fn insert_batch_records_single_revision_at_oldest_new_sample() {
+        let id = ComponentId(77);
+        let value = |v: f64| ComponentValue::F64(nox::array![v].to_dyn());
+        let mut cache = TelemetryCache::default();
+
+        // Seed initial samples including a couple at the start of the upcoming page.
+        cache.insert(id, Timestamp(100), value(1.0));
+        cache.insert(id, Timestamp(101), value(2.0));
+        let seen = cache.revision(&id);
+
+        // Large batch exceeding SERIES_REVISION_LOG_LEN (256) with leading duplicates.
+        let total = SERIES_REVISION_LOG_LEN * 4;
+        let inserted = cache.insert_batch(
+            id,
+            (100..(100 + total as i64)).map(|t| (Timestamp(t), value(t as f64))),
+        );
+        assert_eq!(inserted, total - 2);
+        // Single revision bump at the oldest *newly inserted* timestamp (102, not 100 or i64::MIN).
+        assert_eq!(cache.changed_since(&id, seen), Some(Timestamp(102)));
+
+        // Re-inserting an all-duplicate batch must leave revision unchanged.
+        let after = cache.revision(&id);
+        let dup_inserted = cache.insert_batch(
+            id,
+            (100..(100 + total as i64)).map(|t| (Timestamp(t), value(t as f64))),
+        );
+        assert_eq!(dup_inserted, 0);
+        assert_eq!(cache.revision(&id), after);
+        assert_eq!(cache.changed_since(&id, after), None);
+
+        // Out-of-order batch records the minimum newly-inserted timestamp.
+        let before_ooo = cache.revision(&id);
+        let ooo_inserted = cache.insert_batch(
+            id,
+            [
+                (Timestamp(5000), value(5.0)),
+                (Timestamp(50), value(0.5)),
+                (Timestamp(2000), value(2.0)),
+            ],
+        );
+        assert_eq!(ooo_inserted, 3);
+        assert_eq!(cache.changed_since(&id, before_ooo), Some(Timestamp(50)));
+    }
+
+    #[test]
+    fn try_insert_batch_bumps_revision_for_partial_inserts_before_error() {
+        let id = ComponentId(78);
+        let value = |v: f64| ComponentValue::F64(nox::array![v].to_dyn());
+        let mut cache = TelemetryCache::default();
+        let seen = cache.revision(&id);
+
+        let res: Result<usize, &str> = cache.try_insert_batch(
+            id,
+            [
+                Ok((Timestamp(20), value(2.0))),
+                Ok((Timestamp(10), value(1.0))),
+                Err("bad sample"),
+                Ok((Timestamp(5), value(0.5))),
+            ],
+        );
+        assert_eq!(res, Err("bad sample"));
+        assert_eq!(cache.changed_since(&id, seen), Some(Timestamp(10)));
+        assert!(cache.get_at_or_before(&id, Timestamp(5)).is_none());
     }
 
     #[test]

@@ -117,7 +117,6 @@ mod tests {
                 ready_timeout: None,
                 own_process_group: false,
             },
-            no_watch: false,
         })
     }
 

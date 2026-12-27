@@ -1572,18 +1572,63 @@ pub fn sync_bounds(
         .normalize() // Clamp the bounds so max > min.
 }
 
+fn auto_y_bounds_needs_immediate_refresh(
+    prev: Option<&(Range<Timestamp>, TimeRangeBehavior)>,
+    range: &Range<Timestamp>,
+    behavior: TimeRangeBehavior,
+    is_recording: bool,
+    paused: bool,
+) -> bool {
+    let Some((prev_range, prev_behavior)) = prev else {
+        return true;
+    };
+    if *prev_behavior != behavior {
+        return true;
+    }
+    if prev_range == range {
+        return false;
+    }
+    if crate::is_short_accuracy_window(range) {
+        return false;
+    }
+    // Live FULL RANGE (or any anchored-start window tracking the live edge) grows
+    // at its right edge every frame; keep it on the 50 ms throttle cadence.
+    let live_tip_growth = is_recording
+        && !behavior.is_trailing_window()
+        && behavior.tracks_live_edge(true)
+        && range.start == prev_range.start
+        && range.end > prev_range.end;
+    // Smooth forward playback in a long trailing window (e.g. LAST_1M) also slides
+    // every frame; pausing/scrubbing, seeking backward, or jumping >1 s refreshes immediately.
+    let smooth_trailing_slide = !paused
+        && behavior.is_trailing_window()
+        && range.start >= prev_range.start
+        && range.end >= prev_range.end
+        && range.end.0.saturating_sub(prev_range.end.0) <= 1_000_000;
+    !(live_tip_growth || smooth_trailing_slide)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn auto_y_bounds(
     mut graph_states: Query<&mut GraphState>,
     selected_range: Res<SelectedTimeRange>,
+    behavior: Res<TimeRangeBehavior>,
+    recording: Res<IsRecording>,
+    paused: Res<crate::ui::Paused>,
     line_handles: Query<&LineHandle>,
     mut lines: ResMut<Assets<Line>>,
     mut xy_lines: ResMut<Assets<XYLine>>,
     mut last_run: Local<Option<Instant>>,
+    mut last_state: Local<Option<(Range<Timestamp>, TimeRangeBehavior)>>,
 ) {
     let short = crate::is_short_accuracy_window(&selected_range.0);
-    // Short windows: SelectedTimeRange tracks the playhead every frame — do not
-    // hard-resync Y on every tick. Long windows: still refresh on range change.
-    let range_changed = selected_range.is_changed();
+    let immediate = auto_y_bounds_needs_immediate_refresh(
+        last_state.as_ref(),
+        &selected_range.0,
+        *behavior,
+        recording.0,
+        paused.0,
+    );
     let due = last_run
         .map(|t| t.elapsed() >= std::time::Duration::from_millis(50))
         .unwrap_or(true);
@@ -1596,14 +1641,11 @@ pub fn auto_y_bounds(
         }
     }
 
-    if short {
-        if !due {
-            return;
-        }
-    } else if !range_changed && !due {
+    if !immediate && !due {
         return;
     }
     *last_run = Some(Instant::now());
+    *last_state = Some((selected_range.0.clone(), *behavior));
 
     for mut graph_state in graph_states.iter_mut() {
         if !graph_state.auto_y_range {
@@ -2058,8 +2100,7 @@ pub fn sync_derived_graphs(
                     .try_insert(LineHandle::Timeseries(handle))
                     .try_insert(LineUniform::new(graph_state.line_width, color.into_bevy()))
                     .try_insert(graph_state.graph_type)
-                    .try_insert(LineWidgetWidth(graph_state.widget_width as usize))
-                    .try_insert(graph_state.visible_range.clone());
+                    .try_insert(LineWidgetWidth(graph_state.widget_width as usize));
             } else {
                 let entity = commands
                     .spawn(LineBundle {
@@ -2257,8 +2298,7 @@ pub fn sync_kernel_graphs(
                     .try_insert(LineHandle::Timeseries(handle))
                     .try_insert(LineUniform::new(graph_state.line_width, color.into_bevy()))
                     .try_insert(graph_state.graph_type)
-                    .try_insert(LineWidgetWidth(graph_state.widget_width as usize))
-                    .try_insert(graph_state.visible_range.clone());
+                    .try_insert(LineWidgetWidth(graph_state.widget_width as usize));
             } else {
                 let entity = commands
                     .spawn(LineBundle {
@@ -2288,6 +2328,24 @@ pub fn sync_kernel_graphs(
         for key in stale {
             if let Some((entity, _)) = graph_state.enabled_lines.remove(&key) {
                 commands.entity(entity).despawn();
+            }
+        }
+    }
+}
+
+/// Appending to a derived or kernel line leaves its entity alone, so without this its
+/// clip range stays where the last full evaluation left it and new samples are hidden.
+pub fn sync_evaluated_line_ranges(
+    graph_states: Query<&GraphState>,
+    mut line_ranges: Query<&mut LineVisibleRange>,
+) {
+    for graph_state in &graph_states {
+        if graph_state.derived.is_none() && graph_state.kernel.is_none() {
+            continue;
+        }
+        for (line, _) in graph_state.enabled_lines.values() {
+            if let Ok(mut range) = line_ranges.get_mut(*line) {
+                range.set_if_neq(graph_state.visible_range.clone());
             }
         }
     }
@@ -2926,13 +2984,15 @@ pub fn graph_touch(
 #[cfg(test)]
 mod short_window_y_tests {
     use super::{
-        despawn_stale_enabled_lines, has_timeseries_selection, should_update_short_window_y,
+        LineVisibleRange, despawn_stale_enabled_lines, has_timeseries_selection,
+        should_update_short_window_y, sync_evaluated_line_ranges,
     };
     use crate::{
         plugins::render_layer_alloc::RenderLayerAllocator,
         ui::plot::{DerivedGraph, GraphBundle, KernelGraph},
     };
     use bevy::{ecs::system::SystemState, prelude::*};
+    use impeller::types::Timestamp;
     use impeller_bevy::ComponentPath;
     use impeller_wkt::DisplayKernelBinding;
     use std::collections::BTreeMap;
@@ -2957,6 +3017,41 @@ mod short_window_y_tests {
             last_range: None,
         });
         assert!(has_timeseries_selection(&graph_state));
+    }
+
+    #[test]
+    fn derived_line_clip_range_follows_the_graph_between_evaluations() {
+        let mut allocator = RenderLayerAllocator::default();
+        let mut graph_state =
+            GraphBundle::try_new(&mut allocator, BTreeMap::new(), "speed".to_string())
+                .expect("render layer")
+                .graph_state;
+        let path = ComponentPath::from_name("derived.speed");
+        graph_state.derived = Some(DerivedGraph {
+            source: "drone.world_vel.norm()".to_string(),
+            expr: eql::Expr::FloatLiteral(0.0),
+            dependencies: Vec::new(),
+            lines: Vec::new(),
+            colors: Vec::new(),
+            path: path.clone(),
+            last_generation: 0,
+            last_range: None,
+        });
+        let mut world = World::new();
+        let at_connect = LineVisibleRange(Timestamp(0)..Timestamp(10));
+        let line = world.spawn(at_connect).id();
+        graph_state
+            .enabled_lines
+            .insert((path, 0), (line, bevy_egui::egui::Color32::WHITE));
+        let now = LineVisibleRange(Timestamp(0)..Timestamp(20));
+        graph_state.visible_range = now.clone();
+        world.spawn(graph_state);
+
+        world
+            .run_system_cached(sync_evaluated_line_ranges)
+            .expect("system runs");
+
+        assert_eq!(world.get::<LineVisibleRange>(line), Some(&now));
     }
 
     #[test]
@@ -3026,6 +3121,96 @@ mod short_window_y_tests {
     fn short_y_hysteresis_shrinks_when_much_smaller() {
         let current = 0.0..10.0;
         assert!(should_update_short_window_y(&current, 4.0, 6.0));
+    }
+
+    #[test]
+    fn auto_y_bounds_throttles_live_full_range_growth_but_refreshes_seeks_and_presets() {
+        use super::auto_y_bounds_needs_immediate_refresh;
+        use crate::{Offset, TimeRangeBehavior};
+        use impeller::types::Timestamp;
+        use std::time::Duration;
+
+        let full = TimeRangeBehavior::default();
+        let last_1m = TimeRangeBehavior::last(Duration::from_secs(60));
+        let fixed = TimeRangeBehavior {
+            start: Offset::Fixed(Timestamp(5_000_000)),
+            end: Offset::Fixed(Timestamp(45_000_000)),
+        };
+
+        let r0 = Timestamp(0)..Timestamp(40_000_000);
+        let r1 = Timestamp(0)..Timestamp(40_016_000);
+        // First pass always runs immediately.
+        assert!(auto_y_bounds_needs_immediate_refresh(
+            None, &r0, full, true, false
+        ));
+        let prev = (r0.clone(), full);
+
+        // Live FULL RANGE growing only at its tip stays throttled.
+        assert!(!auto_y_bounds_needs_immediate_refresh(
+            Some(&prev),
+            &r1,
+            full,
+            true,
+            false
+        ));
+        // Unchanged range stays throttled.
+        assert!(!auto_y_bounds_needs_immediate_refresh(
+            Some(&prev),
+            &r0,
+            full,
+            true,
+            false
+        ));
+        // Preset switch (FULL -> LAST_1M) refreshes immediately.
+        assert!(auto_y_bounds_needs_immediate_refresh(
+            Some(&prev),
+            &r0,
+            last_1m,
+            true,
+            false
+        ));
+        // Manual zoom/fixed range refreshes immediately.
+        assert!(auto_y_bounds_needs_immediate_refresh(
+            Some(&prev),
+            &(Timestamp(5_000_000)..Timestamp(45_000_000)),
+            fixed,
+            true,
+            false
+        ));
+        // Closed recording change refreshes immediately.
+        assert!(auto_y_bounds_needs_immediate_refresh(
+            Some(&prev),
+            &r1,
+            full,
+            false,
+            false
+        ));
+        // Long trailing window: smooth forward slide stays throttled while playing,
+        // but scrubbing while paused or seeking backward refreshes immediately.
+        let prev_1m = (Timestamp(10_000_000)..Timestamp(70_000_000), last_1m);
+        let slid_1m = Timestamp(10_016_000)..Timestamp(70_016_000);
+        assert!(!auto_y_bounds_needs_immediate_refresh(
+            Some(&prev_1m),
+            &slid_1m,
+            last_1m,
+            true,
+            false
+        ));
+        assert!(auto_y_bounds_needs_immediate_refresh(
+            Some(&prev_1m),
+            &slid_1m,
+            last_1m,
+            true,
+            true
+        ));
+        let rewound_1m = Timestamp(5_000_000)..Timestamp(65_000_000);
+        assert!(auto_y_bounds_needs_immediate_refresh(
+            Some(&prev_1m),
+            &rewound_1m,
+            last_1m,
+            true,
+            false
+        ));
     }
 }
 

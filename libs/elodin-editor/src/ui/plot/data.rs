@@ -708,7 +708,11 @@ pub fn queue_timestamp_read(
     behavior: Res<crate::TimeRangeBehavior>,
     mut graph_data: ResMut<CollectedGraphData>,
     mut lines: ResMut<Assets<Line>>,
-    (earliest_timestamp, last_updated): (Res<EarliestTimestamp>, Res<impeller_wkt::LastUpdated>),
+    (earliest_timestamp, last_updated, recording): (
+        Res<EarliestTimestamp>,
+        Res<impeller_wkt::LastUpdated>,
+        Res<impeller_wkt::IsRecording>,
+    ),
     graph_states: Query<&GraphState>,
     (line_3ds, point_trails, object_3ds, monitors): (
         Query<&Line3d>,
@@ -756,6 +760,7 @@ pub fn queue_timestamp_read(
             &prefetch_ids,
             &series_store,
             &schema_reg,
+            recording.0,
             &mut prefetch,
             &mut commands,
         );
@@ -2779,33 +2784,25 @@ impl<D: Clone + BoundOrd + Immutable + IntoBytes + Debug> LineTree<D> {
         step: usize,
         terminal_hold: bool,
     ) -> u32 {
-        let mut n: u32 = 0;
-        let chunks = self
-            .range_iter(line_visible_range.clone())
-            .filter_map(|chunk| {
-                let (start, end) = chunk_visible_offsets(&chunk.timestamps, &line_visible_range)?;
-                let len = end.saturating_sub(start);
-                (len > 0).then_some(IndexChunk {
-                    range: 0..u32::MAX,
-                    len,
-                })
-            });
-        // At step 1 each chunk's strip is its samples between two separators.
-        if step <= 1 {
-            let mut drawn = false;
-            let samples: usize = chunks
-                .map(|chunk| {
-                    drawn = true;
-                    chunk.len + 2
-                })
-                .sum();
-            return (samples + usize::from(terminal_hold && drawn) * 2) as u32;
+        let step = step.max(1);
+        let mut drawn = false;
+        let mut n: usize = 0;
+        for chunk in self.range_iter(line_visible_range.clone()) {
+            let Some((start, end)) = chunk_visible_offsets(&chunk.timestamps, &line_visible_range)
+            else {
+                continue;
+            };
+            let len = end.saturating_sub(start);
+            if len == 0 {
+                continue;
+            }
+            drawn = true;
+            n = n.saturating_add(chunk_strip_index_count(len, step));
         }
-        let _ = for_each_strip_index(chunks, step, terminal_hold, |_| {
-            n = n.saturating_add(1);
-            ControlFlow::Continue(())
-        });
-        n
+        if terminal_hold && drawn {
+            n = n.saturating_add(2);
+        }
+        n.min(u32::MAX as usize) as u32
     }
 
     pub fn write_to_index_buffer_with_step(
@@ -3217,6 +3214,12 @@ impl LineTree<f32> {
         if let Some(range) = &mut self.projected_range {
             range.end = Timestamp(kept_end.0 + 1).min(range.end);
         }
+        if !self.raw_timestamps.is_empty() {
+            let keep = self.raw_timestamps.partition_point(|&ts| ts <= kept_end);
+            self.raw_timestamps.truncate(keep);
+            self.raw_values.truncate(keep);
+            self.last_hc_archive_len = self.last_hc_archive_len.min(keep);
+        }
         true
     }
 
@@ -3228,6 +3231,7 @@ impl LineTree<f32> {
         samples: impl IntoIterator<Item = (Timestamp, f32)>,
     ) -> usize {
         let mut newest = self.latest_sample_timestamp();
+        let track_raw = !self.raw_timestamps.is_empty();
         // Out of the tree while it grows: the tree is keyed by each chunk's span.
         let mut tail: Option<Chunk<f32>> = None;
         let mut appended = 0;
@@ -3249,6 +3253,9 @@ impl LineTree<f32> {
                         self.insert(full);
                     }
                 }
+            }
+            if track_raw {
+                self.push_raw(true, timestamp, value);
             }
             appended += 1;
         }
@@ -3347,9 +3354,36 @@ pub(crate) fn chunk_visible_offsets(
     timestamps: &[Timestamp],
     range: &Range<Timestamp>,
 ) -> Option<(usize, usize)> {
-    let start_offset = timestamps.partition_point(|&t| t < range.start);
-    let end_offset = timestamps.partition_point(|&t| t <= range.end);
+    let (&first, &last) = (timestamps.first()?, timestamps.last()?);
+    if last < range.start || first > range.end {
+        return None;
+    }
+    if first >= range.start && last <= range.end {
+        return Some((0, timestamps.len()));
+    }
+    let start_offset = if first >= range.start {
+        0
+    } else {
+        timestamps.partition_point(|&t| t < range.start)
+    };
+    let end_offset = if last <= range.end {
+        timestamps.len()
+    } else {
+        timestamps.partition_point(|&t| t <= range.end)
+    };
     (end_offset > start_offset).then_some((start_offset, end_offset))
+}
+
+/// Exact number of `u32` indices emitted by [`for_each_strip_index`] for one chunk of `len`
+/// visible samples (leading separator, first sample, strided tail, closing sample if unvisited,
+/// trailing separator).
+fn chunk_strip_index_count(len: usize, step: usize) -> usize {
+    let step = step.max(1);
+    match len {
+        0 => 2,
+        1 => 3,
+        _ => 4 + (len - 2).div_ceil(step),
+    }
 }
 
 /// Stride that fits a visible strip of `index_count` indices, spread over
@@ -5138,6 +5172,83 @@ mod tests {
     }
 
     #[test]
+    fn truncate_from_and_append_keeps_raw_archive_monotonic_and_healed() {
+        let n = 3 * CHUNK_LEN as i64;
+        let mut tree = LineTree::<f32>::default();
+        let mut timestamps = Vec::new();
+        let mut values = Vec::new();
+        // Omit a gap at the middle of the 3rd chunk (simulating missed live ticks).
+        let gap_start = (2 * CHUNK_LEN as i64 + 10) * 10;
+        let gap_end = (2 * CHUNK_LEN as i64 + 20) * 10;
+        for i in 0..n {
+            let ts = Timestamp(i * 10);
+            if ts.0 >= gap_start && ts.0 < gap_end {
+                continue;
+            }
+            timestamps.push(ts);
+            values.push(i as f32);
+            tree.push_raw(true, ts, i as f32);
+        }
+        tree.rebuild_from_time_value_pairs(Timestamp(0), &timestamps, &values);
+        tree.set_projected_range(Timestamp(0)..Timestamp(n * 10));
+
+        assert!(tree.truncate_from(Timestamp(gap_start)));
+        let last_kept = Timestamp((2 * CHUNK_LEN as i64 - 1) * 10);
+        assert_eq!(tree.raw_len(), 2 * CHUNK_LEN);
+        assert_eq!(tree.raw_slice().0.last(), Some(&last_kept));
+
+        // Append healed tail including the previously missed gap samples.
+        let tail = (2 * CHUNK_LEN as i64..n).map(|i| (Timestamp(i * 10), i as f32));
+        tree.append_samples(Timestamp(0), tail);
+        assert_eq!(tree.total_points(), n as usize);
+        assert_eq!(tree.raw_len(), n as usize);
+        let (raw_ts, raw_vals) = tree.raw_slice();
+        assert_eq!(raw_ts[2 * CHUNK_LEN + 10], Timestamp(gap_start));
+        assert_eq!(raw_vals[2 * CHUNK_LEN + 10], (2 * CHUNK_LEN + 10) as f32);
+        assert!(raw_ts.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn apply_plot_sync_plan_large_batch_gap_repairs_tail_without_full_rebuild() {
+        let mut cache = TelemetryCache::default();
+        let id = ComponentId::new("test.batch.repair");
+        let n = 3 * CHUNK_LEN as i64;
+        for i in 0..n {
+            cache.insert_live(
+                id,
+                Timestamp(i * 100),
+                ComponentValue::F64(nox::array![i as f64].to_dyn()),
+            );
+        }
+        let need = Timestamp(0)..Timestamp(n * 100);
+        let mut tree = LineTree::<f32>::default();
+        let mut verified = HashMap::new();
+        sync_line(&cache, id, &need, &mut tree, &mut verified);
+        assert_eq!(tree.total_points(), n as usize);
+        tree.mark_gpu_clean();
+
+        // Batch-insert 500 missed samples inside the tail chunk (> SERIES_REVISION_LOG_LEN = 256).
+        let base = (2 * CHUNK_LEN as i64 + 100) * 100;
+        cache.insert_batch(
+            id,
+            (0..500i64).map(|k| {
+                (
+                    Timestamp(base + k * 100 + 50),
+                    ComponentValue::F64(nox::array![-1.0].to_dyn()),
+                )
+            }),
+        );
+        sync_line(&cache, id, &need, &mut tree, &mut verified);
+        assert_eq!(tree.total_points(), n as usize + 500);
+        // Leading chunks before the truncated tail must stay GPU-clean (no FullRebuild).
+        let first_chunk = tree.tree.iter().next().unwrap().1;
+        assert!(!first_chunk.data.gpu_is_dirty());
+        assert!(plot_line_matches_store_interior(
+            &cache, id, 0, &need, &tree
+        ));
+    }
+
+    #[test]
     fn apply_plot_sync_plan_repairs_a_verified_line_from_the_changed_sample() {
         let mut cache = TelemetryCache::default();
         let id = ComponentId::new("test.repair");
@@ -5844,6 +5955,108 @@ mod tests {
             14
         );
         assert_eq!(tree.total_points(), 10);
+    }
+
+    #[test]
+    fn chunk_strip_index_count_matches_for_each_strip_index_exhaustively() {
+        let steps = [0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 63, 64, 100, CHUNK_LEN];
+        let mut lengths: Vec<usize> = (0..=64).collect();
+        lengths.extend([127, 128, 129, 511, 512, 513, CHUNK_LEN - 1, CHUNK_LEN]);
+        for &step in &steps {
+            for &len in &lengths {
+                let mut exact = 0usize;
+                let _ = for_each_strip_index(
+                    [IndexChunk {
+                        range: 0..u32::MAX,
+                        len,
+                    }],
+                    step,
+                    false,
+                    |_| {
+                        exact += 1;
+                        ControlFlow::Continue(())
+                    },
+                );
+                assert_eq!(
+                    chunk_strip_index_count(len, step),
+                    exact,
+                    "len={len} step={step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn count_strip_index_u32s_mode_matches_for_each_strip_index_on_multi_chunk_tree() {
+        let mut tree = LineTree::<f32>::default();
+        // Mix chunk sizes: 1, 2, 3, 17, CHUNK_LEN, 13.
+        let mut t = 0i64;
+        for chunk_len in [1usize, 2, 3, 17, CHUNK_LEN, 13] {
+            let ts: Vec<Timestamp> = (0..chunk_len)
+                .map(|_| {
+                    let cur = Timestamp(t);
+                    t += 10;
+                    cur
+                })
+                .collect();
+            let vals: Vec<f32> = (0..chunk_len).map(|i| i as f32).collect();
+            tree.insert(Chunk::from_iter(&ts, Timestamp(0), vals.into_iter()).expect("chunk"));
+        }
+        let ranges = [
+            Timestamp(0)..Timestamp(t),
+            Timestamp(0)..Timestamp(0),
+            Timestamp(15)..Timestamp(t - 25),
+            Timestamp(50)..Timestamp(250),
+            Timestamp(t + 100)..Timestamp(t + 200),
+        ];
+        for range in ranges {
+            for step in [0, 1, 2, 3, 4, 7, 16, 64, 5000] {
+                for terminal_hold in [false, true] {
+                    let chunks = tree.range_iter(range.clone()).filter_map(|chunk| {
+                        let (start, end) = chunk_visible_offsets(&chunk.timestamps, &range)?;
+                        let len = end.saturating_sub(start);
+                        (len > 0).then_some(IndexChunk {
+                            range: 0..u32::MAX,
+                            len,
+                        })
+                    });
+                    let mut exact = 0u32;
+                    let _ = for_each_strip_index(chunks, step, terminal_hold, |_| {
+                        exact += 1;
+                        ControlFlow::Continue(())
+                    });
+                    assert_eq!(
+                        tree.count_strip_index_u32s_mode(range.clone(), step, terminal_hold),
+                        exact,
+                        "range={range:?} step={step} terminal_hold={terminal_hold}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_visible_offsets_matches_binary_search() {
+        let naive = |ts: &[Timestamp], range: &Range<Timestamp>| {
+            let s = ts.partition_point(|&t| t < range.start);
+            let e = ts.partition_point(|&t| t <= range.end);
+            (e > s).then_some((s, e))
+        };
+        let slices: &[&[i64]] = &[&[], &[10], &[10, 20], &[10, 20, 30, 40, 50]];
+        let bounds = [0, 9, 10, 15, 20, 30, 45, 50, 51, 100];
+        for &raw in slices {
+            let ts: Vec<Timestamp> = raw.iter().copied().map(Timestamp).collect();
+            for &a in &bounds {
+                for &b in &bounds {
+                    let range = Timestamp(a)..Timestamp(b);
+                    assert_eq!(
+                        chunk_visible_offsets(&ts, &range),
+                        naive(&ts, &range),
+                        "ts={raw:?} range={a}..{b}"
+                    );
+                }
+            }
+        }
     }
 
     // === Archive + view (non-destructive HC) tests ===

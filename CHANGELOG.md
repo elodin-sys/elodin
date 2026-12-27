@@ -1,12 +1,16 @@
 # Changelog
 
 ## unreleased
+- **(breaking)** Remove file watching. `elodin editor` no longer restarts a simulation or its recipes when a file is saved, and it now closes if the simulation fails, like `elodin run`. `s10 --watch` and the `no_watch` recipe field are gone. Starting `elodin editor` is also much faster on macOS in large directories ([#1194](https://github.com/elodin-sys/elodin/pull/1194)).
+- **(fix)** Keep derived graphs (such as `drone.world_vel.norm()`) and display-kernel graphs updating during live sessions; they stopped at the moment the editor connected ([#1194](https://github.com/elodin-sys/elodin/pull/1194)).
+- **(perf:examples)** Speed up the `betaflight-sitl` lockstep exchange and stop its firmware from using a full CPU core while it waits. Rebuild the firmware with `build.sh` to get it ([#1194](https://github.com/elodin-sys/elodin/pull/1194)).
 - **(feat)** Add declarative 2D pixel-space overlays (`overlay_marker`, `overlay_ellipse`) and `width`/`height`/`frame_time_eql` options to `video_stream` panels (KDL and `elodin.ui`), plus `elodin-db import-video --frame-timestamps` for explicit per-frame timestamps.
 - **(feat)** Add `telemetry_panel` (KDL and `elodin.ui`) for multi-column boxed monospace telemetry readouts with automatic font-size fitting and empty-row hiding.
 - **(feat:examples)** Add truth target pixel-space overlays to `rc-jet` sensor camera panels and a compact `telemetry_panel` flight/target readout.
 - **(fix)** Auto-fit label and value font sizes inside `component_monitor` cards so long labels no longer clip across card borders, and include monitor components in visible-window prefetch.
 - **(fix)** Show a signal's current value in live sessions when it changes on the first tick and then holds still; the editor kept showing its initial value.
 - **(fix)** Keep `graph` and `line_3d` plots drawing during playback behind the newest sample; a live sample from outside the visible window could freeze them into a flat line ([#1193](https://github.com/elodin-sys/elodin/pull/1193)).
+- **(perf)** Prevent live 8 kHz and late-connect plot FPS collapses: batch `TelemetryCache` revision recording per `GetTimeSeries` page, count strip indices in O(1) per chunk with an O(1) interior clip fast path, keep `auto_y_bounds` rate-limited during continuous live `FULL RANGE` growth, route spatial `.linear()` / `.angular()` plot expressions directly to SeriesStore component slices instead of SQL `QueryPlot` polling, pace live-tail gap prefetch, and skip already-covered spans during backfill.
 
 ## v0.23.0
 - **(breaking)** Remove the unused whole-database `truncate` feature (`elodin-db truncate`, `DB::truncate()`, and `StepContext.truncate()`). Single-log `truncate_msg_log` for camera overflow is unchanged. Removing whole-DB truncate also removes `DbSync`/`WriteBehind`'s `vtable_gen` check, fixing silent commit drops and `copy_db_to_world` world-state rewinds when external clients register tables ([#1053](https://github.com/elodin-sys/elodin/issues/1053), [#1054](https://github.com/elodin-sys/elodin/pull/1054)).
