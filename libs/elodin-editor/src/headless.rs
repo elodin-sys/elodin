@@ -1214,32 +1214,35 @@ fn mark_scheduled_render_complete(
     skipped_total
 }
 
-struct HeadlessRenderPerf {
-    sim_to_render_start_ms: Vec<f64>,
-    render_and_emit_ms: Vec<f64>,
-    emit_total_lag_ms: Vec<f64>,
-    idle_main_updates_total: u64,
-    skipped_ticks_total: u64,
-    last_periodic_log: Instant,
+const PERF_WINDOW_CAPACITY: usize = 2048;
+
+struct BoundedSamples {
+    buf: Vec<f64>,
+    next: usize,
 }
 
-impl HeadlessRenderPerf {
+impl BoundedSamples {
     fn new() -> Self {
         Self {
-            sim_to_render_start_ms: Vec::with_capacity(2048),
-            render_and_emit_ms: Vec::with_capacity(2048),
-            emit_total_lag_ms: Vec::with_capacity(2048),
-            idle_main_updates_total: 0,
-            skipped_ticks_total: 0,
-            last_periodic_log: Instant::now(),
+            buf: Vec::new(),
+            next: 0,
         }
     }
 
-    fn stats(samples: &[f64]) -> (f64, f64, f64) {
-        if samples.is_empty() {
+    fn push(&mut self, value: f64) {
+        if self.buf.len() < PERF_WINDOW_CAPACITY {
+            self.buf.push(value);
+        } else {
+            self.buf[self.next] = value;
+            self.next = (self.next + 1) % PERF_WINDOW_CAPACITY;
+        }
+    }
+
+    fn percentiles(&self) -> (f64, f64, f64) {
+        if self.buf.is_empty() {
             return (0.0, 0.0, 0.0);
         }
-        let mut sorted = samples.to_vec();
+        let mut sorted = self.buf.clone();
         sorted.sort_by(f64::total_cmp);
         let pct = |p: f64| -> f64 {
             let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
@@ -1247,21 +1250,50 @@ impl HeadlessRenderPerf {
         };
         (pct(0.50), pct(0.95), sorted[sorted.len() - 1])
     }
+}
+
+struct HeadlessRenderPerf {
+    sim_to_render_start_ms: BoundedSamples,
+    render_and_emit_ms: BoundedSamples,
+    emit_total_lag_ms: BoundedSamples,
+    frames_total: u64,
+    idle_main_updates_total: u64,
+    skipped_ticks_total: u64,
+    last_periodic_log: Instant,
+    info_enabled: bool,
+}
+
+impl HeadlessRenderPerf {
+    fn new() -> Self {
+        Self {
+            sim_to_render_start_ms: BoundedSamples::new(),
+            render_and_emit_ms: BoundedSamples::new(),
+            emit_total_lag_ms: BoundedSamples::new(),
+            frames_total: 0,
+            idle_main_updates_total: 0,
+            skipped_ticks_total: 0,
+            last_periodic_log: Instant::now(),
+            info_enabled: std::env::var_os("ELODIN_RENDER_SERVER_STATS").is_some(),
+        }
+    }
 
     fn log_summary(&self, world: &World, final_report: bool) {
-        let frames = self.render_and_emit_ms.len() as u64;
+        let frames = self.frames_total;
         if frames == 0 {
             return;
         }
-        let (w50, w95, wmax) = Self::stats(&self.sim_to_render_start_ms);
-        let (r50, r95, rmax) = Self::stats(&self.render_and_emit_ms);
-        let (e50, e95, emax) = Self::stats(&self.emit_total_lag_ms);
+        let emit_info = final_report || self.info_enabled;
+        if !emit_info && !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let (w50, w95, wmax) = self.sim_to_render_start_ms.percentiles();
+        let (r50, r95, rmax) = self.render_and_emit_ms.percentiles();
+        let (e50, e95, emax) = self.emit_total_lag_ms.percentiles();
         let idle_per_frame = self.idle_main_updates_total as f64 / frames as f64;
         let rb = crate::sensor_camera::sensor_stage_timings_snapshot();
         let (cesium_vis, cesium_res) = world
             .get_resource::<bevy_cesium::CesiumStatus>()
             .map_or((0, 0), |s| (s.visible_tiles, s.resident_tiles));
-        let emit_info = final_report || std::env::var_os("ELODIN_RENDER_SERVER_STATS").is_some();
         if emit_info {
             tracing::info!(
                 frames,
@@ -1521,6 +1553,7 @@ fn render_server_runner(mut app: App) -> AppExit {
         let render_elapsed = render_start.elapsed();
         render_time += render_elapsed;
         rendered_frames += 1;
+        perf.frames_total += 1;
         perf.sim_to_render_start_ms.push(wakeup_ms);
         perf.render_and_emit_ms
             .push(render_elapsed.as_secs_f64() * 1000.0);
