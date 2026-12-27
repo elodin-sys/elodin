@@ -383,7 +383,7 @@ Context object passed to `pre_step` and `post_step` callbacks, providing direct 
     Timestamps must be monotonically increasing per component. Writing with a timestamp less than the last write will raise a `TimeTravel` error.
     {% end %}
 
-- `component_batch_operation(reads=[], writes=None, write_timestamps=None, read_timestamps=None)` -> `dict[str, numpy.ndarray]`
+- `component_batch_operation(reads=None, writes=None, write_timestamps=None, read_timestamps=None)` -> `dict[str, numpy.ndarray]`
 
     Perform multiple component reads and writes in a single database operation. This is more efficient than calling `read_component`/`write_component` multiple times, as it only acquires the database lock once for all operations.
 

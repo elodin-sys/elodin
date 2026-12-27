@@ -229,7 +229,7 @@ class StepContext:
         ...
     def component_batch_operation(
         self,
-        reads: list[str] = [],
+        reads: Optional[Sequence[str]] = None,
         writes: Optional[dict[str, jax.typing.ArrayLike]] = None,
         write_timestamps: Optional[dict[str, int]] = None,
         read_timestamps: Optional[dict[str, int]] = None,
