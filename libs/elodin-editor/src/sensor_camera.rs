@@ -1071,8 +1071,8 @@ fn spawn_sensor_cameras(
         });
         let (temp_w, temp_h) = if has_thermal_mask {
             (
-                (size.width / 4).max(size.width.min(16)),
-                (size.height / 4).max(size.height.min(16)),
+                (size.width / 2).max(size.width.min(16)),
+                (size.height / 2).max(size.height.min(16)),
             )
         } else {
             (size.width, size.height)
