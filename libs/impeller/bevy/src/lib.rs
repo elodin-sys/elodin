@@ -2643,16 +2643,21 @@ where
 /// Answers a request that was never sent with a local [`ErrorResponse`], so its
 /// caller takes the same path as for a refused request.
 fn fail_request(world: &mut World, handler: MsgReplySystemId, description: &str) {
-    use bbqueue::{ArcBBQueue, traits::storage::BoxedSlice};
-    use impeller_bbq::{PacketGrantW, RxExt};
+    use bbqueue::BBQueue;
+    use bbqueue::traits::bbqhdl::BbqHandle;
+    use bbqueue::traits::storage::BoxedSlice;
+    use impeller_bbq::{AsyncArcQueueInner, PacketGrantW, RxExt};
+    use std::sync::Arc;
 
     let error = (&ErrorResponse {
         description: description.into(),
     })
         .into_len_packet();
-    let queue = ArcBBQueue::new_with_storage(BoxedSlice::new(error.inner.len() + 64));
-    let tx = queue.framed_producer_with_header::<usize>();
-    let mut rx = queue.framed_consumer_with_header::<usize>();
+    let queue: AsyncArcQueueInner = Arc::new(BBQueue::new_with_storage(BoxedSlice::new(
+        error.inner.len() + 64,
+    )));
+    let tx = queue.framed_producer::<usize>();
+    let mut rx = queue.framed_consumer::<usize>();
     let grant = tx
         .grant(error.inner.len() + 8)
         .expect("local error packet fits");

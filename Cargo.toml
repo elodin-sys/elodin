@@ -21,7 +21,6 @@ members = [
     "libs/db/macros",
     "fsw/roci/adcs",
     "libs/wmm",
-    "libs/bbqueue",
     "libs/s10",
     "libs/impeller",
     "libs/impeller/stellar",

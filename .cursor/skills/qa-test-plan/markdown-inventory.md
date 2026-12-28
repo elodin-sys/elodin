@@ -143,7 +143,6 @@
 
 ## Libraries (`libs/`)
 
-- `libs/bbqueue/README.md` — Vendored bbqueue 0.7 SPSC ring buffer bridging Impeller TCP I/O to the editor, patched for `usize` frame headers (8 MiB frames).
 - `libs/bevy_geo_frames/README.md` — Bevy crate providing geographical coordinate frame types via `bevy_geo_frames::prelude`.
 - `libs/bevy_mat3_material/README.md` — Bevy `MaterialExtension` applying 3×3 shear/scale vertex transforms with correct normal handling.
 - `libs/cranelift-mlir/README.md` — StableHLO MLIR→Cranelift JIT backend replacing IREE: regression benchmarks, op-add workflow, checkpoint debugging.
