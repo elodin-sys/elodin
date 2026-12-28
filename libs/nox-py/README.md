@@ -860,10 +860,3 @@ tensor shape, equal timestamps and source order. Each client pins its run public
 a changed publication fails the read. Other methods require `full_database: true`.
 Full mode returns the stock client connected to the runner's private database on
 `127.0.0.1`. Analysis output files belong in `os.environ["ELODIN_OUTPUT_DIR"]`.
-
-The runner supplies `ELODIN_CLOUD_BROKER_URL` and `ELODIN_CLOUD_TOKEN`. The broker contract
-uses `GET /runs` (mode and scoped run handles), `GET /runs/{id}/components`,
-`GET /runs/{id}/earliest_timestamp` and `POST /runs/{id}/samples`. Samples are Arrow IPC streams decoded by PyArrow: `time_us` is int64, and `values` retains
-the exact primitive type in lists of the descriptor width. Schema metadata carries
-`snapshot`, `primitive`, `shape`, `publication` and nullable `next_cursor`. Requests carry `name`, range, limit, cursor, publication
-and `latest`; the broker authorizes every request against the execution's saved scope.
