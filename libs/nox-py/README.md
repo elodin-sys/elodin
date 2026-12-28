@@ -854,9 +854,6 @@ for run in cloud.runs():
         print(run.name, db.components())
 ```
 
-Quick mode supports `components`, `time_series`, `latest` and `earliest_timestamp` with
-the `elodin.db.Client` signatures. Typed paginated reads preserve integer precision,
-tensor shape, equal timestamps and source order. Each client pins its run publication;
-a changed publication fails the read. Other methods require `full_database: true`.
-Full mode returns the stock client connected to the runner's private database on
-`127.0.0.1`. Analysis output files belong in `os.environ["ELODIN_OUTPUT_DIR"]`.
+Quick mode supports `components`, `time_series`, `latest` and `earliest_timestamp` using
+the same signatures as `elodin.db.Client`. For other methods, request
+`full_database: true`. Write analysis output files to `os.environ["ELODIN_OUTPUT_DIR"]`.
