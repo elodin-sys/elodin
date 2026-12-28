@@ -2506,9 +2506,10 @@ async fn handle_packet<A: AsyncWrite + Send + Sync + 'static>(
         Packet::Msg(m) if m.id == SubscribeLastUpdated::ID => {
             let mut tx = tx.clone();
             let db = db.clone();
+            // Read before spawning, so a change made before the task starts is still pushed.
+            let mut last_config_gen = db.db_config_gen.latest();
             stellarator::spawn(async move {
                 let result = run_until_cancelled(conn_cancel.as_ref(), async {
-                    let mut last_config_gen = db.db_config_gen.latest();
                     loop {
                         let last_updated = db.last_updated.latest();
                         // Push a fresh DbConfig whenever it changed (metadata patch
