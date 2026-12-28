@@ -121,7 +121,8 @@ impl Plugin for HeadlessEditorPlugin {
                     // doesn't exist without `InputPlugin`.
                     .disable::<bevy::dev_tools::render_debug::RenderDebugOverlayPlugin>()
                     .set(AssetPlugin {
-                        watch_for_changes_override: Some(true),
+                        // Headless renders never hot-reload assets; watching large ELODIN_ASSETS trees can exhaust inotify.
+                        watch_for_changes_override: Some(false),
                         unapproved_path_mode: UnapprovedPathMode::Allow,
                         ..default()
                     }),
