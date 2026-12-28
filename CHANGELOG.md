@@ -1,6 +1,7 @@
 # Changelog
 
 ## unreleased
+- **(perf)** Speed up headless sensor-camera rendering and Cesium terrain streaming: remove redundant 200 ms `DumpMetadata` polling and 1 kHz idle ECS updates, eliminate the duplicate thermal-mask scene depth pass by sharing `ViewDepthTexture`, split LWIR post-processing into two passes with 2× downsampled Auto-AGC readback, convert `gray8` and dispatch headless frames directly from readback workers, use metadata ETags in `assets_http`, and bump `bevy-cesium` to `v0.6.0`.
 - **(breaking)** Remove file watching. `elodin editor` no longer restarts a simulation or its recipes when a file is saved, and it now closes if the simulation fails, like `elodin run`. `s10 --watch` and the `no_watch` recipe field are gone. Starting `elodin editor` is also much faster on macOS in large directories ([#1194](https://github.com/elodin-sys/elodin/pull/1194)).
 - **(fix)** Keep derived graphs (such as `drone.world_vel.norm()`) and display-kernel graphs updating during live sessions; they stopped at the moment the editor connected ([#1194](https://github.com/elodin-sys/elodin/pull/1194)).
 - **(perf:examples)** Speed up the `betaflight-sitl` lockstep exchange and stop its firmware from using a full CPU core while it waits. Rebuild the firmware with `build.sh` to get it ([#1194](https://github.com/elodin-sys/elodin/pull/1194)).

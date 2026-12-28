@@ -44,7 +44,8 @@ use bevy::{
 #[cfg(not(all(feature = "wasm-cut", target_family = "wasm")))]
 use bevy_ai_skybox::prelude::PrimarySkybox;
 use bevy_geo_frames::{GeoContext, GeoFrame, GeoPosition, GeoRotation};
-use impeller::types::{ComponentId, Timestamp};
+use impeller::types::{ComponentId, LenPacket, Timestamp, msg_id};
+use impeller_bevy::MsgPacketTx;
 pub use impeller_wkt::SensorCameraConfig;
 use impeller_wkt::{
     AgcMode, CurrentTimestamp, DbConfig, LwirParams, SensorEffect, SensorPalette, ThermalTagConfig,
@@ -87,28 +88,20 @@ pub struct ThermalTagConfigs(pub Vec<ThermalTagConfig>);
 // ECS components
 // ---------------------------------------------------------------------------
 
-#[derive(Component)]
+#[derive(Component, Clone, ExtractComponent)]
 pub struct SensorCamera {
     pub config_index: usize,
 }
 
-/// Sensor config served by a thermal-mask or occluder camera; both follow the
-/// sensor camera's activity.
-#[derive(Component)]
+/// Sensor config served by a thermal-mask camera; follows the sensor camera's
+/// activity and shares its depth texture.
+#[derive(Component, Clone, ExtractComponent)]
 pub(crate) struct ThermalMaskPass {
     config_index: usize,
 }
 
 #[derive(Component)]
 struct ThermalMaskCamera;
-
-/// Scene-only depth pass for the thermal-mask target. Bevy shares a depth
-/// texture between cameras with the same render target and MSAA mode; the
-/// thermal-mask camera loads this pass's depth so particles and tagged meshes
-/// remain occluded by ordinary terrain/geometry without contaminating mask
-/// color.
-#[derive(Component)]
-pub(crate) struct ThermalMaskOccluderCamera;
 
 #[derive(Component)]
 struct ThermalMaskProxy;
@@ -140,12 +133,23 @@ const CLUTTER_PERIOD_CELLS: f64 = 256.0;
 
 #[derive(Component, Clone, ExtractComponent)]
 struct SensorOutputTarget {
+    /// When set (LWIR), the scene color rendered by the parent `SensorCamera`.
+    /// Otherwise `view_target.main_texture_view()` is sampled directly.
+    scene_image: Option<Handle<Image>>,
+    /// Intermediate `Rg16Float` temperature + sky-mask field for 2-pass LWIR.
+    temp_field: Option<Handle<Image>>,
     output_image: Handle<Image>,
     palette_lut: Handle<Image>,
     thermal_mask: Handle<Image>,
-    /// AGC statistics side channel (R = temperature, G = sky flag), written
-    /// by the second MRT attachment of the sensor output pass.
+    /// AGC statistics side channel (R = temperature, G = sky flag).
     temp_map: Handle<Image>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadbackPixelFormat {
+    Rgba8,
+    Gray8Monochrome,
+    Gray8Luma,
 }
 
 /// Double-buffered GPU readback state for a single sensor camera.
@@ -160,6 +164,8 @@ struct ImageCopier {
     camera_name: String,
     width: u32,
     height: u32,
+    pixel_format: ReadbackPixelFormat,
+    direct_db_emit: bool,
     is_active: bool,
 }
 
@@ -186,7 +192,7 @@ const READBACK_WORKER_COUNT: usize = 2;
 const READBACK_MAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Default, Resource)]
-struct ImageCopiers(pub Vec<ImageCopier>, pub Timestamp);
+struct ImageCopiers(pub Vec<ImageCopier>, pub Timestamp, pub Option<MsgPacketTx>);
 
 #[derive(Resource)]
 pub struct SensorFrameReceiver(pub flume::Receiver<(String, Timestamp, Vec<u8>, u32, u32)>);
@@ -250,9 +256,123 @@ pub struct SensorCameraRenderMetrics {
     pub receive_image_from_buffer_ms: f64,
 }
 
+/// Atomic cumulative timing counters for readback worker and Auto-AGC stages.
+pub struct SensorStageTimings {
+    map_wait_ns: std::sync::atomic::AtomicU64,
+    map_wait_max_ns: std::sync::atomic::AtomicU64,
+    copy_ns: std::sync::atomic::AtomicU64,
+    copy_max_ns: std::sync::atomic::AtomicU64,
+    readback_count: std::sync::atomic::AtomicU64,
+    agc_ns: std::sync::atomic::AtomicU64,
+    agc_max_ns: std::sync::atomic::AtomicU64,
+    agc_count: std::sync::atomic::AtomicU64,
+}
+
+impl SensorStageTimings {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        Self {
+            map_wait_ns: AtomicU64::new(0),
+            map_wait_max_ns: AtomicU64::new(0),
+            copy_ns: AtomicU64::new(0),
+            copy_max_ns: AtomicU64::new(0),
+            readback_count: AtomicU64::new(0),
+            agc_ns: AtomicU64::new(0),
+            agc_max_ns: AtomicU64::new(0),
+            agc_count: AtomicU64::new(0),
+        }
+    }
+
+    fn record_readback(&self, map_wait: Duration, copy: Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mw = map_wait.as_nanos() as u64;
+        let cp = copy.as_nanos() as u64;
+        self.map_wait_ns.fetch_add(mw, Relaxed);
+        self.map_wait_max_ns.fetch_max(mw, Relaxed);
+        self.copy_ns.fetch_add(cp, Relaxed);
+        self.copy_max_ns.fetch_max(cp, Relaxed);
+        self.readback_count.fetch_add(1, Relaxed);
+    }
+
+    fn record_agc(&self, elapsed: Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ns = elapsed.as_nanos() as u64;
+        self.agc_ns.fetch_add(ns, Relaxed);
+        self.agc_max_ns.fetch_max(ns, Relaxed);
+        self.agc_count.fetch_add(1, Relaxed);
+    }
+
+    pub fn snapshot(&self) -> SensorStageTimingsSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        let rc = self.readback_count.load(Relaxed);
+        let ac = self.agc_count.load(Relaxed);
+        SensorStageTimingsSnapshot {
+            readback_count: rc,
+            map_wait_mean_ms: if rc > 0 {
+                self.map_wait_ns.load(Relaxed) as f64 / (rc as f64 * 1e6)
+            } else {
+                0.0
+            },
+            map_wait_max_ms: self.map_wait_max_ns.load(Relaxed) as f64 / 1e6,
+            copy_mean_ms: if rc > 0 {
+                self.copy_ns.load(Relaxed) as f64 / (rc as f64 * 1e6)
+            } else {
+                0.0
+            },
+            copy_max_ms: self.copy_max_ns.load(Relaxed) as f64 / 1e6,
+            agc_count: ac,
+            agc_mean_ms: if ac > 0 {
+                self.agc_ns.load(Relaxed) as f64 / (ac as f64 * 1e6)
+            } else {
+                0.0
+            },
+            agc_max_ms: self.agc_max_ns.load(Relaxed) as f64 / 1e6,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SensorStageTimingsSnapshot {
+    pub readback_count: u64,
+    pub map_wait_mean_ms: f64,
+    pub map_wait_max_ms: f64,
+    pub copy_mean_ms: f64,
+    pub copy_max_ms: f64,
+    pub agc_count: u64,
+    pub agc_mean_ms: f64,
+    pub agc_max_ms: f64,
+}
+
+static SENSOR_STAGE_TIMINGS: SensorStageTimings = SensorStageTimings::new();
+
+pub fn sensor_stage_timings_snapshot() -> SensorStageTimingsSnapshot {
+    SENSOR_STAGE_TIMINGS.snapshot()
+}
+
 // ---------------------------------------------------------------------------
 // Post-process render pass
 // ---------------------------------------------------------------------------
+
+/// Shares each `SensorCamera`'s depth buffer with its child `ThermalMaskCamera`
+/// so thermal mask geometry and thruster plumes occlude against the scene
+/// without a redundant depth-only scene pass.
+fn share_sensor_depth_with_thermal_mask(
+    sensor_depths: Query<(&SensorCamera, &ViewDepthTexture), Without<ThermalMaskPass>>,
+    mut mask_depths: Query<(&ThermalMaskPass, &mut ViewDepthTexture), Without<SensorCamera>>,
+) {
+    for (mask, mut mask_depth) in &mut mask_depths {
+        if let Some((_, sensor_depth)) = sensor_depths
+            .iter()
+            .find(|(sensor, _)| sensor.config_index == mask.config_index)
+        {
+            let shared = bevy::render::texture::CachedTexture {
+                texture: sensor_depth.texture.clone(),
+                default_view: sensor_depth.view().clone(),
+            };
+            *mask_depth = ViewDepthTexture::new(shared, None);
+        }
+    }
+}
 
 /// Final sensor-output pass shared by normal and cinematic cameras.
 fn sensor_output_pass(
@@ -276,18 +396,116 @@ fn sensor_output_pass(
     let Some(palette_lut) = gpu_images.get(&target.palette_lut) else {
         return;
     };
-    let Some(thermal_mask) = gpu_images.get(&target.thermal_mask) else {
-        return;
-    };
     let Some(temp_map) = gpu_images.get(&target.temp_map) else {
         return;
     };
-
-    let Some(pipeline) = pipeline_cache.get_render_pipeline(pipeline_res.pipeline_id) else {
+    let Some(settings_binding) = settings_uniforms.uniforms().binding() else {
         return;
     };
 
-    let Some(settings_binding) = settings_uniforms.uniforms().binding() else {
+    if let (Some(scene_handle), Some(temp_field_handle)) = (&target.scene_image, &target.temp_field)
+    {
+        let Some(scene_image) = gpu_images.get(scene_handle) else {
+            return;
+        };
+        let Some(temp_field) = gpu_images.get(temp_field_handle) else {
+            return;
+        };
+        let (Some(temp_pipeline), Some(output_pipeline), Some(temp_map_pipeline)) = (
+            pipeline_cache.get_render_pipeline(pipeline_res.lwir_temp_pipeline_id),
+            pipeline_cache.get_render_pipeline(pipeline_res.lwir_output_pipeline_id),
+            pipeline_cache.get_render_pipeline(pipeline_res.lwir_temp_map_pipeline_id),
+        ) else {
+            return;
+        };
+
+        let thermal_mask_view = view_target.main_texture_view();
+        let temp_bind_group = render_context.render_device().create_bind_group(
+            "sensor_lwir_temp_bind_group",
+            &pipeline_res.bind_group_layout,
+            &BindGroupEntries::sequential((
+                &scene_image.texture_view,
+                depth.view(),
+                &pipeline_res.sampler,
+                settings_binding.clone(),
+                &palette_lut.texture_view,
+                thermal_mask_view,
+            )),
+        );
+        {
+            let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+                label: Some("sensor_lwir_temp_pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &temp_field.texture_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations::default(),
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                ..default()
+            });
+            pass.set_render_pipeline(temp_pipeline);
+            pass.set_bind_group(0, &temp_bind_group, &[settings_index.index()]);
+            pass.draw(0..3, 0..1);
+        }
+
+        let field_bind_group = render_context.render_device().create_bind_group(
+            "sensor_lwir_field_bind_group",
+            &pipeline_res.bind_group_layout,
+            &BindGroupEntries::sequential((
+                &temp_field.texture_view,
+                depth.view(),
+                &pipeline_res.sampler,
+                settings_binding.clone(),
+                &palette_lut.texture_view,
+                thermal_mask_view,
+            )),
+        );
+        {
+            let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+                label: Some("sensor_lwir_output_pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &output.texture_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations::default(),
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                ..default()
+            });
+            pass.set_render_pipeline(output_pipeline);
+            pass.set_bind_group(0, &field_bind_group, &[settings_index.index()]);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+                label: Some("sensor_lwir_temp_map_pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &temp_map.texture_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations::default(),
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                ..default()
+            });
+            pass.set_render_pipeline(temp_map_pipeline);
+            pass.set_bind_group(0, &field_bind_group, &[settings_index.index()]);
+            pass.draw(0..3, 0..1);
+        }
+        return;
+    }
+
+    let Some(thermal_mask) = gpu_images.get(&target.thermal_mask) else {
+        return;
+    };
+    let Some(pipeline) = pipeline_cache.get_render_pipeline(pipeline_res.pipeline_id) else {
         return;
     };
 
@@ -336,6 +554,9 @@ struct SensorOutputPipeline {
     bind_group_layout: BindGroupLayout,
     sampler: Sampler,
     pipeline_id: CachedRenderPipelineId,
+    lwir_temp_pipeline_id: CachedRenderPipelineId,
+    lwir_output_pipeline_id: CachedRenderPipelineId,
+    lwir_temp_map_pipeline_id: CachedRenderPipelineId,
 }
 
 fn init_sensor_output_pipeline(
@@ -369,9 +590,10 @@ fn init_sensor_output_pipeline(
     let pipeline_id = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
         label: Some("sensor_output_pipeline".into()),
         layout: vec![layout_descriptor.clone()],
-        vertex: vertex_state,
+        vertex: vertex_state.clone(),
         fragment: Some(FragmentState {
-            shader,
+            shader: shader.clone(),
+            entry_point: Some("fragment".into()),
             targets: vec![
                 Some(ColorTargetState {
                     format: TextureFormat::Rgba8UnormSrgb,
@@ -391,10 +613,65 @@ fn init_sensor_output_pipeline(
         ..default()
     });
 
+    let lwir_temp_pipeline_id = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("sensor_lwir_temp_pipeline".into()),
+        layout: vec![layout_descriptor.clone()],
+        vertex: vertex_state.clone(),
+        fragment: Some(FragmentState {
+            shader: shader.clone(),
+            entry_point: Some("fragment_lwir_temp".into()),
+            targets: vec![Some(ColorTargetState {
+                format: TextureFormat::Rg16Float,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+            ..default()
+        }),
+        ..default()
+    });
+
+    let lwir_output_pipeline_id = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("sensor_lwir_output_pipeline".into()),
+        layout: vec![layout_descriptor.clone()],
+        vertex: vertex_state.clone(),
+        fragment: Some(FragmentState {
+            shader: shader.clone(),
+            entry_point: Some("fragment_lwir_output".into()),
+            targets: vec![Some(ColorTargetState {
+                format: TextureFormat::Rgba8UnormSrgb,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+            ..default()
+        }),
+        ..default()
+    });
+
+    let lwir_temp_map_pipeline_id =
+        pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+            label: Some("sensor_lwir_temp_map_pipeline".into()),
+            layout: vec![layout_descriptor],
+            vertex: vertex_state,
+            fragment: Some(FragmentState {
+                shader,
+                entry_point: Some("fragment_lwir_temp_map".into()),
+                targets: vec![Some(ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+                ..default()
+            }),
+            ..default()
+        });
+
     commands.insert_resource(SensorOutputPipeline {
         bind_group_layout,
         sampler,
         pipeline_id,
+        lwir_temp_pipeline_id,
+        lwir_output_pipeline_id,
+        lwir_temp_map_pipeline_id,
     });
 }
 
@@ -417,6 +694,8 @@ impl Plugin for SensorCameraPlugin {
             .insert_resource(readback_status.clone())
             .insert_resource(SensorFrameReceiver(rx))
             .add_plugins((
+                ExtractComponentPlugin::<SensorCamera>::default(),
+                ExtractComponentPlugin::<ThermalMaskPass>::default(),
                 ExtractComponentPlugin::<SensorOutputSettings>::default(),
                 UniformComponentPlugin::<SensorOutputSettings>::default(),
                 ExtractComponentPlugin::<SensorOutputTarget>::default(),
@@ -441,7 +720,8 @@ impl Plugin for SensorCameraPlugin {
                     update_sensor_output_seed,
                     spawn_thermal_mask_proxies,
                 ),
-            );
+            )
+            .add_systems(PostUpdate, sync_thermal_mask_output_settings);
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
@@ -450,6 +730,11 @@ impl Plugin for SensorCameraPlugin {
                 .init_resource::<BufferToggle>()
                 .init_resource::<SensorCameraRenderMetrics>()
                 .add_systems(RenderStartup, init_sensor_output_pipeline)
+                .add_systems(
+                    Render,
+                    share_sensor_depth_with_thermal_mask
+                        .in_set(RenderSystems::PrepareResourcesFlush),
+                )
                 .add_systems(
                     Core3d,
                     sensor_output_pass
@@ -658,7 +943,7 @@ fn sensor_output_settings(
         thermal: Vec4::ZERO,
         agc: Vec4::ZERO,
         sensor: Vec4::ZERO,
-        range: Vec4::ZERO,
+        range: Vec4::new(0.0, 0.0, (config.fov_degrees.to_radians() * 0.5).tan(), 0.0),
         clutter: Vec4::ZERO,
         clutter_origin: Vec4::ZERO,
     };
@@ -691,7 +976,12 @@ fn sensor_output_settings(
                 lwir.column_fpn_sigma_dn,
                 lwir.vignette,
             );
-            settings.range = Vec4::new(lwir.transmission_km, lwir.dead_pixel_ppm, 0.0, 0.0);
+            settings.range = Vec4::new(
+                lwir.transmission_km,
+                lwir.dead_pixel_ppm,
+                (config.fov_degrees.to_radians() * 0.5).tan(),
+                0.0,
+            );
             settings.clutter = Vec4::new(
                 lwir.clutter_sigma_c,
                 lwir.clutter_scale_m,
@@ -773,21 +1063,36 @@ fn spawn_sensor_cameras(
             images.add(empty_thermal_mask_image())
         };
         let thermal_mask_target = thermal_mask.clone();
+        let temp_field = has_thermal_mask.then(|| {
+            let mut img =
+                Image::new_target_texture(size.width, size.height, TextureFormat::Rg16Float, None);
+            img.texture_descriptor.usage |= TextureUsages::TEXTURE_BINDING;
+            images.add(img)
+        });
+        let (temp_w, temp_h) = if has_thermal_mask {
+            (
+                (size.width / 2).max(size.width.min(16)),
+                (size.height / 2).max(size.height.min(16)),
+            )
+        } else {
+            (size.width, size.height)
+        };
         let mut temp_map_image =
-            Image::new_target_texture(size.width, size.height, TextureFormat::Rgba8Unorm, None);
+            Image::new_target_texture(temp_w, temp_h, TextureFormat::Rgba8Unorm, None);
         temp_map_image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
         let temp_map = images.add(temp_map_image);
         let output_target = SensorOutputTarget {
+            scene_image: has_thermal_mask.then(|| render_target_handle.clone()),
+            temp_field,
             output_image: output_image.clone(),
             palette_lut,
             thermal_mask,
             temp_map: temp_map.clone(),
         };
 
-        let padded_bytes_per_row =
-            RenderDevice::align_copy_bytes_per_row((size.width as usize) * 4);
-        let buffer_size = padded_bytes_per_row as u64 * size.height as u64;
-        let readback_buffer = |label: &str| {
+        let make_readback_buffer = |width: u32, height: u32, label: &str| {
+            let padded_bytes_per_row = RenderDevice::align_copy_bytes_per_row((width as usize) * 4);
+            let buffer_size = padded_bytes_per_row as u64 * height as u64;
             render_device.create_buffer(&BufferDescriptor {
                 label: Some(label),
                 size: buffer_size,
@@ -796,9 +1101,23 @@ fn spawn_sensor_cameras(
             })
         };
 
+        let pixel_format = if config.format == "gray8" {
+            let monochrome_lwir = matches!(
+                effect,
+                SensorEffect::Lwir(lwir) if lwir.palette != SensorPalette::Ironbow
+            );
+            if monochrome_lwir {
+                ReadbackPixelFormat::Gray8Monochrome
+            } else {
+                ReadbackPixelFormat::Gray8Luma
+            }
+        } else {
+            ReadbackPixelFormat::Rgba8
+        };
+
         let copier = (!config.render_local).then(|| ImageCopier {
             buffers: (0..READBACK_BUFFER_COUNT)
-                .map(|_| readback_buffer("sensor_camera_readback"))
+                .map(|_| make_readback_buffer(size.width, size.height, "sensor_camera_readback"))
                 .collect(),
             in_flight: (0..READBACK_BUFFER_COUNT)
                 .map(|_| Arc::new(AtomicBool::new(false)))
@@ -807,6 +1126,8 @@ fn spawn_sensor_cameras(
             camera_name: config.camera_name.clone(),
             width: config.width,
             height: config.height,
+            pixel_format,
+            direct_db_emit: config.format != "h264",
             is_active: false,
         });
         let auto_agc = match effect {
@@ -816,15 +1137,17 @@ fn spawn_sensor_cameras(
         let temp_map_copier = auto_agc.map(|agc| TempMapCopier {
             copier: ImageCopier {
                 buffers: (0..READBACK_BUFFER_COUNT)
-                    .map(|_| readback_buffer("sensor_camera_temp_readback"))
+                    .map(|_| make_readback_buffer(temp_w, temp_h, "sensor_camera_temp_readback"))
                     .collect(),
                 in_flight: (0..READBACK_BUFFER_COUNT)
                     .map(|_| Arc::new(AtomicBool::new(false)))
                     .collect(),
                 src_image: temp_map,
                 camera_name: temp_map_msg_name(&config.camera_name),
-                width: config.width,
-                height: config.height,
+                width: temp_w,
+                height: temp_h,
+                pixel_format: ReadbackPixelFormat::Rgba8,
+                direct_db_emit: false,
                 is_active: false,
             },
             interval_us: (1.0e6 / f64::from(agc.update_hz)).round() as u64,
@@ -838,7 +1161,7 @@ fn spawn_sensor_cameras(
             ..default()
         };
         let mask_perspective = perspective.clone();
-        let camera_order = -(10 + i as isize);
+        let camera_order = sensor_camera_order(i);
 
         let camera_3d = Camera3d {
             depth_texture_usages: (TextureUsages::RENDER_ATTACHMENT
@@ -870,11 +1193,13 @@ fn spawn_sensor_cameras(
             SensorCamera { config_index: i },
             effect,
             output_settings,
-            output_target,
             ReadbackArmed(false),
             sensor_camera_render_layers(config),
             Name::new(format!("sensor_camera_{}", config.camera_name)),
         ));
+        if !has_thermal_mask {
+            entity.insert(output_target.clone());
+        }
         crate::spatial::parent_under_big_space(&mut entity, root.as_deref());
         if let Some(copier) = copier {
             entity.insert(copier);
@@ -927,43 +1252,28 @@ fn spawn_sensor_cameras(
         let sensor_entity = entity.id();
 
         if has_thermal_mask {
-            // These two passes intentionally share the exact target handle and
-            // MSAA mode. Bevy keys its core-3D depth cache by
-            // (NormalizedRenderTarget, Msaa), so the mask pass below loads the
-            // ordinary-scene depth produced by this occluder pass.
+            // Runs right after `SensorCamera`, loads its shared scene depth,
+            // renders only thermal-mask geometry/plumes, and runs the 2-pass
+            // LWIR post-process directly from `SensorCamera`'s color target.
             commands.spawn((
-                Camera3d::default(),
-                thermal_mask_occluder_camera(camera_order),
-                RenderTarget::Image(thermal_mask_target.clone().into()),
-                Projection::Perspective(mask_perspective.clone()),
-                Hdr,
-                Tonemapping::None,
-                bevy::render::view::Msaa::Off,
-                Transform::IDENTITY,
-                GlobalTransform::IDENTITY,
-                ThermalMaskOccluderCamera,
-                ThermalMaskPass { config_index: i },
-                sensor_camera_render_layers(config),
-                ChildOf(sensor_entity),
-                Name::new(format!(
-                    "thermal_mask_occluder_camera_{}",
-                    config.camera_name
-                )),
-            ));
-            commands.spawn((
-                thermal_mask_camera_3d(),
-                thermal_mask_camera(camera_order),
-                RenderTarget::Image(thermal_mask_target.into()),
-                Projection::Perspective(mask_perspective),
-                // Without Hdr, Bevy's default deband dither is added to mesh
-                // output in-shader, which would perturb encoded temperatures.
-                Hdr,
-                Tonemapping::None,
-                bevy::render::view::Msaa::Off,
+                (
+                    thermal_mask_camera_3d(),
+                    thermal_mask_camera(camera_order),
+                    RenderTarget::Image(thermal_mask_target.into()),
+                    Projection::Perspective(mask_perspective),
+                    // Without Hdr, Bevy's default deband dither is added to mesh
+                    // output in-shader, which would perturb encoded temperatures.
+                    Hdr,
+                    Tonemapping::None,
+                    DebandDither::Disabled,
+                    bevy::render::view::Msaa::Off,
+                ),
                 Transform::IDENTITY,
                 GlobalTransform::IDENTITY,
                 ThermalMaskCamera,
                 ThermalMaskPass { config_index: i },
+                output_settings,
+                output_target,
                 RenderLayers::layer(THERMAL_MASK_RENDER_LAYER),
                 ChildOf(sensor_entity),
                 Name::new(format!("thermal_mask_camera_{}", config.camera_name)),
@@ -1046,20 +1356,13 @@ fn sensor_camera_render_layers(config: &SensorCameraConfig) -> RenderLayers {
     layers
 }
 
-fn thermal_mask_occluder_camera(camera_order: isize) -> Camera {
-    Camera {
-        order: thermal_mask_camera_order(camera_order) - 1,
-        is_active: false,
-        output_mode: CameraOutputMode::Skip,
-        ..default()
-    }
+fn sensor_camera_order(config_index: usize) -> isize {
+    // Reserve consecutive (sensor, thermal_mask) order pairs well before main views.
+    -(100 + config_index as isize * 2)
 }
 
 fn thermal_mask_camera_order(camera_order: isize) -> isize {
-    // Reserve a unique consecutive depth/mask pair for each sensor camera.
-    // All pairs remain well before their visible camera, while adjacent sensor
-    // configs cannot accidentally tie one camera's mask to another's depth.
-    camera_order * 2 - 1000
+    camera_order + 1
 }
 
 fn thermal_mask_camera(camera_order: isize) -> Camera {
@@ -1067,8 +1370,6 @@ fn thermal_mask_camera(camera_order: isize) -> Camera {
         order: thermal_mask_camera_order(camera_order),
         is_active: false,
         clear_color: ClearColorConfig::Custom(Color::linear_rgba(0.0, 0.0, 0.0, 0.0)),
-        // As the target's second camera, Bevy would alpha-blend this already
-        // premultiplied mask over ClearColor; replace it instead.
         output_mode: CameraOutputMode::Write {
             blend_state: Some(BlendState::REPLACE),
             clear_color: ClearColorConfig::None,
@@ -1080,32 +1381,31 @@ fn thermal_mask_camera(camera_order: isize) -> Camera {
 fn thermal_mask_camera_3d() -> Camera3d {
     Camera3d {
         depth_load_op: Camera3dDepthLoadOp::Load,
-        ..default()
+        depth_texture_usages: (TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING)
+            .into(),
+    }
+}
+
+fn sync_thermal_mask_output_settings(
+    sensors: Query<(&SensorCamera, &SensorOutputSettings), Without<ThermalMaskPass>>,
+    mut masks: Query<(&ThermalMaskPass, &mut SensorOutputSettings), Without<SensorCamera>>,
+) {
+    for (mask, mut mask_settings) in &mut masks {
+        if let Some((_, sensor_settings)) = sensors
+            .iter()
+            .find(|(sensor, _)| sensor.config_index == mask.config_index)
+        {
+            *mask_settings = *sensor_settings;
+        }
     }
 }
 
 pub(crate) fn update_sensor_camera_render_layers(
     configs: Res<SensorCameraConfigs>,
-    mut sensor_cameras: Query<
-        (&SensorCamera, &mut RenderLayers),
-        Without<ThermalMaskOccluderCamera>,
-    >,
-    mut occluder_cameras: Query<
-        (&ThermalMaskPass, &mut RenderLayers),
-        With<ThermalMaskOccluderCamera>,
-    >,
+    mut sensor_cameras: Query<(&SensorCamera, &mut RenderLayers), Without<ThermalMaskPass>>,
 ) {
     for (sensor_cam, mut layers) in &mut sensor_cameras {
         let Some(config) = configs.0.get(sensor_cam.config_index) else {
-            continue;
-        };
-        let desired_layers = sensor_camera_render_layers(config);
-        if *layers != desired_layers {
-            *layers = desired_layers;
-        }
-    }
-    for (occluder, mut layers) in &mut occluder_cameras {
-        let Some(config) = configs.0.get(occluder.config_index) else {
             continue;
         };
         let desired_layers = sensor_camera_render_layers(config);
@@ -1126,17 +1426,31 @@ fn update_sensor_output_seed(
     }
 }
 
+type ThermalMaskSourceMeshes<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, &'static Mesh3d),
+    (
+        Without<ThermalMaskProxy>,
+        Without<bevy_cesium::CesiumPrimitive>,
+    ),
+>;
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_thermal_mask_proxies(
     mut commands: Commands,
     tags: Res<ThermalTagConfigs>,
-    source_meshes: Query<(Entity, &Mesh3d), Without<ThermalMaskProxy>>,
+    source_meshes: ThermalMaskSourceMeshes,
+    mut removed_meshes: RemovedComponents<Mesh3d>,
     parents: Query<&ChildOf>,
     objects: Query<&Object3DState>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut inspected: Local<HashSet<Entity>>,
     mut material_cache: Local<HashMap<(u32, u32), Handle<StandardMaterial>>>,
 ) {
+    for entity in removed_meshes.read() {
+        inspected.remove(&entity);
+    }
     if tags.0.is_empty() {
         return;
     }
@@ -1501,6 +1815,7 @@ fn image_copy_extract(
     headless_mode: Option<Res<HeadlessMode>>,
     image_copiers: Extract<ImageCopierQuery>,
     current_timestamp: Extract<Res<CurrentTimestamp>>,
+    msg_tx: Extract<Option<Res<MsgPacketTx>>>,
     mut last_temp_readback: Local<HashMap<String, Timestamp>>,
 ) {
     let headless = headless_mode.is_some();
@@ -1532,7 +1847,12 @@ fn image_copy_extract(
             copiers.push(temp);
         }
     }
-    commands.insert_resource(ImageCopiers(copiers, current_timestamp.0));
+    let direct_msg_tx = if headless {
+        msg_tx.as_deref().cloned()
+    } else {
+        None
+    };
+    commands.insert_resource(ImageCopiers(copiers, current_timestamp.0, direct_msg_tx));
 }
 
 struct InFlightSlot(Arc<AtomicBool>);
@@ -1571,6 +1891,8 @@ struct ReadbackJob {
     timestamp: Timestamp,
     width: u32,
     height: u32,
+    pixel_format: ReadbackPixelFormat,
+    direct_msg_tx: Option<MsgPacketTx>,
 }
 
 struct SensorReadbackWorker {
@@ -1669,6 +1991,7 @@ fn readback_sensor_frame(
     frame_sender: &SensorFrameSender,
     job: &mut ReadbackJob,
 ) {
+    let map_started = Instant::now();
     let (sender, receiver) = crossbeam_channel::bounded(1);
     job.buffer
         .slice(..)
@@ -1677,7 +2000,14 @@ fn readback_sensor_frame(
         });
     let deadline = Instant::now() + READBACK_MAP_TIMEOUT;
     let outcome = loop {
-        let _ = render_device.poll(PollType::Poll);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break ReadbackMapOutcome::TimedOut;
+        }
+        let _ = render_device.poll(PollType::Wait {
+            submission_index: None,
+            timeout: Some(remaining.min(Duration::from_millis(20))),
+        });
         match receiver.try_recv() {
             Ok(Ok(())) => break ReadbackMapOutcome::Mapped,
             Ok(Err(err)) => {
@@ -1688,7 +2018,9 @@ fn readback_sensor_frame(
                 );
                 break ReadbackMapOutcome::Failed;
             }
-            Err(crossbeam_channel::TryRecvError::Empty) => {}
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                std::thread::sleep(Duration::from_micros(200));
+            }
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
                 tracing::warn!(
                     camera = %job.camera_name,
@@ -1697,11 +2029,8 @@ fn readback_sensor_frame(
                 break ReadbackMapOutcome::Failed;
             }
         }
-        if Instant::now() >= deadline {
-            break ReadbackMapOutcome::TimedOut;
-        }
-        std::thread::sleep(Duration::from_millis(2));
     };
+    let map_wait_elapsed = map_started.elapsed();
     match outcome {
         ReadbackMapOutcome::Mapped => {}
         ReadbackMapOutcome::Failed => return,
@@ -1716,31 +2045,73 @@ fn readback_sensor_frame(
         }
     }
 
+    let copy_started = Instant::now();
     let mapped_buffer = MappedBufferGuard(&job.buffer);
     let buffer_slice = job.buffer.slice(..);
     let data = buffer_slice.get_mapped_range();
-    let row_bytes = job.width as usize * 4;
+    let width = job.width as usize;
+    let height = job.height as usize;
+    let row_bytes = width * 4;
     let aligned_row_bytes = RenderDevice::align_copy_bytes_per_row(row_bytes);
-    let required_len = job.height as usize * row_bytes;
-    let mut frame = vec![0; required_len];
-    if row_bytes == aligned_row_bytes {
-        let copy_len = required_len.min(data.len());
-        frame[..copy_len].copy_from_slice(&data[..copy_len]);
-    } else {
-        for (row_idx, chunk) in data
-            .chunks(aligned_row_bytes)
-            .take(job.height as usize)
-            .enumerate()
-        {
-            let len = row_bytes.min(chunk.len());
-            let start = row_idx * row_bytes;
-            if start + len <= frame.len() {
-                frame[start..start + len].copy_from_slice(&chunk[..len]);
+    let frame = match job.pixel_format {
+        ReadbackPixelFormat::Rgba8 => {
+            let required_len = height * row_bytes;
+            let mut out = vec![0u8; required_len];
+            if row_bytes == aligned_row_bytes {
+                let copy_len = required_len.min(data.len());
+                out[..copy_len].copy_from_slice(&data[..copy_len]);
+            } else {
+                for (row_idx, chunk) in data.chunks(aligned_row_bytes).take(height).enumerate() {
+                    let len = row_bytes.min(chunk.len());
+                    let start = row_idx * row_bytes;
+                    if start + len <= out.len() {
+                        out[start..start + len].copy_from_slice(&chunk[..len]);
+                    }
+                }
             }
+            out
         }
-    }
+        ReadbackPixelFormat::Gray8Monochrome => {
+            let mut out = Vec::with_capacity(width * height);
+            // Copy each row via memcpy first so mapped GPU WC memory is read
+            // with streaming loads instead of strided single-byte reads.
+            let mut row_buf = vec![0u8; row_bytes];
+            for chunk in data.chunks(aligned_row_bytes).take(height) {
+                let len = row_bytes.min(chunk.len());
+                row_buf[..len].copy_from_slice(&chunk[..len]);
+                out.extend(row_buf[..len].as_chunks::<4>().0.iter().map(|px| px[0]));
+            }
+            out
+        }
+        ReadbackPixelFormat::Gray8Luma => {
+            let mut out = Vec::with_capacity(width * height);
+            let mut row_buf = vec![0u8; row_bytes];
+            for chunk in data.chunks(aligned_row_bytes).take(height) {
+                let len = row_bytes.min(chunk.len());
+                row_buf[..len].copy_from_slice(&chunk[..len]);
+                out.extend(row_buf[..len].as_chunks::<4>().0.iter().map(|px| {
+                    ((77 * u32::from(px[0]) + 150 * u32::from(px[1]) + 29 * u32::from(px[2]) + 128)
+                        >> 8) as u8
+                }));
+            }
+            out
+        }
+    };
     drop(data);
     drop(mapped_buffer);
+    SENSOR_STAGE_TIMINGS.record_readback(map_wait_elapsed, copy_started.elapsed());
+    if let Some(tx) = &job.direct_msg_tx {
+        let mut pkt =
+            LenPacket::msg_with_timestamp(msg_id(&job.camera_name), job.timestamp, frame.len());
+        pkt.extend_from_slice(&frame);
+        if tx.0.try_send(Some(pkt)).is_err() {
+            tracing::debug!(
+                camera = %job.camera_name,
+                "render server: MsgPacketTx queue full; dropping frame"
+            );
+        }
+        return;
+    }
     let _ = frame_sender.0.send((
         job.camera_name.clone(),
         job.timestamp,
@@ -1841,6 +2212,12 @@ fn image_copy_driver(
                 timestamp: image_copiers.1,
                 width: image_copier.width,
                 height: image_copier.height,
+                pixel_format: image_copier.pixel_format,
+                direct_msg_tx: if image_copier.direct_db_emit {
+                    image_copiers.2.clone()
+                } else {
+                    None
+                },
             },
         ));
     }
@@ -1989,6 +2366,7 @@ pub fn update_auto_agc(world: &mut World, temp_frames: &[(String, Vec<u8>)]) {
     if temp_frames.is_empty() {
         return;
     }
+    let agc_started = Instant::now();
     world.resource_scope(|world, configs: Mut<SensorCameraConfigs>| {
         let mut cameras =
             world.query::<(&SensorCamera, &SensorEffect, &mut SensorOutputSettings)>();
@@ -2006,6 +2384,7 @@ pub fn update_auto_agc(world: &mut World, temp_frames: &[(String, Vec<u8>)]) {
             }
         }
     });
+    SENSOR_STAGE_TIMINGS.record_agc(agc_started.elapsed());
 }
 
 fn adapt_agc(
@@ -2115,21 +2494,21 @@ mod tests {
 
     #[test]
     fn thermal_mask_depth_pass_precedes_mask_and_loads_shared_depth() {
-        let camera_order = -10;
-        let occluder = thermal_mask_occluder_camera(camera_order);
+        let camera_order = sensor_camera_order(0);
         let mask = thermal_mask_camera(camera_order);
-        assert_eq!(occluder.order + 1, mask.order);
-        assert!(mask.order < camera_order);
-        assert!(matches!(occluder.output_mode, CameraOutputMode::Skip));
+        assert_eq!(camera_order + 1, mask.order);
+        assert!(mask.order < 0);
         let CameraOutputMode::Write { blend_state, .. } = mask.output_mode else {
-            panic!("mask pass must write its target");
+            panic!("mask pass must create a ViewTarget and write its target");
         };
         assert_eq!(blend_state, Some(BlendState::REPLACE));
 
-        let adjacent_mask = thermal_mask_camera(camera_order - 1);
-        let adjacent_occluder = thermal_mask_occluder_camera(camera_order - 1);
-        assert_ne!(occluder.order, adjacent_mask.order);
-        assert_ne!(mask.order, adjacent_occluder.order);
+        let adjacent_order = sensor_camera_order(1);
+        let adjacent_mask = thermal_mask_camera(adjacent_order);
+        assert_ne!(camera_order, adjacent_order);
+        assert_ne!(camera_order, adjacent_mask.order);
+        assert_ne!(mask.order, adjacent_order);
+        assert_ne!(mask.order, adjacent_mask.order);
 
         let mask_camera = thermal_mask_camera_3d();
         assert!(matches!(
@@ -2316,22 +2695,29 @@ mod tests {
             },
             ..Default::default()
         };
-        let pipeline = naga::back::glsl::PipelineOptions {
-            shader_stage: naga::ShaderStage::Fragment,
-            entry_point: "fragment".into(),
-            multiview: None,
-        };
-        let mut glsl = String::new();
-        naga::back::glsl::Writer::new(
-            &mut glsl,
-            &module,
-            &info,
-            &options,
-            &pipeline,
-            naga::proc::BoundsCheckPolicies::default(),
-        )
-        .and_then(|mut writer| writer.write())
-        .expect("WebGL2 GLSL");
+        for entry_point in [
+            "fragment",
+            "fragment_lwir_temp",
+            "fragment_lwir_output",
+            "fragment_lwir_temp_map",
+        ] {
+            let pipeline = naga::back::glsl::PipelineOptions {
+                shader_stage: naga::ShaderStage::Fragment,
+                entry_point: entry_point.into(),
+                multiview: None,
+            };
+            let mut glsl = String::new();
+            naga::back::glsl::Writer::new(
+                &mut glsl,
+                &module,
+                &info,
+                &options,
+                &pipeline,
+                naga::proc::BoundsCheckPolicies::default(),
+            )
+            .and_then(|mut writer| writer.write())
+            .unwrap_or_else(|err| panic!("WebGL2 GLSL failed for {entry_point}: {err:?}"));
+        }
     }
 
     #[test]
@@ -2385,7 +2771,10 @@ mod tests {
         assert_eq!(settings.thermal, Vec4::new(30.0, -50.0, 45.0, 10.0));
         assert_eq!(settings.agc, Vec4::new(20.0, 60.0, 0.0, 0.6));
         assert_eq!(settings.sensor, Vec4::new(0.65, 2.526, 0.25, 0.1));
-        assert_eq!(settings.range, Vec4::new(8.0, 0.0, 0.0, 0.0));
+        assert_eq!(
+            settings.range,
+            Vec4::new(8.0, 0.0, (config.fov_degrees.to_radians() * 0.5).tan(), 0.0)
+        );
         assert_eq!(settings.clutter, Vec4::new(1.5, 40.0, 0.6, 5.0));
     }
 

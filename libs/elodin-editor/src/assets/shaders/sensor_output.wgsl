@@ -82,12 +82,19 @@ fn rotate_by_quaternion(vector: vec3<f32>, quaternion: vec4<f32>) -> vec3<f32> {
     return vector + quaternion.w * twice_cross + cross(quaternion.xyz, twice_cross);
 }
 
+fn tan_half_vfov() -> f32 {
+    if settings.range.z > 0.0 {
+        return settings.range.z;
+    }
+    return tan(settings.lens.x * 0.5);
+}
+
 fn world_view_ray(uv: vec2<f32>) -> vec3<f32> {
     let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let tan_half_vertical_fov = tan(settings.lens.x * 0.5);
+    let th = tan_half_vfov();
     let camera_ray = normalize(vec3(
-        ndc.x * settings.lens.y * tan_half_vertical_fov,
-        ndc.y * tan_half_vertical_fov,
+        ndc.x * settings.lens.y * th,
+        ndc.y * th,
         -1.0,
     ));
     return normalize(rotate_by_quaternion(camera_ray, settings.view_rotation));
@@ -130,10 +137,10 @@ fn value_noise(p: vec3<f32>, period: i32) -> f32 {
 
 fn camera_offset(uv: vec2<f32>, distance: f32) -> vec3<f32> {
     let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let tan_half_vertical_fov = tan(settings.lens.x * 0.5);
+    let th = tan_half_vfov();
     return vec3(
-        ndc.x * settings.lens.y * tan_half_vertical_fov,
-        ndc.y * tan_half_vertical_fov,
+        ndc.x * settings.lens.y * th,
+        ndc.y * th,
         -1.0,
     ) * distance;
 }
@@ -154,19 +161,27 @@ fn terrain_clutter(uv: vec2<f32>, distance: f32) -> f32 {
         length(neighbor_camera_offset(uv + vec2(0.0, pixel.y)) - center),
     );
 
+    let octaves = u32(settings.clutter.w);
+    let gain = settings.clutter.z;
+    let g2 = gain * gain;
+    let norm = select(
+        f32(octaves),
+        (1.0 - pow(g2, f32(octaves))) / max(1.0 - g2, 1e-6),
+        abs(1.0 - g2) > 1e-5,
+    );
+
     var sum = 0.0;
-    var norm = 0.0;
     var amplitude = 1.0;
     var wavelength = settings.clutter.y;
     var period = CLUTTER_PERIOD_CELLS;
-    for (var octave = 0u; octave < u32(settings.clutter.w); octave += 1u) {
+    for (var octave = 0u; octave < octaves; octave += 1u) {
+        if wavelength <= footprint {
+            break;
+        }
         // Fade octaves below Nyquist so distant terrain does not shimmer.
         let fade = smoothstep(footprint, 2.0 * footprint, wavelength);
-        if fade > 0.0 {
-            sum += amplitude * fade * value_noise(world / wavelength, period);
-        }
-        norm += amplitude * amplitude;
-        amplitude *= settings.clutter.z;
+        sum += amplitude * fade * value_noise(world / wavelength, period);
+        amplitude *= gain;
         wavelength *= 0.5;
         period *= 2;
     }
@@ -396,4 +411,92 @@ fn fragment(in: FullscreenVertexOutput) -> SensorFragmentOutput {
         }
     }
     return out;
+}
+
+// LWIR Pass 1: evaluate scene pseudo-temperature and sky mask once per pixel.
+@fragment
+fn fragment_lwir_temp(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+    let temp_c = pseudo_temperature(in.uv);
+    let is_sky = is_untagged_sky(in.uv);
+    return vec4(temp_c, select(0.0, 1.0, is_sky), 0.0, 1.0);
+}
+
+fn sample_temp_field(uv: vec2<f32>) -> vec2<f32> {
+    return textureSampleLevel(
+        screen_texture,
+        texture_sampler,
+        clamp(uv, vec2(0.0), vec2(1.0)),
+        0.0,
+    ).rg;
+}
+
+// LWIR Pass 2: 5-tap MTF/DDE + AGC + detector noise + palette from Pass 1 temp field.
+@fragment
+fn fragment_lwir_output(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+    let uv = in.uv;
+    let pixel = 1.0 / settings.viewport.xy;
+    let center_sample = sample_temp_field(uv);
+    let center = center_sample.x;
+    let is_sky = center_sample.y >= 0.5;
+    let cross_average = (
+        sample_temp_field(uv - vec2(pixel.x, 0.0)).x
+        + sample_temp_field(uv + vec2(pixel.x, 0.0)).x
+        + sample_temp_field(uv - vec2(0.0, pixel.y)).x
+        + sample_temp_field(uv + vec2(0.0, pixel.y)).x
+    ) * 0.25;
+    let optically_softened = mix(
+        center,
+        cross_average,
+        clamp(settings.sensor.x, 0.0, 1.0),
+    );
+    let detailed = optically_softened + settings.agc.w * (center - cross_average);
+    let span = max(settings.agc.y - settings.agc.x, 1e-3);
+    var signal = clamp((detailed - settings.agc.x) / span, 0.0, 1.0);
+    signal = pow(signal, max(settings.legacy.z, 0.1));
+    if is_sky {
+        signal = max(signal, settings.legacy.w);
+    }
+
+    let pixel_coord = uv * settings.viewport.xy;
+    let temporal = frame_noise(pixel_coord) * settings.sensor.y / 255.0;
+    let column = (hash(vec2(floor(pixel_coord.x), 17.0)) - 0.5)
+        * 3.4641016
+        * settings.sensor.z
+        / 255.0;
+    signal += temporal + column;
+
+    let centered = uv * 2.0 - 1.0;
+    signal *= 1.0 - settings.sensor.w * dot(centered, centered) * 0.5;
+
+    let dead_threshold = max(settings.range.y, 0.0) / 1000000.0;
+    let dead_hash = hash(floor(pixel_coord) + vec2(91.0, 37.0));
+    if dead_hash < dead_threshold {
+        signal = select(0.0, 1.0, dead_hash < dead_threshold * 0.25);
+    }
+    return vec4(palette(signal), 1.0);
+}
+
+// LWIR Auto-AGC statistics pass: writes downsampled post-MTF temperature & sky mask.
+@fragment
+fn fragment_lwir_temp_map(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+    let uv = in.uv;
+    let pixel = 1.0 / settings.viewport.xy;
+    let center_sample = sample_temp_field(uv);
+    let cross_average = (
+        sample_temp_field(uv - vec2(pixel.x, 0.0)).x
+        + sample_temp_field(uv + vec2(pixel.x, 0.0)).x
+        + sample_temp_field(uv - vec2(0.0, pixel.y)).x
+        + sample_temp_field(uv + vec2(0.0, pixel.y)).x
+    ) * 0.25;
+    let optically_softened = mix(
+        center_sample.x,
+        cross_average,
+        clamp(settings.sensor.x, 0.0, 1.0),
+    );
+    let temp_norm = clamp(
+        (optically_softened - settings.lens.z) / (settings.lens.w - settings.lens.z),
+        0.0,
+        1.0,
+    );
+    return vec4(temp_norm, center_sample.y, 0.0, 1.0);
 }

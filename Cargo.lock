@@ -1242,8 +1242,8 @@ dependencies = [
 
 [[package]]
 name = "bevy-cesium"
-version = "0.5.7"
-source = "git+https://github.com/elodin-sys/bevy-cesium?rev=18cbe4b26235d5127fdaab08334ef127a2595b11#18cbe4b26235d5127fdaab08334ef127a2595b11"
+version = "0.6.0"
+source = "git+https://github.com/elodin-sys/bevy-cesium?rev=9958d1b14a0469962610d816bd91add07d92abf9#9958d1b14a0469962610d816bd91add07d92abf9"
 dependencies = [
  "bevy",
  "cxx",
@@ -14571,8 +14571,8 @@ dependencies = [
 
 [[package]]
 name = "tiles-core"
-version = "0.4.3"
-source = "git+https://github.com/elodin-sys/bevy-cesium?rev=18cbe4b26235d5127fdaab08334ef127a2595b11#18cbe4b26235d5127fdaab08334ef127a2595b11"
+version = "0.5.0"
+source = "git+https://github.com/elodin-sys/bevy-cesium?rev=9958d1b14a0469962610d816bd91add07d92abf9#9958d1b14a0469962610d816bd91add07d92abf9"
 dependencies = [
  "base64 0.22.1",
  "draco-core",

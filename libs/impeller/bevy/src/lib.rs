@@ -536,6 +536,23 @@ impl TelemetryCache {
         self.relocate_block_bytes(id, from, to, sample_bytes);
     }
 
+    /// Drops the one-second blocks before the one holding each series' sample at `ts`.
+    /// That sample can be old: a component that stops changing has no newer one.
+    pub fn drop_before(&mut self, ts: Timestamp) {
+        let mut stale = Vec::new();
+        for (&id, series) in &self.components {
+            let Some((held, _)) = series.range(..=ts).next_back() else {
+                continue;
+            };
+            if let Some(blocks) = self.block_bytes.get(&id) {
+                stale.extend(blocks.range(..block_start(held.0)).map(|(&b, _)| (id, b)));
+            }
+        }
+        for (id, block) in stale {
+            self.drop_block(id, block);
+        }
+    }
+
     pub fn drop_block(&mut self, id: ComponentId, start: i64) {
         if let Some(confirmations) = self.predecessor_confirmations.get_mut(&id) {
             confirmations.remove(&start);
@@ -1798,22 +1815,33 @@ fn sink_inner(
             }
             OwnedPacket::Msg(m) if m.id == DumpMetadataResp::ID => {
                 let metadata = m.parse::<DumpMetadataResp>()?;
-                for metadata in metadata.component_metadata.into_iter() {
-                    let path = ComponentPath::from_name(&metadata.name);
-                    ensure_component_path_hierarchy(
-                        &mut world_sink.entity_map,
-                        &mut world_sink.metadata_reg,
-                        &mut world_sink.commands,
-                        &path,
-                        world_sink.db_components_root.as_ref().map(|r| **r),
-                    );
-                    world_sink.path_reg.0.insert(metadata.component_id, path);
-                    world_sink
-                        .metadata_reg
-                        .insert(metadata.component_id, metadata);
+                for item in metadata.component_metadata.into_iter() {
+                    let id = item.component_id;
+                    let path = ComponentPath::from_name(&item.name);
+                    let path_changed = world_sink.path_reg.as_ref().0.get(&id) != Some(&path);
+                    let meta_changed = world_sink.metadata_reg.as_ref().get(&id) != Some(&item);
+                    // A reconnect clears the entities but keeps both registries.
+                    let entity_missing = !world_sink.entity_map.0.contains_key(&path.id);
+                    if path_changed || meta_changed || entity_missing {
+                        ensure_component_path_hierarchy(
+                            &mut world_sink.entity_map,
+                            &mut world_sink.metadata_reg,
+                            &mut world_sink.commands,
+                            &path,
+                            world_sink.db_components_root.as_ref().map(|r| **r),
+                        );
+                    }
+                    if path_changed {
+                        world_sink.path_reg.0.insert(id, path);
+                    }
+                    if meta_changed {
+                        world_sink.metadata_reg.insert(id, item);
+                    }
                 }
-                *world_sink.db_config = metadata.db_config.clone();
-                world_sink.commands.write_message(DbMessage::UpdateConfig);
+                if *world_sink.db_config.as_ref() != metadata.db_config {
+                    *world_sink.db_config = metadata.db_config.clone();
+                    world_sink.commands.write_message(DbMessage::UpdateConfig);
+                }
             }
             OwnedPacket::Msg(m) if m.id == LastUpdated::ID => {
                 let m = m.parse::<LastUpdated>()?;
@@ -3342,6 +3370,26 @@ mod series_store_allowlist_tests {
             Timestamp(micros),
             ComponentValue::F64(nox::array![1.0f64].to_dyn()),
         );
+    }
+
+    #[test]
+    fn drop_before_keeps_the_held_sample_of_every_series() {
+        let moving = ComponentId(1);
+        let still = ComponentId(2);
+        let mut cache = TelemetryCache::default();
+        sample(&mut cache, still, 0);
+        for second in 0..5 {
+            sample(&mut cache, moving, second * 1_000_000);
+        }
+
+        cache.drop_before(Timestamp(3_500_000));
+
+        let times = |id| -> Vec<i64> {
+            let series = cache.series(&id).expect("series kept");
+            series.keys().map(|ts| ts.0).collect()
+        };
+        assert_eq!(times(moving), [3_000_000, 4_000_000]);
+        assert_eq!(times(still), [0]);
     }
 
     #[test]
