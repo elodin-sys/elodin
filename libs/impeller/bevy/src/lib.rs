@@ -1820,7 +1820,9 @@ fn sink_inner(
                     let path = ComponentPath::from_name(&item.name);
                     let path_changed = world_sink.path_reg.as_ref().0.get(&id) != Some(&path);
                     let meta_changed = world_sink.metadata_reg.as_ref().get(&id) != Some(&item);
-                    if path_changed || meta_changed {
+                    // A reconnect clears the entities but keeps both registries.
+                    let entity_missing = !world_sink.entity_map.0.contains_key(&path.id);
+                    if path_changed || meta_changed || entity_missing {
                         ensure_component_path_hierarchy(
                             &mut world_sink.entity_map,
                             &mut world_sink.metadata_reg,
