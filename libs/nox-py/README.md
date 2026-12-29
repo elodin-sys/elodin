@@ -101,7 +101,6 @@ Features:
 - Real-time telemetry graphs
 - Component inspector
 - Simulation controls (play/pause/step)
-- Hot-reload on file changes
 
 ### 3. Headless Mode
 Run simulations without GUI (for CI/CD, batch processing):

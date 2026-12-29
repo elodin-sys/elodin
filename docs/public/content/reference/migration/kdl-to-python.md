@@ -84,7 +84,7 @@ The Python API closely follows the KDL hierarchy:
 - Views such as `viewport`, `graph`, and monitor views become typed builder
   calls.
 - Scene nodes become builders such as `object_3d`, `line_3d`, `point_trails`,
-  `vector_arrow`, `world_mesh`, and `window`.
+  `vector_arrow`, and `window`.
 - Object primitives such as spheres, ellipsoids, and GLB models become nested
   primitive builders.
 - KDL properties become keyword arguments.

@@ -86,7 +86,7 @@ indicatif = "0.17.8"
 
 directories = "5.0.1"
 
-s10.path = "../s10"
+s10 = { path = "../s10", features = ["stellarator"] }
 
 # cranelift backend
 cranelift-mlir.path = "../cranelift-mlir"

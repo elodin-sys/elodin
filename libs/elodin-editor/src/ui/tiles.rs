@@ -45,7 +45,10 @@ use super::{
     colors::{self, EColor, get_scheme, with_opacity},
     command_palette::{CommandPaletteState, palette_items},
     data_overview::{DataOverviewPane, DataOverviewWidget},
-    gauges::{GaugePane, GeoPositionGaugeWidget, HorizonGaugeWidget, OrientationGaugeWidget},
+    gauges::{
+        EqlBinding, GEO_POSITION_DEFAULT_NAME, GaugePane, GeoPositionGaugeWidget,
+        HORIZON_DEFAULT_NAME, HorizonGaugeWidget, ORIENTATION_DEFAULT_NAME, OrientationGaugeWidget,
+    },
     hierarchy::{Hierarchy, HierarchyContent},
     images,
     input_owner::{PointerOwner, PointerOwnerPriority, UiBlocker, UiInputOwners},
@@ -900,18 +903,24 @@ impl TileState {
                             Pane::Viewport(viewport) => ("Viewport", viewport.name.as_str()),
                             Pane::Graph(graph) => ("Graph", graph.name.as_str()),
                             Pane::Monitor(monitor) => ("Monitor", monitor.name.as_str()),
-                            Pane::GeoPositionGauge(gauge) => {
-                                ("GeoPositionGauge", gauge.name.as_str())
-                            }
-                            Pane::OrientationGauge(gauge) => {
-                                ("OrientationGauge", gauge.name.as_str())
-                            }
-                            Pane::HorizonGauge(gauge) => ("HorizonGauge", gauge.name.as_str()),
+                            Pane::GeoPositionGauge(gauge) => (
+                                "GeoPositionGauge",
+                                gauge.name.as_deref().unwrap_or(GEO_POSITION_DEFAULT_NAME),
+                            ),
+                            Pane::OrientationGauge(gauge) => (
+                                "OrientationGauge",
+                                gauge.name.as_deref().unwrap_or(ORIENTATION_DEFAULT_NAME),
+                            ),
+                            Pane::HorizonGauge(gauge) => (
+                                "HorizonGauge",
+                                gauge.name.as_deref().unwrap_or(HORIZON_DEFAULT_NAME),
+                            ),
                             Pane::QueryTable(table) => ("QueryTable", table.name.as_str()),
                             Pane::QueryPlot(_) => ("QueryPlot", "QueryPlot"),
                             Pane::ActionTile(action) => ("Action", action.name.as_str()),
                             Pane::VideoStream(video) => ("VideoStream", video.name.as_str()),
                             Pane::LogStream(ls) => ("LogStream", ls.name.as_str()),
+                            Pane::TelemetryPanel(tp) => ("TelemetryPanel", tp.name.as_str()),
                             Pane::SchematicTree(pane) => ("SchematicTree", pane.name.as_str()),
                             Pane::DataOverview(pane) => ("DataOverview", pane.name.as_str()),
                         };
@@ -1061,6 +1070,7 @@ pub enum Pane {
     ActionTile(ActionTilePane),
     VideoStream(super::video_stream::VideoStreamPane),
     LogStream(super::log_stream::LogStreamPane),
+    TelemetryPanel(super::telemetry_panel::TelemetryPanelPane),
     SchematicTree(TreePane),
     DataOverview(DataOverviewPane),
 }
@@ -1069,6 +1079,19 @@ fn try_despawn(commands: &mut Commands, entity: Entity) {
     if let Ok(mut e) = commands.get_entity(entity) {
         e.despawn();
     }
+}
+
+fn gauge_tab_title(gauge: &GaugePane, bindings: &Query<&EqlBinding>, default_name: &str) -> String {
+    if let Some(name) = &gauge.name {
+        return name.clone();
+    }
+    if let Ok(binding) = bindings.get(gauge.entity) {
+        let eql = binding.eql.trim();
+        if !eql.is_empty() {
+            return eql.to_string();
+        }
+    }
+    default_name.to_string()
 }
 
 impl Pane {
@@ -1092,6 +1115,7 @@ impl Pane {
             | Pane::QueryTable(_)
             | Pane::ActionTile(_)
             | Pane::LogStream(_)
+            | Pane::TelemetryPanel(_)
             | Pane::SchematicTree(_)
             | Pane::DataOverview(_) => {}
         }
@@ -1117,12 +1141,17 @@ impl Pane {
             Pane::ActionTile(pane) => try_despawn(commands, pane.entity),
             Pane::VideoStream(pane) => try_despawn(commands, pane.entity),
             Pane::LogStream(pane) => try_despawn(commands, pane.entity),
+            Pane::TelemetryPanel(pane) => try_despawn(commands, pane.entity),
             Pane::SchematicTree(pane) => try_despawn(commands, pane.entity),
             Pane::DataOverview(_) => {}
         }
     }
 
-    fn title(&self, graph_states: &Query<&GraphState>) -> String {
+    fn title(
+        &self,
+        graph_states: &Query<&GraphState>,
+        eql_bindings: &Query<&EqlBinding>,
+    ) -> String {
         match self {
             Pane::Graph(pane) => {
                 if let Ok(graph_state) = graph_states.get(pane.id) {
@@ -1132,9 +1161,13 @@ impl Pane {
             }
             Pane::Viewport(viewport) => viewport.name.to_string(),
             Pane::Monitor(monitor) => monitor.name.to_string(),
-            Pane::GeoPositionGauge(gauge)
-            | Pane::OrientationGauge(gauge)
-            | Pane::HorizonGauge(gauge) => gauge.name.to_string(),
+            Pane::GeoPositionGauge(gauge) => {
+                gauge_tab_title(gauge, eql_bindings, GEO_POSITION_DEFAULT_NAME)
+            }
+            Pane::OrientationGauge(gauge) => {
+                gauge_tab_title(gauge, eql_bindings, ORIENTATION_DEFAULT_NAME)
+            }
+            Pane::HorizonGauge(gauge) => gauge_tab_title(gauge, eql_bindings, HORIZON_DEFAULT_NAME),
             Pane::QueryTable(table) => table.name.to_string(),
             Pane::QueryPlot(query_plot) => {
                 if let Ok(graph_state) = graph_states.get(query_plot.entity) {
@@ -1145,6 +1178,7 @@ impl Pane {
             Pane::ActionTile(action) => action.name.to_string(),
             Pane::VideoStream(video_stream) => video_stream.name.to_string(),
             Pane::LogStream(ls) => ls.name.to_string(),
+            Pane::TelemetryPanel(tp) => tp.name.to_string(),
             Pane::SchematicTree(pane) => pane.name.to_string(),
             Pane::DataOverview(pane) => pane.name.to_string(),
         }
@@ -1166,7 +1200,8 @@ impl Pane {
             Pane::GeoPositionGauge(gauge)
             | Pane::OrientationGauge(gauge)
             | Pane::HorizonGauge(gauge) => {
-                gauge.name = title.to_string();
+                let trimmed = title.trim();
+                gauge.name = (!trimmed.is_empty()).then(|| trimmed.to_string());
             }
             Pane::QueryTable(table) => {
                 table.name = title.to_string();
@@ -1185,6 +1220,9 @@ impl Pane {
             }
             Pane::LogStream(ls) => {
                 ls.name = title.to_string();
+            }
+            Pane::TelemetryPanel(tp) => {
+                tp.name = title.to_string();
             }
             Pane::SchematicTree(tree) => {
                 tree.name = title.to_string();
@@ -1605,6 +1643,22 @@ impl Pane {
                     super::log_stream::LogStreamWidgetArgs {
                         entity: pane.entity,
                     },
+                );
+                egui_tiles::UiResponse::None
+            }
+            Pane::TelemetryPanel(pane) => {
+                register_ui_blocker(
+                    world,
+                    ui,
+                    target_window,
+                    content_rect,
+                    UiBlocker::OtherPanel,
+                    PointerOwnerPriority::Panel,
+                );
+                ui.add_widget_with::<super::telemetry_panel::TelemetryPanelWidget>(
+                    world,
+                    "telemetry_panel",
+                    pane.clone(),
                 );
                 egui_tiles::UiResponse::None
             }
@@ -2278,9 +2332,9 @@ impl egui_tiles::Behavior<Pane> for TreeBehavior<'_> {
     fn on_edit(&mut self, _edit_action: egui_tiles::EditAction) {}
 
     fn tab_title_for_pane(&mut self, pane: &Pane) -> egui::WidgetText {
-        let mut query = SystemState::<Query<&GraphState>>::new(self.world);
-        let graphs = query.params(self.world);
-        pane.title(&graphs).into()
+        let mut query = SystemState::<(Query<&GraphState>, Query<&EqlBinding>)>::new(self.world);
+        let (graphs, bindings) = query.params(self.world);
+        pane.title(&graphs, &bindings).into()
     }
 
     fn pane_ui(
@@ -2467,7 +2521,7 @@ impl egui_tiles::Behavior<Pane> for TreeBehavior<'_> {
                         .data_mut(|d| d.insert_temp(edit_buf_id, new_title.clone()));
                     ui.memory_mut(|m| m.surrender_focus(resp.id));
 
-                    if !self.read_only {
+                    if !self.read_only && new_title != title_str {
                         if is_container {
                             ui.ctx()
                                 .data_mut(|d| d.insert_temp(persist_id, new_title.clone()));
@@ -3420,10 +3474,10 @@ impl WidgetSystem for TileLayout<'_, '_> {
                                     None,
                                     impeller_wkt::DisplayFrame::default(),
                                 ),
-                                super::gauges::EqlBinding::new(eql.clone()),
+                                super::gauges::EqlBinding::new(eql),
                             ))
                             .id();
-                        let pane = Pane::GeoPositionGauge(GaugePane::new(entity, eql.clone()));
+                        let pane = Pane::GeoPositionGauge(GaugePane::new(entity, None));
                         if let Some(tile_id) =
                             tile_state.insert_tile(Tile::Pane(pane), parent_tile_id, true)
                         {
@@ -3440,10 +3494,10 @@ impl WidgetSystem for TileLayout<'_, '_> {
                             .commands
                             .spawn((
                                 super::gauges::OrientationGaugeData::new(None, None),
-                                super::gauges::EqlBinding::new(eql.clone()),
+                                super::gauges::EqlBinding::new(eql),
                             ))
                             .id();
-                        let pane = Pane::OrientationGauge(GaugePane::new(entity, eql.clone()));
+                        let pane = Pane::OrientationGauge(GaugePane::new(entity, None));
                         if let Some(tile_id) =
                             tile_state.insert_tile(Tile::Pane(pane), parent_tile_id, true)
                         {
@@ -3460,10 +3514,10 @@ impl WidgetSystem for TileLayout<'_, '_> {
                             .commands
                             .spawn((
                                 super::gauges::HorizonGaugeData::new(None),
-                                super::gauges::EqlBinding::new(eql.clone()),
+                                super::gauges::EqlBinding::new(eql),
                             ))
                             .id();
-                        let pane = Pane::HorizonGauge(GaugePane::new(entity, eql.clone()));
+                        let pane = Pane::HorizonGauge(GaugePane::new(entity, None));
                         if let Some(tile_id) =
                             tile_state.insert_tile(Tile::Pane(pane), parent_tile_id, true)
                         {
@@ -3821,7 +3875,7 @@ impl WidgetSystem for TileLayout<'_, '_> {
                             cam.try_insert(ViewportRect(None));
                         }
                     }
-                    Pane::ActionTile(_) | Pane::LogStream(_) => {}
+                    Pane::ActionTile(_) | Pane::LogStream(_) | Pane::TelemetryPanel(_) => {}
                     Pane::VideoStream(stream) => {
                         if let Ok(mut stream) = state_mut.commands.get_entity(stream.entity) {
                             stream.try_insert(IsTileVisible(visible));
@@ -4250,5 +4304,58 @@ mod close_tests {
             "shared line asset must stay while another graph uses it"
         );
         assert_eq!(world.resource::<PlotLineUsers>().count(key), 1);
+    }
+
+    #[test]
+    fn palette_gauge_title_tracks_eql_edits_until_explicitly_renamed() {
+        use crate::ui::gauges::{EqlBinding, GEO_POSITION_DEFAULT_NAME, GaugePane};
+        use crate::ui::widgets::SystemStateExt;
+        use bevy::prelude::Query;
+
+        let mut world = World::new();
+        let entity = world.spawn(EqlBinding::new("a.world_pos".into())).id();
+        let mut pane = Pane::GeoPositionGauge(GaugePane::new(entity, None));
+
+        let title_of = |world: &mut World, pane: &Pane| {
+            let mut state = SystemState::<(Query<&GraphState>, Query<&EqlBinding>)>::new(world);
+            let (graphs, bindings) = state.params(world);
+            pane.title(&graphs, &bindings)
+        };
+        let header_of = |world: &World, pane: &Pane| {
+            let Pane::GeoPositionGauge(gauge) = pane else {
+                unreachable!()
+            };
+            let binding = world.get::<EqlBinding>(gauge.entity).unwrap();
+            crate::ui::gauges::gauge_title(
+                &binding.eql,
+                gauge.name.as_deref(),
+                GEO_POSITION_DEFAULT_NAME,
+            )
+        };
+
+        assert_eq!(title_of(&mut world, &pane), "a.world_pos");
+        assert_eq!(header_of(&world, &pane), "A.WORLD_POS");
+
+        // Editing EQL in the inspector updates both tab title and panel header.
+        world.get_mut::<EqlBinding>(entity).unwrap().eql = "b.world_pos".into();
+        assert_eq!(title_of(&mut world, &pane), "b.world_pos");
+        assert_eq!(header_of(&world, &pane), "B.WORLD_POS");
+
+        // Empty EQL falls back to the gauge type's default name.
+        world.get_mut::<EqlBinding>(entity).unwrap().eql = "   ".into();
+        assert_eq!(title_of(&mut world, &pane), GEO_POSITION_DEFAULT_NAME);
+        assert_eq!(header_of(&world, &pane), "POSITION GAUGE");
+
+        // Explicit rename pins both titles across further EQL edits.
+        world.get_mut::<EqlBinding>(entity).unwrap().eql = "b.world_pos".into();
+        pane.set_title("Missile Pos");
+        world.get_mut::<EqlBinding>(entity).unwrap().eql = "c.world_pos".into();
+        assert_eq!(title_of(&mut world, &pane), "Missile Pos");
+        assert_eq!(header_of(&world, &pane), "MISSILE POS");
+
+        // Clearing the explicit name resumes tracking EQL.
+        pane.set_title("  ");
+        assert_eq!(title_of(&mut world, &pane), "c.world_pos");
+        assert_eq!(header_of(&world, &pane), "C.WORLD_POS");
     }
 }

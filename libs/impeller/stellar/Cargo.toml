@@ -44,7 +44,7 @@ miette.version = "7.2"
 # thingbuf
 thingbuf.version = "0.1.6"
 thingbuf.optional = true
-bbqueue.path = "../../bbqueue"
+bbqueue.version = "0.7.0"
 bbqueue.features = ["std", "maitake-sync-0_3"]
 bbqueue.default-features = false
 bbqueue.optional = true

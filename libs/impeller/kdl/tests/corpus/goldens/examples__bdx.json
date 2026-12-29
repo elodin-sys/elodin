@@ -2,20 +2,6 @@
   "body": null,
   "elems": [
     {
-      "WorldMesh": {
-        "frame": "ENU",
-        "lod_count": null,
-        "node_id": 0,
-        "region": "mojave_rc_field",
-        "translate": [
-          0.0,
-          0.0,
-          528.0
-        ],
-        "visible": true
-      }
-    },
-    {
       "Panel": {
         "Tabs": [
           {

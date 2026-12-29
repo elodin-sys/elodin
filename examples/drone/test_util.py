@@ -10,6 +10,21 @@ def test_q_dist():
     assert jnp.isclose(dist, 1.0, atol=1e-6)
 
 
+def test_quat_dist_roundoff():
+    h = 2.0**-0.5
+    q = el.Quaternion(jnp.array([0.0, h, 0.0, h]))
+    for sign in (1.0, -1.0):
+        other = el.Quaternion(sign * q.vector())
+        assert jnp.isclose(util.quat_dist(q, other), 0.0, atol=1e-6)
+
+
+def test_vertical_pitch_roundoff():
+    h = 2.0**-0.5
+    for sign in (1.0, -1.0):
+        q = el.Quaternion(jnp.array([0.0, sign * h, 0.0, h]))
+        assert jnp.isclose(util.quat_to_euler(q)[1], sign * jnp.pi / 2, atol=1e-6)
+
+
 def test_quat_to_matrix():
     q1 = el.Quaternion.from_axis_angle(jnp.array([1.0, 0.0, 0.0]), jnp.pi)
     mat = util.quat_to_matrix(q1)
@@ -64,6 +79,15 @@ def test_quat_to_axis_angle():
     q = el.Quaternion.from_axis_angle(jnp.array([0.0, 1.0, 0.0]), jnp.pi / 2)
     axis_angle = util.quat_to_axis_angle(q)
     assert jnp.all(jnp.isclose(axis_angle, jnp.array([0.0, 1.0, 0.0]) * jnp.pi / 2))
+
+
+def test_small_axis_angle_is_independent_of_quaternion_sign():
+    angle = 5e-7
+    axis = jnp.array([0.0, -1.0, 0.0])
+    q = el.Quaternion.from_axis_angle(axis, angle)
+    for sign in (1.0, -1.0):
+        actual = util.quat_to_axis_angle(el.Quaternion(sign * q.vector()))
+        assert jnp.allclose(actual, angle * axis, atol=1e-12)
 
 
 def test_angular_euler_rate_conversion():

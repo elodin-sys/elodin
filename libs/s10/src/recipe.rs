@@ -1,5 +1,5 @@
+use crate::CancellationToken;
 use cargo_metadata::camino::Utf8PathBuf;
-use core::iter;
 use futures::{
     FutureExt,
     future::{BoxFuture, maybe_done},
@@ -16,7 +16,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use stellarator::util::CancelToken;
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
@@ -29,10 +28,7 @@ use crate::{
     cgroup::CgroupScope,
     error::Error,
     probe::{ReadyProbe, expand_env, parse_duration},
-    watch::{WatchExitPolicy, watch},
 };
-
-pub const DEFAULT_WATCH_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -51,7 +47,7 @@ pub enum Recipe {
 /// must be cancelled (Monte Carlo, `elodin run`). Successful Process/Cargo
 /// exits must not cancel the group — optional sidecars (e.g. video-stream's
 /// rtsp-receiver when `RTSP_URL` is unset) may exit 0 without killing the sim.
-/// Any `Err` still cancels (fail-fast). Parent `CancelToken` cancellation
+/// Any `Err` still cancels (fail-fast). Parent `CancellationToken` cancellation
 /// (editor close, Ctrl-C, MC timeout) is independent of this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecipeRole {
@@ -126,7 +122,7 @@ impl Recipe {
         self,
         name: String,
         release: bool,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> BoxFuture<'static, Result<(), Error>> {
         match self {
@@ -135,22 +131,6 @@ impl Recipe {
             Recipe::Group(g) => g.run(release, cancel_token, cgroup).boxed(),
             #[cfg(not(target_os = "windows"))]
             Recipe::Sim(s) => s.run(cancel_token, cgroup).boxed(),
-        }
-    }
-
-    pub fn watch(
-        self,
-        name: String,
-        release: bool,
-        cancel_token: CancelToken,
-        cgroup: Option<Arc<CgroupScope>>,
-    ) -> BoxFuture<'static, Result<(), Error>> {
-        match self {
-            Recipe::Cargo(c) => c.watch(name, release, cancel_token, cgroup).boxed(),
-            Recipe::Process(p) => p.watch(name, cancel_token, cgroup).boxed(),
-            Recipe::Group(g) => g.watch(release, cancel_token, cgroup).boxed(),
-            #[cfg(not(target_os = "windows"))]
-            Recipe::Sim(s) => s.watch(cancel_token, cgroup).boxed(),
         }
     }
 }
@@ -167,7 +147,7 @@ impl GroupRecipe {
     async fn run(
         self,
         release: bool,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), Error> {
         // One readiness channel per recipe. Receivers don't keep a channel open,
@@ -215,58 +195,6 @@ impl GroupRecipe {
 
         await_group_members(recipes, cancel_token).await
     }
-
-    async fn watch(
-        self,
-        release: bool,
-        cancel_token: CancelToken,
-        cgroup: Option<Arc<CgroupScope>>,
-    ) -> Result<(), Error> {
-        // One readiness channel per recipe. Receivers don't keep a channel open,
-        // so clone them up front for dependency wiring, then move each Sender into
-        // its own task as the sole owner: when a task ends without signaling ready,
-        // the channel closes and dependents observe it instead of blocking forever.
-        let mut channels = self
-            .recipes
-            .keys()
-            .map(|name| (name.clone(), sync_watch::channel(false)))
-            .collect::<HashMap<_, _>>();
-        let receivers = channels
-            .iter()
-            .map(|(name, (_, rx))| (name.clone(), rx.clone()))
-            .collect::<HashMap<_, _>>();
-        let recipes: JoinSet<_> = self
-            .recipes
-            .into_iter()
-            .map(|(name, r)| {
-                let token = cancel_token.clone();
-                let (ready_tx, _) = channels
-                    .remove(&name)
-                    .expect("recipe has a readiness signal");
-                let dependencies = r
-                    .depends_on()
-                    .iter()
-                    .map(|dep| {
-                        receivers
-                            .get(dep)
-                            .map(|rx| (dep.clone(), rx.clone()))
-                            .ok_or_else(|| Error::UnresolvedRecipe(dep.clone()))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(watch_with_readiness(
-                    name,
-                    r,
-                    release,
-                    token,
-                    cgroup.clone(),
-                    dependencies,
-                    ready_tx,
-                ))
-            })
-            .collect::<Result<_, Error>>()?;
-
-        await_group_members(recipes, cancel_token).await
-    }
 }
 
 /// Join group members until the group should end.
@@ -275,7 +203,7 @@ impl GroupRecipe {
 /// - **Sim** exit or any **Err** cancels the shared token and drains the rest.
 async fn await_group_members(
     mut recipes: JoinSet<(RecipeRole, Result<(), Error>)>,
-    cancel_token: CancelToken,
+    cancel_token: CancellationToken,
 ) -> Result<(), Error> {
     let mut result = Ok(());
     while let Some(joined) = recipes.join_next().await {
@@ -302,7 +230,7 @@ async fn run_with_readiness(
     name: String,
     recipe: Recipe,
     release: bool,
-    cancel_token: CancelToken,
+    cancel_token: CancellationToken,
     cgroup: Option<Arc<CgroupScope>>,
     dependencies: Vec<(String, sync_watch::Receiver<bool>)>,
     ready_tx: sync_watch::Sender<bool>,
@@ -330,11 +258,11 @@ async fn run_with_readiness(
 /// Performs a recipe's build phase (if any) up front so it does not overlap the
 /// readiness probe. A built Cargo recipe becomes a prebuilt `Process` recipe so
 /// the subsequent `run` only spawns the binary. Non-Cargo recipes pass through
-/// unchanged. Only used on the `run` path; `watch` keeps its own rebuild loop.
+/// unchanged.
 async fn prebuild(
     recipe: Recipe,
     release: bool,
-    cancel_token: &CancelToken,
+    cancel_token: &CancellationToken,
 ) -> Result<Recipe, Error> {
     match recipe {
         Recipe::Cargo(mut cargo) => {
@@ -342,40 +270,10 @@ async fn prebuild(
             Ok(Recipe::Process(ProcessRecipe {
                 cmd: bin.to_string(),
                 process_args: cargo.process_args,
-                no_watch: true,
             }))
         }
         other => Ok(other),
     }
-}
-
-async fn watch_with_readiness(
-    name: String,
-    mut recipe: Recipe,
-    release: bool,
-    cancel_token: CancelToken,
-    cgroup: Option<Arc<CgroupScope>>,
-    dependencies: Vec<(String, sync_watch::Receiver<bool>)>,
-    ready_tx: sync_watch::Sender<bool>,
-) -> (RecipeRole, Result<(), Error>) {
-    let role = recipe.role();
-    let result = async {
-        let probe = expand_ready_probe(&recipe);
-        let ready_timeout = recipe.ready_timeout().map(str::to_string);
-        let log_path = recipe.log_path().map(PathBuf::from);
-        wait_for_dependencies(&name, dependencies).await?;
-
-        // Warm the initial Cargo build before readiness; watch still rebuilds on changes.
-        if probe.is_some()
-            && let Recipe::Cargo(cargo) = &mut recipe
-        {
-            cargo.build(release, cancel_token.clone()).await?;
-        }
-        let mut run_fut = recipe.watch(name, release, cancel_token, cgroup);
-        mark_ready_or_wait(probe, ready_timeout, log_path, ready_tx, &mut run_fut).await
-    }
-    .await;
-    (role, result)
 }
 
 /// Resolves a recipe's readiness probe placeholders against its env (overlaid
@@ -438,40 +336,19 @@ pub struct ProcessRecipe {
     pub cmd: String,
     #[serde(flatten)]
     pub process_args: ProcessArgs,
-    pub no_watch: bool,
 }
 
 impl ProcessRecipe {
     pub async fn run(
         self,
         name: String,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), Error> {
         self.process_args
             .run(name, self.cmd, cancel_token, cgroup)
             .await?;
         Ok(())
-    }
-
-    pub async fn watch(
-        self,
-        name: String,
-        cancel_token: CancelToken,
-        cgroup: Option<Arc<CgroupScope>>,
-    ) -> Result<(), Error> {
-        if self.no_watch {
-            return self.run(name, cancel_token, cgroup).await;
-        }
-        let dirs = self.process_args.watch_dirs();
-        watch(
-            DEFAULT_WATCH_TIMEOUT,
-            |token| self.clone().run(name.clone(), token, cgroup.clone()),
-            cancel_token,
-            dirs,
-            WatchExitPolicy::WaitForChange,
-        )
-        .await
     }
 }
 
@@ -531,7 +408,7 @@ impl ProcessArgs {
         self,
         name: String,
         cmd: String,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), ProcessError> {
         // Resolve `${VAR:-default}` placeholders in args/cwd from the recipe env
@@ -606,7 +483,7 @@ impl ProcessArgs {
                 });
             }
             tokio::select! {
-                _ = cancel_token.wait() => {
+                _ = cancel_token.cancelled() => {
                     // Graceful shutdown: send SIGTERM, wait up to 2 seconds, then force kill
                     #[cfg(unix)]
                     {
@@ -689,10 +566,6 @@ impl ProcessArgs {
                 }
             }
         }
-    }
-
-    pub fn watch_dirs(&self) -> impl Iterator<Item = PathBuf> {
-        self.cwd.clone().into_iter().map(PathBuf::from)
     }
 }
 
@@ -809,7 +682,7 @@ impl CargoRecipe {
     pub async fn build(
         &mut self,
         release: bool,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
     ) -> Result<Utf8PathBuf, Error> {
         let mut cmd = Command::new(cargo_path());
         let manifest_path = if self.path.is_dir() {
@@ -843,7 +716,7 @@ impl CargoRecipe {
         }
         let mut child = cmd.spawn()?;
         let status = tokio::select! {
-             _ = cancel_token.wait() => {
+             _ = cancel_token.cancelled() => {
                 child.kill().await?;
                 return Err(Error::PackageBuild(package_name.to_string()));
             }
@@ -867,7 +740,7 @@ impl CargoRecipe {
         mut self,
         name: String,
         release: bool,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), Error> {
         let path = self.build(release, cancel_token.clone()).await?;
@@ -875,39 +748,6 @@ impl CargoRecipe {
             .run(name, path.to_string(), cancel_token, cgroup)
             .await?;
         Ok(())
-    }
-
-    pub async fn watch(
-        self,
-        name: String,
-        release: bool,
-        cancel_token: CancelToken,
-        cgroup: Option<Arc<CgroupScope>>,
-    ) -> Result<(), Error> {
-        let dirs = self.watch_dirs();
-
-        watch(
-            DEFAULT_WATCH_TIMEOUT,
-            |token| {
-                self.clone()
-                    .run(name.clone(), release, token, cgroup.clone())
-            },
-            cancel_token,
-            dirs,
-            WatchExitPolicy::WaitForChange,
-        )
-        .await
-    }
-
-    pub fn watch_dirs(&self) -> impl Iterator<Item = PathBuf> {
-        iter::once(if self.path.is_dir() {
-            self.path.clone()
-        } else {
-            let path = std::fs::canonicalize(&self.path).expect("failed to canoncilize path");
-            path.parent()
-                .expect("manifest path didn't have a parent")
-                .to_path_buf()
-        })
     }
 }
 
@@ -946,7 +786,6 @@ mod tests {
                 ready_timeout: None,
                 own_process_group: false,
             },
-            no_watch: false,
         })
     }
 
@@ -971,10 +810,9 @@ mod tests {
                 ready_timeout: None,
                 own_process_group: true,
             },
-            no_watch: false,
         });
         recipe
-            .run("pg-test".to_string(), false, CancelToken::new(), None)
+            .run("pg-test".to_string(), false, CancellationToken::new(), None)
             .await
             .expect("recipe run");
         // The backgrounded sleeper was in the leader's process group and must
@@ -1020,7 +858,7 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            group.run(false, CancelToken::new(), None),
+            group.run(false, CancellationToken::new(), None),
         )
         .await
         .expect("group hung waiting on a dependency that exited before becoming ready");
@@ -1055,7 +893,7 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            group.run(false, CancelToken::new(), None),
+            group.run(false, CancellationToken::new(), None),
         )
         .await
         .expect("group hung");
@@ -1087,7 +925,7 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            group.run(false, CancelToken::new(), None),
+            group.run(false, CancellationToken::new(), None),
         )
         .await;
         assert!(
@@ -1114,7 +952,7 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            group.run(false, CancelToken::new(), None),
+            group.run(false, CancellationToken::new(), None),
         )
         .await
         .expect("group hung after a failing sidecar");
@@ -1129,15 +967,15 @@ mod tests {
     /// a real Python sim binary in unit tests.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sim_ok_exit_cancels_siblings() {
-        let cancel_token = CancelToken::new();
-        let child = cancel_token.child();
+        let cancel_token = CancellationToken::new();
+        let child = cancel_token.child_token();
         let mut set = JoinSet::new();
         set.spawn(async {
             tokio::time::sleep(Duration::from_millis(50)).await;
             (RecipeRole::Sim, Ok(()))
         });
         set.spawn(async move {
-            child.wait().await;
+            child.cancelled().await;
             (RecipeRole::Sidecar, Ok(()))
         });
         let result = tokio::time::timeout(
@@ -1152,13 +990,13 @@ mod tests {
     /// Successful sidecar-only finishes leave the group waiting (no cancel).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn await_group_members_ignores_sidecar_ok() {
-        let cancel_token = CancelToken::new();
-        let child = cancel_token.child();
+        let cancel_token = CancellationToken::new();
+        let child = cancel_token.child_token();
         let mut set = JoinSet::new();
         set.spawn(async { (RecipeRole::Sidecar, Ok(())) });
         set.spawn(async move {
             tokio::select! {
-                _ = child.wait() => (RecipeRole::Sidecar, Ok(())),
+                _ = child.cancelled() => (RecipeRole::Sidecar, Ok(())),
                 _ = tokio::time::sleep(Duration::from_secs(30)) => (RecipeRole::Sidecar, Ok(())),
             }
         });

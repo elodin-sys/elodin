@@ -32,9 +32,9 @@ SITL_RATE_HZ="${SITL_RATE_HZ:-8000}"
 RUN_LOOP_DELAY_US="${RUN_LOOP_DELAY_US:-0}"
 BETAFLIGHT_OPTIONS="ENABLE_SIMULATOR_GYROPID_SYNC=1 VIRTUAL_GYRO_SAMPLE_RATE_HZ=$SITL_RATE_HZ RUN_LOOP_DELAY_US=$RUN_LOOP_DELAY_US"
 
-# The dev shell's -isystem flags push gcc's COLLECT_GCC_OPTIONS past Linux's
-# 128 KiB per-string limit at link time; SITL needs none of them.
-unset NIX_CFLAGS_COMPILE
+# The dev shell's Nix toolchain flags inject hardening/libintl and push gcc's
+# COLLECT_GCC_OPTIONS past Linux's 128 KiB per-string limit; SITL needs none of them.
+unset NIX_CFLAGS_COMPILE NIX_CFLAGS_COMPILE_FOR_TARGET NIX_LDFLAGS NIX_LDFLAGS_FOR_TARGET NIX_HARDENING_ENABLE
 
 # Check if betaflight submodule is cloned (directory may exist as empty gitlink before update)
 if [ ! -f "$BETAFLIGHT_DIR/Makefile" ]; then
@@ -59,6 +59,8 @@ cd "$BETAFLIGHT_DIR"
 #     gated at the boundary now).
 #   - platform.h: RUN_LOOP_DELAY_US becomes overridable so it can be set to 0.
 # Asynchronous SITL (lockstep disabled) is unchanged.
+# sitl-lockstep-fast-udp.patch receives FDM packets directly on the main thread
+# in lockstep mode with SO_RCVTIMEO and connected PWM sockets (no spin-wait/udpThread hop).
 # sitl-uart-setup-race.patch sets TCP UARTs up under a lock, so the TCP thread's
 # dyad_update() cannot free a stream before it listens (a lost UART or crash at boot).
 for PATCH in "$SCRIPT_DIR"/patches/*.patch; do
@@ -87,8 +89,8 @@ fi
 # Helper function to run make with lockstep enabled and the proper platform flags
 run_make() {
     if [[ -n "$MACOS_OPTIMISATION_BASE" ]]; then
-        # Use EXTRA_FLAGS to add -Wno-error which disables treating warnings as errors
-        make "OPTIONS=$BETAFLIGHT_OPTIONS" \
+        # Use Apple clang directly so nix develop's gcc wrapper cannot break LTO or inject hardening.
+        make "CROSS_CC=/usr/bin/clang" "OPTIONS=$BETAFLIGHT_OPTIONS" \
             "OPTIMISATION_BASE=$MACOS_OPTIMISATION_BASE" "EXTRA_FLAGS=-Wno-error" "$@"
     else
         make "OPTIONS=$BETAFLIGHT_OPTIONS" "$@"
@@ -191,7 +193,7 @@ STUBS_EOF
             # Compile stubs outside the SITL object tree so they are not mixed into TARGET_OBJS
             echo "Compiling SITL stubs for macOS..."
             mkdir -p "$(dirname "$STUBS_O")"
-            gcc -c -O2 -I"$BETAFLIGHT_DIR/src/main" \
+            /usr/bin/clang -c -O2 -I"$BETAFLIGHT_DIR/src/main" \
                 -I"$BETAFLIGHT_DIR/src/platform/SIMULATOR/include" \
                 -I"$BETAFLIGHT_DIR/src/platform/SIMULATOR/target/SITL" \
                 -o "$STUBS_O" "$STUBS_C"
@@ -212,7 +214,7 @@ STUBS_EOF
             # Use system clang for linking to avoid Nix toolchain compatibility issues
             # -Wl,-no_compact_unwind suppresses "could not create compact unwind" warnings
             # which occur because Betaflight's firmware code doesn't use standard stack frames
-            /usr/bin/clang -o "$BETAFLIGHT_DIR/obj/main/betaflight_SITL.elf" \
+            /usr/bin/clang -flto=auto -o "$BETAFLIGHT_DIR/obj/main/betaflight_SITL.elf" \
                 $OBJS \
                 "$STUBS_O" \
                 -lm -lpthread \

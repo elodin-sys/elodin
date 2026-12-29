@@ -30,7 +30,6 @@ ControlCommands = ty.Annotated[
         metadata={
             "element_names": "elevator,aileron,rudder,throttle",
             "priority": 71,
-            "external_control": "true",
         },
     ),
 ]

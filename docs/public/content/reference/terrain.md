@@ -29,7 +29,7 @@ remain available.
 
 | Mode | `terrain` | Display |
 | --- | --- | --- |
-| Legacy | `None` | The existing GLB or world mesh defined in your schematic. |
+| Legacy | `None` | The existing GLB defined in your schematic. |
 | Aerial | `el.Terrain.aerial()` | Streamed terrain with aerial images. |
 | Photo 3D | `el.Terrain()` | Streamed photogrammetry, including buildings where covered. |
 | Prepared assets | `el.Terrain.from_asset("terrain/Falcon9/tileset.json")` | Scenery served with the DB, in native and WASM editors. |
@@ -132,9 +132,10 @@ tag to the DB's HTTP base URL. Terrain assets come from the DB automatically;
 missing Photo 3D tiles stream as needed. Add `?offline=1` to disable
 terrain-provider requests while retaining access to the DB and its assets.
 
-Particles and atmosphere require WebGPU. See the
-[browser editor README](https://github.com/elodin-sys/elodin/tree/main/apps/elodin-web)
-for deployment and database URL configuration.
+Particles and atmosphere require WebGPU. On Linux, Chrome, Brave, and Firefox
+each need a browser setting before the status bar will show `WebGPU`. See
+[Particles on Linux](https://github.com/elodin-sys/elodin/tree/main/apps/elodin-web#particles-on-linux)
+in the browser editor README.
 
 ## Startup and outages
 

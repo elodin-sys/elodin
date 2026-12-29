@@ -26,7 +26,6 @@ Object3D = _native.Object3D
 Line3d = _native.Line3d
 PointTrails = _native.PointTrails
 VectorArrow = _native.VectorArrow
-WorldMesh = _native.WorldMesh
 Window = _native.Window
 Mesh = _native.Mesh
 Joint = _native.Joint
@@ -44,6 +43,9 @@ VisibilityRange = _native.VisibilityRange
 Thruster = _native.Thruster
 ThrusterLight = _native.ThrusterLight
 ThrusterThermal = _native.ThrusterThermal
+VideoOverlay = _native.VideoOverlay
+TelemetryField = _native.TelemetryField
+TelemetrySection = _native.TelemetrySection
 
 schematic = _native.schematic
 from_kdl = _native.from_kdl
@@ -81,8 +83,13 @@ inspector = _native.inspector
 hierarchy = _native.hierarchy
 schematic_tree = _native.schematic_tree
 data_overview = _native.data_overview
+overlay_marker = _native.overlay_marker
+overlay_ellipse = _native.overlay_ellipse
 video_stream = _native.video_stream
 sensor_view = video_stream
+telemetry_field = _native.telemetry_field
+telemetry_section = _native.telemetry_section
+telemetry_panel = _native.telemetry_panel
 log_stream = _native.log_stream
 action_pane = _native.action_pane
 query_table = _native.query_table
@@ -103,7 +110,6 @@ object_3d = _native.object_3d
 line_3d = _native.line_3d
 point_trails = _native.point_trails
 vector_arrow = _native.vector_arrow
-world_mesh = _native.world_mesh
 window = _native.window
 
 __all__ = [
@@ -117,7 +123,6 @@ __all__ = [
     "Line3d",
     "PointTrails",
     "VectorArrow",
-    "WorldMesh",
     "Window",
     "Mesh",
     "Joint",
@@ -135,6 +140,9 @@ __all__ = [
     "Thruster",
     "ThrusterLight",
     "ThrusterThermal",
+    "VideoOverlay",
+    "TelemetryField",
+    "TelemetrySection",
     "Expr",
     "ExprError",
     "ComponentHandle",
@@ -178,8 +186,13 @@ __all__ = [
     "hierarchy",
     "schematic_tree",
     "data_overview",
+    "overlay_marker",
+    "overlay_ellipse",
     "video_stream",
     "sensor_view",
+    "telemetry_field",
+    "telemetry_section",
+    "telemetry_panel",
     "log_stream",
     "action_pane",
     "query_table",
@@ -200,6 +213,5 @@ __all__ = [
     "line_3d",
     "point_trails",
     "vector_arrow",
-    "world_mesh",
     "window",
 ]

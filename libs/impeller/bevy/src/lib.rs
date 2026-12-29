@@ -6,7 +6,7 @@ use bevy::{
     },
     prelude::{Command, In, InRef, IntoSystem, Message, Mut, Single, System, With},
 };
-use bevy::{ecs::system::SystemParam, prelude::World};
+use bevy::{ecs::system::SystemParam, platform::hash::FixedHasher, prelude::World};
 use bevy::{
     ecs::system::SystemState,
     prelude::{
@@ -34,6 +34,7 @@ use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     convert::Infallible,
+    hash::BuildHasher,
     marker::PhantomData,
     ops::Bound,
     time::Duration,
@@ -176,13 +177,69 @@ impl TelemetryCache {
         }
     }
 
-    /// A live sample: only one older than the series' newest changes the revision.
+    /// Insert a batch of historical samples for one component, recording a single
+    /// revision entry at the oldest newly-inserted timestamp so large pages do not
+    /// overflow the revision log. Stops on the first `Err` after recording any
+    /// samples already inserted.
+    pub fn try_insert_batch<E>(
+        &mut self,
+        component_id: ComponentId,
+        samples: impl IntoIterator<Item = Result<(Timestamp, ComponentValue), E>>,
+    ) -> Result<usize, E> {
+        let mut oldest_inserted: Option<Timestamp> = None;
+        let mut inserted = 0usize;
+        let mut error = None;
+        for sample in samples {
+            match sample {
+                Ok((ts, value)) => {
+                    if self.insert_value(component_id, ts, value) {
+                        oldest_inserted = Some(oldest_inserted.map_or(ts, |prev| prev.min(ts)));
+                        inserted += 1;
+                    }
+                }
+                Err(err) => {
+                    error = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(oldest) = oldest_inserted {
+            self.bump_revision(component_id, oldest);
+        }
+        match error {
+            Some(err) => Err(err),
+            None => Ok(inserted),
+        }
+    }
+
+    /// Insert a batch of historical samples for one component with a single
+    /// revision entry at the oldest newly-inserted timestamp.
+    pub fn insert_batch(
+        &mut self,
+        component_id: ComponentId,
+        samples: impl IntoIterator<Item = (Timestamp, ComponentValue)>,
+    ) -> usize {
+        let Ok(inserted) =
+            self.try_insert_batch::<Infallible>(component_id, samples.into_iter().map(Ok));
+        inserted
+    }
+
+    /// A live sample: only one at or behind the series' newest changes the revision.
+    /// At the newest it replaces: a first tick shares the initial state's timestamp.
     pub fn insert_live(&mut self, component_id: ComponentId, ts: Timestamp, value: ComponentValue) {
-        let behind_tip = self
+        let newest = self
             .components
-            .get(&component_id)
-            .and_then(|series| series.last_key_value())
-            .is_some_and(|(&newest, _)| ts < newest);
+            .get_mut(&component_id)
+            .and_then(|series| series.last_entry());
+        let behind_tip = newest.as_ref().is_some_and(|newest| ts < *newest.key());
+        if let Some(mut newest) = newest.filter(|newest| ts == *newest.key()) {
+            if newest.get().as_bytes() != value.as_bytes() {
+                newest.insert(value);
+                self.generation = self.generation.wrapping_add(1);
+                self.bump_revision(component_id, ts);
+            }
+            return;
+        }
         if self.insert_value(component_id, ts, value) {
             // Live delivery is latest-only and can skip intermediate samples;
             // revoke recorded adjacency across the interval around a new live insert.
@@ -226,9 +283,10 @@ impl TelemetryCache {
             return false;
         }
         let series = self.components.entry(component_id).or_default();
-        // Keep the first value seen for a timestamp. In mixed backfill+live
-        // streaming, the same timestamp can be replayed; replacing it can make
-        // rendered poses jump between two states for the same tick.
+        // Keep the first value seen for a timestamp, except a live rewrite of the
+        // newest. In mixed backfill+live streaming, the same timestamp can be
+        // replayed; replacing it can make rendered poses jump between two states
+        // for the same tick.
         let inserted = if let std::collections::btree_map::Entry::Vacant(entry) = series.entry(ts) {
             entry.insert(value);
             self.resident_bytes = self.resident_bytes.saturating_add(bytes);
@@ -476,6 +534,23 @@ impl TelemetryCache {
             .insert(block, Timestamp(confirmed_through));
         let to = self.accounting_block(id, time);
         self.relocate_block_bytes(id, from, to, sample_bytes);
+    }
+
+    /// Drops the one-second blocks before the one holding each series' sample at `ts`.
+    /// That sample can be old: a component that stops changing has no newer one.
+    pub fn drop_before(&mut self, ts: Timestamp) {
+        let mut stale = Vec::new();
+        for (&id, series) in &self.components {
+            let Some((held, _)) = series.range(..=ts).next_back() else {
+                continue;
+            };
+            if let Some(blocks) = self.block_bytes.get(&id) {
+                stale.extend(blocks.range(..block_start(held.0)).map(|(&b, _)| (id, b)));
+            }
+        }
+        for (id, block) in stale {
+            self.drop_block(id, block);
+        }
     }
 
     pub fn drop_block(&mut self, id: ComponentId, start: i64) {
@@ -1050,14 +1125,25 @@ pub fn prev_subscribed_sample(
 
 /// Single vtable pass for incoming tables: append allowlisted samples to the
 /// pending cache buffer and run [`WorldSink`] entity/path setup in the same traversal.
+/// Each cached component's newest sample, queued or stored: the live stream
+/// resends it with every table until the component updates.
+#[derive(Default)]
+struct LiveTips(HashMap<ComponentId, (Timestamp, u64)>);
+
+impl LiveTips {
+    /// Records the sample. False when it repeats the newest one.
+    fn advance(&mut self, id: ComponentId, ts: Timestamp, value: &[u8]) -> bool {
+        let tip = (ts, FixedHasher.hash_one(value));
+        self.0.insert(id, tip) != Some(tip)
+    }
+}
+
 struct TableCacheAndWorldSink<'a, 'w, 's> {
     pending_cache: &'a mut Vec<(ComponentId, Timestamp, ComponentValue)>,
     /// When `None`, treat as empty allowlist (cache nothing). When `Some`, only
     /// push samples whose id is in the set.
     allowlist: Option<&'a std::collections::HashSet<ComponentId>>,
-    /// Each cached component's newest sample, queued or stored: the live
-    /// stream resends it with every table until the component updates.
-    tips: &'a mut HashMap<ComponentId, Timestamp>,
+    tips: &'a mut LiveTips,
     world: &'a mut WorldSink<'w, 's>,
 }
 
@@ -1073,7 +1159,7 @@ impl Decomponentize for TableCacheAndWorldSink<'_, '_, '_> {
             let allowed = self
                 .allowlist
                 .is_some_and(|set| set.contains(&component_id));
-            if allowed && self.tips.insert(component_id, ts) != Some(ts) {
+            if allowed && self.tips.advance(component_id, ts, view.as_bytes()) {
                 let value = ComponentValue::from_view(view);
                 self.pending_cache.push((component_id, ts, value));
             }
@@ -1213,7 +1299,8 @@ pub fn backfill_cache(
         if dispatched >= available {
             break;
         }
-        if backfill.requested.contains(&component_id) {
+        if backfill.requested.contains(&component_id) || prefetch.has_window_in_flight(component_id)
+        {
             continue;
         }
         backfill.requested.insert(component_id);
@@ -1276,22 +1363,28 @@ fn send_backfill_page(commands: &mut Commands, component_id: ComponentId, start:
             let count = timestamps.len();
             let mut last_ts = start;
 
-            for (i, &timestamp) in timestamps.iter().enumerate() {
-                let offset = i * elem_size;
-                if offset + elem_size > data.len() {
-                    break;
-                }
-                let bytes = &data[offset..offset + elem_size];
-                if let Ok(view) = impeller::types::ComponentView::try_from_bytes_shape(
-                    bytes,
-                    schema.shape(),
-                    schema.prim_type(),
-                ) {
-                    let value = ComponentValue::from_view(view);
-                    cache.insert(component_id, timestamp, value);
-                    last_ts = timestamp;
-                }
-            }
+            cache.insert_batch(
+                component_id,
+                timestamps
+                    .iter()
+                    .enumerate()
+                    .take_while(|(i, _)| i * elem_size + elem_size <= data.len())
+                    .filter_map(|(i, &timestamp)| {
+                        if timestamps.get(i + 1) == Some(&timestamp) {
+                            return None;
+                        }
+                        let offset = i * elem_size;
+                        let bytes = &data[offset..offset + elem_size];
+                        let view = impeller::types::ComponentView::try_from_bytes_shape(
+                            bytes,
+                            schema.shape(),
+                            schema.prim_type(),
+                        )
+                        .ok()?;
+                        last_ts = timestamp;
+                        Some((timestamp, ComponentValue::from_view(view)))
+                    }),
+            );
 
             if count > 0 {
                 let (cover_start, cover_end) = backfill_page_coverage(page_start, last_ts);
@@ -1306,8 +1399,17 @@ fn send_backfill_page(commands: &mut Commands, component_id: ComponentId, start:
             }
 
             if count >= BACKFILL_CHUNK_SIZE {
-                // Continue from the beginning forward — usable incrementally.
-                send_backfill_page(&mut cmds, component_id, Timestamp(last_ts.0 + 1));
+                // Skip spans already covered by visible-window prefetch so late-connect
+                // does not re-fetch the same history twice.
+                let next_start = Timestamp(last_ts.0.saturating_add(1));
+                if let Some(gap_start) =
+                    cache.first_uncovered(&component_id, &(next_start..Timestamp(i64::MAX)))
+                {
+                    send_backfill_page(&mut cmds, component_id, gap_start);
+                } else {
+                    backfill.complete.insert(component_id);
+                    load_state.components_complete = backfill.complete.len();
+                }
             } else {
                 backfill.complete.insert(component_id);
                 load_state.components_complete = backfill.complete.len();
@@ -1565,14 +1667,14 @@ fn sink_inner(
     let allowlist = world
         .get_resource::<SeriesFetchPriority>()
         .map(|p| p.high.clone());
-    let mut tips: HashMap<ComponentId, Timestamp> =
-        match (&allowlist, world.get_resource::<TelemetryCache>()) {
-            (Some(allowlist), Some(cache)) => allowlist
-                .iter()
-                .filter_map(|id| Some((*id, *cache.series(id)?.last_key_value()?.0)))
-                .collect(),
-            _ => HashMap::new(),
-        };
+    let mut tips = LiveTips::default();
+    if let (Some(allowlist), Some(cache)) = (&allowlist, world.get_resource::<TelemetryCache>()) {
+        for id in allowlist {
+            if let Some((ts, value)) = cache.series(id).and_then(|s| s.last_key_value()) {
+                tips.advance(*id, *ts, value.as_bytes());
+            }
+        }
+    }
     loop {
         if !pending_cache_entries.is_empty()
             && let Some(mut cache) = world.get_resource_mut::<TelemetryCache>()
@@ -1663,7 +1765,7 @@ fn sink_inner(
         }
 
         if matches!(&pkt, OwnedPacket::Msg(m) if m.id == NewConnection::ID) {
-            tips.clear();
+            tips.0.clear();
             for handler in new_connection_handlers.0.iter() {
                 if let Err(err) = world.run_system_with(*handler, (&pkt, vtable_registry)) {
                     bevy::log::error!(?err, "new connection handler error");
@@ -1713,22 +1815,33 @@ fn sink_inner(
             }
             OwnedPacket::Msg(m) if m.id == DumpMetadataResp::ID => {
                 let metadata = m.parse::<DumpMetadataResp>()?;
-                for metadata in metadata.component_metadata.into_iter() {
-                    let path = ComponentPath::from_name(&metadata.name);
-                    ensure_component_path_hierarchy(
-                        &mut world_sink.entity_map,
-                        &mut world_sink.metadata_reg,
-                        &mut world_sink.commands,
-                        &path,
-                        world_sink.db_components_root.as_ref().map(|r| **r),
-                    );
-                    world_sink.path_reg.0.insert(metadata.component_id, path);
-                    world_sink
-                        .metadata_reg
-                        .insert(metadata.component_id, metadata);
+                for item in metadata.component_metadata.into_iter() {
+                    let id = item.component_id;
+                    let path = ComponentPath::from_name(&item.name);
+                    let path_changed = world_sink.path_reg.as_ref().0.get(&id) != Some(&path);
+                    let meta_changed = world_sink.metadata_reg.as_ref().get(&id) != Some(&item);
+                    // A reconnect clears the entities but keeps both registries.
+                    let entity_missing = !world_sink.entity_map.0.contains_key(&path.id);
+                    if path_changed || meta_changed || entity_missing {
+                        ensure_component_path_hierarchy(
+                            &mut world_sink.entity_map,
+                            &mut world_sink.metadata_reg,
+                            &mut world_sink.commands,
+                            &path,
+                            world_sink.db_components_root.as_ref().map(|r| **r),
+                        );
+                    }
+                    if path_changed {
+                        world_sink.path_reg.0.insert(id, path);
+                    }
+                    if meta_changed {
+                        world_sink.metadata_reg.insert(id, item);
+                    }
                 }
-                *world_sink.db_config = metadata.db_config.clone();
-                world_sink.commands.write_message(DbMessage::UpdateConfig);
+                if *world_sink.db_config.as_ref() != metadata.db_config {
+                    *world_sink.db_config = metadata.db_config.clone();
+                    world_sink.commands.write_message(DbMessage::UpdateConfig);
+                }
             }
             OwnedPacket::Msg(m) if m.id == LastUpdated::ID => {
                 let m = m.parse::<LastUpdated>()?;
@@ -1953,21 +2066,17 @@ pub struct MsgRequestIdHandlers(
 
 type MsgReplySystemId = SystemId<InRef<'static, OwnedPacket<PacketGrantR>>, bool>;
 
-#[derive(Resource, Default, Deref, DerefMut)]
-pub struct MsgRequestQueue(pub VecDeque<(LenPacket, MsgReplySystemId)>);
-
 /// Bounds memory when the DB stops answering; past them a request fails locally.
 const MAX_QUEUED_REQUESTS: usize = 1024;
 const MAX_QUEUED_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
-/// Main-connection requests waiting for a free request ID or outgoing channel room.
-#[derive(Resource, Default)]
-pub struct RequestQueue {
+#[derive(Default)]
+pub struct PendingRequestQueue {
     pending: VecDeque<(LenPacket, MsgReplySystemId)>,
     bytes: usize,
 }
 
-impl RequestQueue {
+impl PendingRequestQueue {
     /// Drops every queued request without calling its handler.
     pub fn cancel(&mut self, commands: &mut Commands) {
         for (_, handler) in self.pending.drain(..) {
@@ -1975,26 +2084,58 @@ impl RequestQueue {
         }
         self.bytes = 0;
     }
+
+    fn enqueue(&mut self, request: LenPacket, system_id: MsgReplySystemId) -> bool {
+        if self.pending.len() >= MAX_QUEUED_REQUESTS
+            || request.inner.len() > MAX_QUEUED_REQUEST_BYTES - self.bytes
+        {
+            return false;
+        }
+        self.bytes += request.inner.len();
+        self.pending.push_back((request, system_id));
+        true
+    }
+
+    fn take_stale_series(&mut self) -> VecDeque<(LenPacket, MsgReplySystemId)> {
+        let (stale, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|(request, _)| {
+                let id = [request.inner[5], request.inner[6]];
+                id == GetTimeSeries::ID || id == impeller_wkt::GetTimeSeriesPredecessor::ID
+            });
+        self.pending = kept;
+        self.bytes -= stale
+            .iter()
+            .map(|(request, _)| request.inner.len())
+            .sum::<usize>();
+        stale
+    }
+
+    fn take_all(&mut self) -> VecDeque<(LenPacket, MsgReplySystemId)> {
+        self.bytes = 0;
+        std::mem::take(&mut self.pending)
+    }
 }
+
+/// Msg-connection requests waiting for a free request ID or outgoing channel room.
+#[derive(Resource, Default, Deref, DerefMut)]
+pub struct MsgRequestQueue(pub PendingRequestQueue);
+
+/// Main-connection requests waiting for a free request ID or outgoing channel room.
+#[derive(Resource, Default, Deref, DerefMut)]
+pub struct RequestQueue(pub PendingRequestQueue);
 
 /// A seek makes queued series reads stale. They fail locally so their callers
 /// read the new position instead of waiting behind them; other queued
 /// requests, such as schema and metadata reads, keep their order.
 pub fn cancel_queued_series_requests(world: &mut World) {
-    let Some(mut queue) = world.get_resource_mut::<RequestQueue>() else {
-        return;
-    };
-    let (stale, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut queue.pending)
-        .into_iter()
-        .partition(|(request, _)| {
-            let id = [request.inner[5], request.inner[6]];
-            id == GetTimeSeries::ID || id == impeller_wkt::GetTimeSeriesPredecessor::ID
-        });
-    queue.pending = kept;
-    queue.bytes -= stale
-        .iter()
-        .map(|(request, _)| request.inner.len())
-        .sum::<usize>();
+    let mut stale = VecDeque::new();
+    if let Some(mut queue) = world.get_resource_mut::<RequestQueue>() {
+        stale.extend(queue.take_stale_series());
+    }
+    if let Some(mut queue) = world.get_resource_mut::<MsgRequestQueue>() {
+        stale.extend(queue.take_stale_series());
+    }
     if stale.is_empty() {
         return;
     }
@@ -2007,11 +2148,14 @@ pub fn cancel_queued_series_requests(world: &mut World) {
 }
 
 pub fn cancel_queued_requests(world: &mut World) {
-    let Some(mut queue) = world.get_resource_mut::<RequestQueue>() else {
-        return;
-    };
-    queue.bytes = 0;
-    for (_, handler) in std::mem::take(&mut queue.pending) {
+    let mut handlers = VecDeque::new();
+    if let Some(mut queue) = world.get_resource_mut::<RequestQueue>() {
+        handlers.extend(queue.take_all());
+    }
+    if let Some(mut queue) = world.get_resource_mut::<MsgRequestQueue>() {
+        handlers.extend(queue.take_all());
+    }
+    for (_, handler) in handlers {
         if let Err(err) = world.unregister_system(handler) {
             bevy::log::error!(?err, "failed to unregister queued request handler");
         }
@@ -2487,15 +2631,11 @@ where
 
         debug!("registered reply handler {system_id:?}");
         let mut queue = world.resource_mut::<RequestQueue>();
-        if queue.pending.len() >= MAX_QUEUED_REQUESTS
-            || self.request.inner.len() > MAX_QUEUED_REQUEST_BYTES - queue.bytes
-        {
+        if !queue.enqueue(self.request, system_id) {
             bevy::log::warn!("main request queue is full; failing the request");
             fail_request(world, system_id, "main request queue capacity exceeded");
             return;
         }
-        queue.bytes += self.request.inner.len();
-        queue.pending.push_back((self.request, system_id));
         flush_request_queue(world);
     }
 }
@@ -2503,16 +2643,21 @@ where
 /// Answers a request that was never sent with a local [`ErrorResponse`], so its
 /// caller takes the same path as for a refused request.
 fn fail_request(world: &mut World, handler: MsgReplySystemId, description: &str) {
-    use bbqueue::{ArcBBQueue, traits::storage::BoxedSlice};
-    use impeller_bbq::{PacketGrantW, RxExt};
+    use bbqueue::BBQueue;
+    use bbqueue::traits::bbqhdl::BbqHandle;
+    use bbqueue::traits::storage::BoxedSlice;
+    use impeller_bbq::{AsyncArcQueueInner, PacketGrantW, RxExt};
+    use std::sync::Arc;
 
     let error = (&ErrorResponse {
         description: description.into(),
     })
         .into_len_packet();
-    let queue = ArcBBQueue::new_with_storage(BoxedSlice::new(error.inner.len() + 64));
-    let tx = queue.framed_producer_with_header::<usize>();
-    let mut rx = queue.framed_consumer_with_header::<usize>();
+    let queue: AsyncArcQueueInner = Arc::new(BBQueue::new_with_storage(BoxedSlice::new(
+        error.inner.len() + 64,
+    )));
+    let tx = queue.framed_producer::<usize>();
+    let mut rx = queue.framed_consumer::<usize>();
     let grant = tx
         .grant(error.inner.len() + 8)
         .expect("local error packet fits");
@@ -2595,96 +2740,63 @@ where
         // TODO: This runs fairly often, and it registers a system each time. We
         // should look for a different way to do this.
         debug!("registered msg reply handler {system_id:?}");
-        let req_id = {
-            let handlers = world.resource::<MsgRequestIdHandlers>();
-            let occupied: std::collections::HashSet<RequestId> = handlers.keys().copied().collect();
-            let mut alloc = world.resource_mut::<MsgRequestIdAlloc>();
-            alloc.alloc_next_id_avoiding(&occupied)
-        };
-
-        let Some(req_id) = req_id else {
-            world
-                .resource_mut::<MsgRequestQueue>()
-                .push_back((self.request, system_id));
+        let mut queue = world.resource_mut::<MsgRequestQueue>();
+        if !queue.enqueue(self.request, system_id) {
+            bevy::log::warn!("msg request queue is full; failing the request");
+            fail_request(world, system_id, "msg request queue capacity exceeded");
             return;
-        };
-
-        if let Some(old) = world
-            .resource_mut::<MsgRequestIdHandlers>()
-            .insert(req_id, system_id)
-        {
-            bevy::log::warn!(req_id, "RequestId collision — overwriting existing handler");
-            if let Err(err) = world.unregister_system(old) {
-                bevy::log::error!(?err, "failed to unregister collided system");
-            }
         }
-
-        let request = self.request.with_request_id(req_id);
-        let sent = world
-            .get_resource_mut::<MsgPacketTx>()
-            .and_then(|msg_tx| msg_tx.0.try_send(Some(request)).ok())
-            .is_some();
-        if !sent {
-            let mut handlers = world
-                .get_resource_mut::<MsgRequestIdHandlers>()
-                .expect("missing MsgRequestIdHandlers");
-            handlers.remove(&req_id);
-            if let Err(err) = world.unregister_system(system_id) {
-                bevy::log::error!(?err, "failed to unregister msg reply handler");
-            }
-            bevy::log::error!(
-                "msg connection not available — cannot send request; ensure the editor/run process is connected to Elodin DB so sensor camera and msg backfill work"
-            );
-        }
+        flush_msg_request_queue(world);
     }
 }
 
 pub fn flush_msg_request_queue(world: &mut World) {
-    while let Some((request, system_id)) = world
-        .get_resource_mut::<MsgRequestQueue>()
-        .and_then(|mut q| q.pop_front())
-    {
-        let req_id = {
-            let handlers = world.resource::<MsgRequestIdHandlers>();
-            let occupied: std::collections::HashSet<RequestId> = handlers.keys().copied().collect();
-            let mut alloc = world.resource_mut::<MsgRequestIdAlloc>();
-            alloc.alloc_next_id_avoiding(&occupied)
-        };
-
-        let Some(req_id) = req_id else {
-            world
-                .resource_mut::<MsgRequestQueue>()
-                .push_front((request, system_id));
+    loop {
+        if world.resource::<MsgRequestQueue>().pending.is_empty() {
             break;
+        }
+        let req_id = {
+            let occupied = world
+                .resource::<MsgRequestIdHandlers>()
+                .keys()
+                .copied()
+                .collect();
+            world
+                .resource_mut::<MsgRequestIdAlloc>()
+                .alloc_next_id_avoiding(&occupied)
         };
-
-        if let Some(old) = world
-            .resource_mut::<MsgRequestIdHandlers>()
-            .insert(req_id, system_id)
-        {
-            bevy::log::warn!(req_id, "RequestId collision — overwriting existing handler");
-            if let Err(err) = world.unregister_system(old) {
-                bevy::log::error!(?err, "failed to unregister collided system");
-            }
-        }
-
-        let request = request.with_request_id(req_id);
+        let Some(req_id) = req_id else { break };
+        let (request, handler) = world
+            .resource_mut::<MsgRequestQueue>()
+            .pending
+            .pop_front()
+            .expect("nonempty queue");
+        let bytes = request.inner.len();
+        let packet = request.with_request_id(req_id);
         let sent = world
-            .get_resource_mut::<MsgPacketTx>()
-            .and_then(|msg_tx| msg_tx.0.try_send(Some(request)).ok())
-            .is_some();
-        if !sent {
-            let mut handlers = world
-                .get_resource_mut::<MsgRequestIdHandlers>()
-                .expect("missing MsgRequestIdHandlers");
-            handlers.remove(&req_id);
-            if let Err(err) = world.unregister_system(system_id) {
-                bevy::log::error!(?err, "failed to unregister msg reply handler");
+            .get_resource::<MsgPacketTx>()
+            .map(|tx| tx.0.try_send(Some(packet)));
+        match sent {
+            Some(Ok(())) => {
+                world
+                    .resource_mut::<MsgRequestIdHandlers>()
+                    .insert(req_id, handler);
             }
-            bevy::log::error!(
-                "msg connection not available — cannot send request; ensure the editor/run process is connected to Elodin DB so sensor camera and msg backfill work"
-            );
+            Some(Err(err)) if err.is_full() => {
+                let mut packet = err.into_inner().expect("queued request");
+                packet.inner[7] = 0;
+                world
+                    .resource_mut::<MsgRequestQueue>()
+                    .pending
+                    .push_front((packet, handler));
+                break;
+            }
+            _ => {
+                bevy::log::warn!("msg connection is unavailable; failing a queued request");
+                fail_request(world, handler, "msg connection is unavailable");
+            }
         }
+        world.resource_mut::<MsgRequestQueue>().bytes -= bytes;
     }
 }
 
@@ -3266,6 +3378,26 @@ mod series_store_allowlist_tests {
     }
 
     #[test]
+    fn drop_before_keeps_the_held_sample_of_every_series() {
+        let moving = ComponentId(1);
+        let still = ComponentId(2);
+        let mut cache = TelemetryCache::default();
+        sample(&mut cache, still, 0);
+        for second in 0..5 {
+            sample(&mut cache, moving, second * 1_000_000);
+        }
+
+        cache.drop_before(Timestamp(3_500_000));
+
+        let times = |id| -> Vec<i64> {
+            let series = cache.series(&id).expect("series kept");
+            series.keys().map(|ts| ts.0).collect()
+        };
+        assert_eq!(times(moving), [3_000_000, 4_000_000]);
+        assert_eq!(times(still), [0]);
+    }
+
+    #[test]
     fn sample_neighbours_need_coverage_to_vouch_for_the_gap() {
         let id = ComponentId(7);
         let mut cache = TelemetryCache::default();
@@ -3432,6 +3564,122 @@ mod series_store_allowlist_tests {
         cache.remove_series(&id);
         assert!(!cache.has_series(&id));
         assert!(!cache.is_covered(&id, &(Timestamp(1)..Timestamp(2))));
+    }
+
+    #[test]
+    fn a_live_rewrite_of_the_newest_sample_wins() {
+        use nox::ArrayBuf;
+        let id = ComponentId(7);
+        let value = |v: f64| ComponentValue::F64(nox::array![v].to_dyn());
+        let at = |cache: &TelemetryCache, ts: i64| match cache.get_at_or_before(&id, Timestamp(ts))
+        {
+            Some(ComponentValue::F64(array)) => array.buf.as_buf()[0],
+            other => panic!("{other:?}"),
+        };
+        let mut cache = TelemetryCache::default();
+        // Initial state, then the first tick at the same timestamp, then nothing.
+        cache.insert_live(id, Timestamp(0), value(0.0));
+        let seen = cache.revision(&id);
+        cache.insert_live(id, Timestamp(0), value(1.0));
+        assert_eq!(at(&cache, 500), 1.0);
+        assert_eq!(cache.changed_since(&id, seen), Some(Timestamp(0)));
+
+        // The stream resends the newest sample with every table.
+        let (seen, generation) = (cache.revision(&id), cache.generation());
+        cache.insert_live(id, Timestamp(0), value(1.0));
+        cache.insert_live(id, Timestamp(0), value(f64::NAN));
+        let (nan, nan_generation) = (cache.revision(&id), cache.generation());
+        cache.insert_live(id, Timestamp(0), value(f64::NAN));
+        assert_eq!(
+            (cache.revision(&id), cache.generation()),
+            (nan, nan_generation)
+        );
+        assert_ne!((nan, nan_generation), (seen, generation));
+
+        // Backfill still never replaces, and neither does live behind the tip.
+        cache.insert(id, Timestamp(0), value(5.0));
+        assert!(at(&cache, 0).is_nan());
+        cache.insert_live(id, Timestamp(100), value(2.0));
+        cache.insert_live(id, Timestamp(0), value(6.0));
+        assert!(at(&cache, 0).is_nan());
+        assert_eq!(at(&cache, 100), 2.0);
+    }
+
+    #[test]
+    fn live_tips_pass_new_values_but_not_resends() {
+        let id = ComponentId(7);
+        let mut tips = LiveTips::default();
+        assert!(tips.advance(id, Timestamp(0), &[0]));
+        assert!(!tips.advance(id, Timestamp(0), &[0]), "resend");
+        assert!(tips.advance(id, Timestamp(0), &[1]), "same time, new value");
+        assert!(!tips.advance(id, Timestamp(0), &[1]), "resend");
+        assert!(tips.advance(id, Timestamp(5), &[1]), "new time");
+    }
+
+    #[test]
+    fn insert_batch_records_single_revision_at_oldest_new_sample() {
+        let id = ComponentId(77);
+        let value = |v: f64| ComponentValue::F64(nox::array![v].to_dyn());
+        let mut cache = TelemetryCache::default();
+
+        // Seed initial samples including a couple at the start of the upcoming page.
+        cache.insert(id, Timestamp(100), value(1.0));
+        cache.insert(id, Timestamp(101), value(2.0));
+        let seen = cache.revision(&id);
+
+        // Large batch exceeding SERIES_REVISION_LOG_LEN (256) with leading duplicates.
+        let total = SERIES_REVISION_LOG_LEN * 4;
+        let inserted = cache.insert_batch(
+            id,
+            (100..(100 + total as i64)).map(|t| (Timestamp(t), value(t as f64))),
+        );
+        assert_eq!(inserted, total - 2);
+        // Single revision bump at the oldest *newly inserted* timestamp (102, not 100 or i64::MIN).
+        assert_eq!(cache.changed_since(&id, seen), Some(Timestamp(102)));
+
+        // Re-inserting an all-duplicate batch must leave revision unchanged.
+        let after = cache.revision(&id);
+        let dup_inserted = cache.insert_batch(
+            id,
+            (100..(100 + total as i64)).map(|t| (Timestamp(t), value(t as f64))),
+        );
+        assert_eq!(dup_inserted, 0);
+        assert_eq!(cache.revision(&id), after);
+        assert_eq!(cache.changed_since(&id, after), None);
+
+        // Out-of-order batch records the minimum newly-inserted timestamp.
+        let before_ooo = cache.revision(&id);
+        let ooo_inserted = cache.insert_batch(
+            id,
+            [
+                (Timestamp(5000), value(5.0)),
+                (Timestamp(50), value(0.5)),
+                (Timestamp(2000), value(2.0)),
+            ],
+        );
+        assert_eq!(ooo_inserted, 3);
+        assert_eq!(cache.changed_since(&id, before_ooo), Some(Timestamp(50)));
+    }
+
+    #[test]
+    fn try_insert_batch_bumps_revision_for_partial_inserts_before_error() {
+        let id = ComponentId(78);
+        let value = |v: f64| ComponentValue::F64(nox::array![v].to_dyn());
+        let mut cache = TelemetryCache::default();
+        let seen = cache.revision(&id);
+
+        let res: Result<usize, &str> = cache.try_insert_batch(
+            id,
+            [
+                Ok((Timestamp(20), value(2.0))),
+                Ok((Timestamp(10), value(1.0))),
+                Err("bad sample"),
+                Ok((Timestamp(5), value(0.5))),
+            ],
+        );
+        assert_eq!(res, Err("bad sample"));
+        assert_eq!(cache.changed_since(&id, seen), Some(Timestamp(10)));
+        assert!(cache.get_at_or_before(&id, Timestamp(5)).is_none());
     }
 
     #[test]
@@ -3764,8 +4012,13 @@ mod request_queue_tests {
     fn request_queue_failure_rearms_real_anchor_prefetch() {
         use bevy::ecs::system::RunSystemOnce;
 
-        let (mut world, rx) = world(1);
-        drop(rx);
+        let (mut world, _rx) = world(1);
+        let (msg_tx, msg_rx) = thingbuf::mpsc::channel(1);
+        drop(msg_rx);
+        world.insert_resource(MsgPacketTx(msg_tx));
+        world.init_resource::<MsgRequestQueue>();
+        world.init_resource::<MsgRequestIdHandlers>();
+        world.init_resource::<MsgRequestIdAlloc>();
         world.init_resource::<TelemetryCache>();
         world.init_resource::<ComponentSchemaRegistry>();
         world.init_resource::<SeriesFetchPriority>();
@@ -3794,8 +4047,53 @@ mod request_queue_tests {
             world.resource::<VisiblePrefetchState>().requests.get(&key),
             Some(PrefetchRequestState::RetryAt(_))
         ));
-        assert!(world.resource::<RequestIdHandlers>().is_empty());
-        assert!(world.resource::<RequestQueue>().pending.is_empty());
+        assert!(world.resource::<MsgRequestIdHandlers>().is_empty());
+        assert!(world.resource::<MsgRequestQueue>().pending.is_empty());
+    }
+
+    #[test]
+    fn msg_request_queue_seek_cancels_series_reads_and_keeps_other_requests() {
+        let (mut world, _rx) = world(4096);
+        let (msg_tx, _msg_rx) = thingbuf::mpsc::channel(4096);
+        world.insert_resource(MsgPacketTx(msg_tx));
+        world.init_resource::<MsgRequestQueue>();
+        world.init_resource::<MsgRequestIdHandlers>();
+        world.init_resource::<MsgRequestIdAlloc>();
+
+        let submit_msg = |world: &mut World, request: LenPacket, tag: usize| {
+            MsgReplyHandlerCommand {
+                request,
+                system: IntoSystem::into_system(
+                    move |pkt: InRef<OwnedPacket<PacketGrantR>>, mut replies: ResMut<Replies>| {
+                        replies.0.push((
+                            tag,
+                            matches!(&*pkt, OwnedPacket::Msg(m) if m.id == ErrorResponse::ID),
+                        ));
+                        true
+                    },
+                ),
+            }
+            .apply(world);
+        };
+
+        for tag in 0..255 {
+            submit_msg(&mut world, schema(), tag);
+        }
+        let series = (&GetTimeSeries {
+            id: [0, 0],
+            range: Timestamp(0)..Timestamp(10),
+            component_id: ComponentId(1),
+            limit: Some(16),
+        })
+            .into_len_packet();
+        submit_msg(&mut world, series, 255);
+        submit_msg(&mut world, schema(), 256);
+
+        cancel_queued_series_requests(&mut world);
+        world.flush();
+
+        assert_eq!(world.resource::<MsgRequestQueue>().pending.len(), 1);
+        assert_eq!(world.resource::<Replies>().0, vec![(255, true)]);
     }
 
     #[test]

@@ -271,11 +271,9 @@ python3 examples/many-agents/benchmark.py --sizes 2 --modes runtime,local,lockst
             nix_step(
                 label=":python: elodin-db gRPC full API",
                 flake=".#run",
-                pre_command=".buildkite/nix-develop-profile.sh -- bash -c 'cargo build --release -p rc-jet-controller'",
+                pre_command=".buildkite/nix-develop-profile.sh -- bash examples/rc-jet/sitl/build.sh",
                 command="scripts/ci/db_grpc_full_api_demo.sh",
-                env={
-                    "ELODIN_RC_JET_CONTROLLER_BIN": "target/release/rc-jet-controller",
-                },
+                env={"RC_JET_RUNTIME": "target/rc-jet-flight/sitl"},
             ),
         ],
     ),

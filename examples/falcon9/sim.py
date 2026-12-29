@@ -1163,11 +1163,12 @@ def imu_model(
     aero_w: AeroWrench,
     fin_w: FinWrench,
     rcs_w: RcsWrench,
+    leg_w: LegWrench,
 ) -> tuple[sn.SensorTick, sn.ImuAccel, sn.ImuGyro]:
     """Specific force = summed non-gravitational body force / mass; gyro
     measures the inertial rate (frame rate + Earth rate) — WHITEPAPER 12.1."""
     count = tick[0] + 1.0
-    f_body = (engine[:3] + aero_w[:3] + fin_w[:3] + rcs_w[:3]) / inertia.mass()
+    f_body = (engine[:3] + aero_w[:3] + fin_w[:3] + rcs_w[:3] + leg_w[:3]) / inertia.mass()
     q_inv = pos.angular().inverse()
     gyro = q_inv @ (vel.angular() + sn.OMEGA_E_VEC)
     accel_meas = f_body + sn._noise(count, 1, (3,), sn.IMU_ACCEL_SIGMA)

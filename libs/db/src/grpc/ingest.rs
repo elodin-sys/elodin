@@ -1211,6 +1211,8 @@ mod tests {
         tonic::transport::Server::builder()
             .add_service(
                 IngestServiceServer::new(IngestServiceImpl::new(db))
+                    .accept_compressed(tonic::codec::CompressionEncoding::Zstd)
+                    .send_compressed(tonic::codec::CompressionEncoding::Zstd)
                     .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE),
             )
             .serve(addr)
@@ -2897,5 +2899,28 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ack(&next_response(&mut responses).await), Some(2));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transport_zstd_typed_round_trip() {
+        let (_harness, client) = TransportHarness::start().await;
+        let mut client = client
+            .send_compressed(tonic::codec::CompressionEncoding::Zstd)
+            .accept_compressed(tonic::codec::CompressionEncoding::Zstd);
+        let mut req = open("zstd-client", b"zstd-inst", typed_schema());
+        req.ack_policy = Some(v1::AckPolicy {
+            max_unacked_rows: 1,
+            max_ack_delay_ms: 10_000,
+        });
+        let (tx, mut responses, accept) = open_transport_session(&mut client, req).await;
+        let handle = accept.message_handles["TypedMessage"];
+        tx.send(batch_request(
+            1,
+            vec![typed_row(handle, 5_000_000, [true, false])],
+        ))
+        .await
+        .unwrap();
+        assert_eq!(ack(&next_response(&mut responses).await), Some(1));
+        drop(tx);
     }
 }

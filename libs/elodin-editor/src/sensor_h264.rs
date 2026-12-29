@@ -366,11 +366,27 @@ impl HardwareEncoder {
 }
 
 fn is_non_vcl_only(data: &[u8]) -> bool {
-    let nals = annex_b_nals(data);
-    !nals.is_empty()
-        && nals
-            .iter()
-            .all(|(_, _, nal_type)| !matches!(*nal_type, 1..=5))
+    let mut saw_nal = false;
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        let start_code_len = if data.get(i..i + 4) == Some(&[0, 0, 0, 1]) {
+            4
+        } else if data.get(i..i + 3) == Some(&[0, 0, 1]) {
+            3
+        } else {
+            i += 1;
+            continue;
+        };
+        let payload_start = i + start_code_len;
+        if let Some(&header) = data.get(payload_start) {
+            saw_nal = true;
+            if matches!(header & 0x1f, 1..=5) {
+                return false;
+            }
+        }
+        i = payload_start + 1;
+    }
+    saw_nal
 }
 
 fn take_ready_frames(
@@ -474,10 +490,15 @@ fn fill_rgba_frame(
         ));
     }
     let data = frame.data_mut(0);
-    for y in 0..height as usize {
-        let src = y * row_bytes;
-        let dst = y * stride;
-        data[dst..dst + row_bytes].copy_from_slice(&rgba[src..src + row_bytes]);
+    if stride == row_bytes {
+        let total = row_bytes * height as usize;
+        data[..total].copy_from_slice(&rgba[..total]);
+    } else {
+        for y in 0..height as usize {
+            let src = y * row_bytes;
+            let dst = y * stride;
+            data[dst..dst + row_bytes].copy_from_slice(&rgba[src..src + row_bytes]);
+        }
     }
     Ok(())
 }

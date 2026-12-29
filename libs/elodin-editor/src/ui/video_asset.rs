@@ -30,7 +30,6 @@ const FETCH_LOOKAHEAD_US: i64 = 1_000_000;
 /// when the editor frame itself took that long.
 const CONTINUOUS_SLACK_US: i64 = 250_000;
 /// Prefetch the opening GOP once the playhead is this close to the clip.
-#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
 const PREFETCH_BEFORE_START_US: i64 = 3_000_000;
 
 #[derive(Clone, Debug)]
@@ -254,6 +253,35 @@ impl VideoAsset {
         table.pts_us(index).map(Timestamp)
     }
 
+    /// Database timestamp of the frame-index row matching `media_ts` nearest `db_time`.
+    pub fn db_timestamp_for_media(
+        &self,
+        telemetry: &TelemetryCache,
+        media_ts: Timestamp,
+        db_time: Timestamp,
+    ) -> Option<Timestamp> {
+        let OpenState::Ready(table) = &self.open else {
+            return None;
+        };
+        let target_idx = table
+            .samples
+            .partition_point(|sample| sample.pts_us < media_ts.0);
+        if table.samples.get(target_idx).map(|s| s.pts_us) != Some(media_ts.0) {
+            return None;
+        }
+        let target = target_idx as i64;
+        let series = telemetry.series(&self.component_id)?;
+        series
+            .range(..=db_time)
+            .rev()
+            .find_map(|(&ts, val)| (index_of(val) == Some(target)).then_some(ts))
+            .or_else(|| {
+                series
+                    .range(db_time..)
+                    .find_map(|(&ts, val)| (index_of(val) == Some(target)).then_some(ts))
+            })
+    }
+
     /// Container duration of the sample displayed at `pts_us`.
     pub fn sample_duration_us(&self, pts_us: i64) -> Option<i64> {
         let OpenState::Ready(table) = &self.open else {
@@ -377,7 +405,19 @@ impl VideoAsset {
         #[cfg(not(target_family = "wasm"))]
         {
             let _ = (paused, speed);
-            self.media_timestamp(telemetry, db_time)
+            if let Some(media) = self.media_timestamp(telemetry, db_time) {
+                return Some(media);
+            }
+            let OpenState::Ready(table) = &self.open else {
+                return None;
+            };
+            let (&first_db, first_val) = telemetry.series(&self.component_id)?.first_key_value()?;
+            if first_db > db_time
+                && first_db.0.saturating_sub(db_time.0) <= PREFETCH_BEFORE_START_US
+            {
+                return table.pts_us(index_of(first_val)?).map(Timestamp);
+            }
+            None
         }
     }
 

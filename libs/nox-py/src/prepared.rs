@@ -13,7 +13,7 @@ use numpy::{PyArray1, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods
 use pyo3::exceptions::{PyAttributeError, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyBytes, PyDict};
-use stellarator::util::CancelToken;
+use s10::CancellationToken;
 
 use crate::World;
 use crate::entity::EntityId;
@@ -554,7 +554,7 @@ pub struct WorldStepContext {
     /// None in a replay.
     db: Option<Arc<DB>>,
     counters: Arc<CallbackCounters>,
-    recipe_cancel_token: Option<CancelToken>,
+    recipe_cancel_token: Option<CancellationToken>,
 }
 
 #[pymethods]
@@ -817,7 +817,7 @@ pub struct PythonPreCommit {
     /// None in a replay.
     pub db: Option<Arc<DB>>,
     pub counters: Arc<CallbackCounters>,
-    pub recipe_cancel_token: Option<CancelToken>,
+    pub recipe_cancel_token: Option<CancellationToken>,
 }
 
 impl PreCommit for PythonPreCommit {

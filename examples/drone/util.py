@@ -21,7 +21,8 @@ def motor_positions(angles: NDArray[np.float64], distance: float) -> NDArray[np.
 # from "Metrics for 3D Rotations: Comparison and Analysis"" by Du Q. Huynh
 # Also: https://math.stackexchange.com/a/90098
 def quat_dist(q1: el.Quaternion, q2: el.Quaternion) -> jax.Array:
-    return 2 * jnp.arccos(jnp.abs(jnp.dot(q1.vector(), q2.vector())))
+    dot = jnp.abs(jnp.dot(q1.vector(), q2.vector()))
+    return 2 * jnp.arccos(jnp.minimum(dot, 1.0))
 
 
 def quat_to_matrix(q: el.Quaternion) -> jax.Array:
@@ -39,8 +40,10 @@ def quat_to_euler(q: el.Quaternion) -> jax.Array:
     cosr_cosp = 1.0 - 2.0 * (q0**2 + q1**2)
     roll = jnp.arctan2(sinr_cosp, cosr_cosp)
     # pitch
-    sinp = jnp.sqrt(1.0 + 2.0 * (s * q1 - q0 * q2))
-    cosp = jnp.sqrt(1.0 - 2.0 * (s * q1 - q0 * q2))
+    # Roundoff at vertical pitch can put the sine just outside [-1, 1].
+    sin_pitch = jnp.clip(2.0 * (s * q1 - q0 * q2), -1.0, 1.0)
+    sinp = jnp.sqrt(1.0 + sin_pitch)
+    cosp = jnp.sqrt(1.0 - sin_pitch)
     pitch = 2 * jnp.arctan2(sinp, cosp) - jnp.pi / 2
     # yaw
     siny_cosp = 2.0 * (s * q2 + q0 * q1)
@@ -57,7 +60,9 @@ def quat_to_axis_angle(q: el.Quaternion) -> jax.Array:
     axis = jnp.array([q0, q1, q2])
     axis = jax.lax.cond(
         len < 1e-6,
-        lambda _: axis,
+        # The vector part is the axis times sin(half-angle). Choose the short
+        # rotation for both q and -q near the identity.
+        lambda _: jnp.where(s < 0.0, -2.0, 2.0) * axis,
         lambda _: (axis / len) * normalize_angle(2.0 * jnp.atan2(len, s)),
         operand=None,
     )

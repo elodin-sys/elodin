@@ -101,7 +101,7 @@ impl TimeSeries {
         self.index.set_extra(ts);
     }
 
-    fn timestamps(&self) -> &[Timestamp] {
+    pub(crate) fn timestamps(&self) -> &[Timestamp] {
         <[Timestamp]>::ref_from_bytes(self.index.get(..).expect("couldn't get full range"))
             .expect("mmep unaligned")
     }

@@ -62,16 +62,22 @@ pub(crate) fn component_value_to_position(value: &ComponentValue) -> Option<DVec
     (data.len() == 3).then(|| DVec3::new(data[0], data[1], data[2]))
 }
 
-/// Tile pane for either gauge: points at the entity carrying the gauge data
+pub const GEO_POSITION_DEFAULT_NAME: &str = "Position Gauge";
+pub const ORIENTATION_DEFAULT_NAME: &str = "Orientation Gauge";
+pub const HORIZON_DEFAULT_NAME: &str = "Horizon Gauge";
+
+/// Tile pane for a gauge: points at the entity carrying the gauge data
 /// and its [`EqlBinding`].
 #[derive(Clone)]
 pub struct GaugePane {
     pub entity: Entity,
-    pub name: PaneName,
+    /// Explicit title from KDL `name=` or tab rename; `None` tracks `EqlBinding::eql`.
+    pub name: Option<PaneName>,
 }
 
 impl GaugePane {
-    pub fn new(entity: Entity, name: PaneName) -> Self {
+    pub fn new(entity: Entity, name: Option<PaneName>) -> Self {
+        let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         Self { entity, name }
     }
 }
@@ -186,7 +192,7 @@ pub fn compile_gauge_exprs(
 }
 
 /// Walk an EQL AST and collect every referenced component id.
-fn collect_component_ids(expr: &eql::Expr, out: &mut Vec<ComponentId>) {
+pub(crate) fn collect_component_ids(expr: &eql::Expr, out: &mut Vec<ComponentId>) {
     match expr {
         eql::Expr::ComponentPart(part) => out.push(part.id),
         eql::Expr::Time(component) => out.push(component.id),
@@ -207,13 +213,17 @@ fn collect_component_ids(expr: &eql::Expr, out: &mut Vec<ComponentId>) {
     }
 }
 
-/// Panel title: the EQL text, or the pane name while the EQL is empty.
-fn gauge_title(eql: &str, name: &PaneName) -> String {
-    if eql.trim().is_empty() {
-        name.as_str().to_ascii_uppercase()
-    } else {
-        eql.to_ascii_uppercase()
-    }
+/// Panel title: explicit panel name when set, otherwise EQL (or default name while EQL is empty).
+pub(crate) fn gauge_title(eql: &str, name: Option<&str>, default_name: &str) -> String {
+    let raw = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let e = eql.trim();
+            (!e.is_empty()).then_some(e)
+        })
+        .unwrap_or(default_name);
+    raw.to_ascii_uppercase()
 }
 
 /// Uniform inner padding for both gauge panels, so sibling gauges line up.
@@ -348,6 +358,40 @@ mod tests {
         assert!(
             pos.length() < 1e-6,
             "ECEF of schematic origin must map to ~0 NED, got {pos:?}"
+        );
+    }
+
+    #[test]
+    fn gauge_title_prefers_explicit_name_over_eql() {
+        assert_eq!(
+            gauge_title(
+                "(vehicle_1.NAVEKFSTATE.QUAT_ECEF2BODY.X,vehicle_1.NAVEKFSTATE.POS_ECEF[0])",
+                Some("Horizon (ADI)"),
+                HORIZON_DEFAULT_NAME,
+            ),
+            "HORIZON (ADI)"
+        );
+        // An explicit name still wins even if it matches the default label.
+        assert_eq!(
+            gauge_title(
+                "rocket.world_pos",
+                Some(HORIZON_DEFAULT_NAME),
+                HORIZON_DEFAULT_NAME,
+            ),
+            "HORIZON GAUGE"
+        );
+        assert_eq!(
+            gauge_title("rocket.world_pos", None, HORIZON_DEFAULT_NAME),
+            "ROCKET.WORLD_POS"
+        );
+        assert_eq!(
+            gauge_title("target.world_pos", None, HORIZON_DEFAULT_NAME),
+            "TARGET.WORLD_POS"
+        );
+        assert_eq!(gauge_title("", None, HORIZON_DEFAULT_NAME), "HORIZON GAUGE");
+        assert_eq!(
+            gauge_title("rocket.world_pos", Some("  "), GEO_POSITION_DEFAULT_NAME),
+            "ROCKET.WORLD_POS"
         );
     }
 }

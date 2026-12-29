@@ -482,7 +482,7 @@ impl LineHandle {
     }
 }
 
-#[derive(Component, Deref, Debug, Clone, ExtractComponent)]
+#[derive(Component, Deref, Debug, Clone, PartialEq, ExtractComponent)]
 #[require(SyncToRenderWorld)]
 pub struct LineVisibleRange(pub Range<Timestamp>);
 
@@ -1256,12 +1256,15 @@ fn extract_lines(
                     (index_buffer, values_bind_group)
                 };
                 let content_gen = line.content_gen();
-                let range_key = (
-                    selected_span_micros,
-                    clip_range.start.0,
-                    clip_range.end.0,
-                    width.0 as i64,
-                );
+                let range_key = match &line {
+                    LineMut::Timeseries(_) => (
+                        selected_span_micros,
+                        clip_range.start.0,
+                        clip_range.end.0,
+                        width.0 as i64,
+                    ),
+                    LineMut::XY(_) => (0, 0, 0, width.0 as i64),
+                };
                 let prev_key = cached.and_then(|g| {
                     let (sa, sb) = g.last_index_range?;
                     let (ca, cb) = g.last_clip_range?;
@@ -1660,7 +1663,12 @@ fn extract_plot_lines_wasm(
                         gpu.clip_key,
                     ))
                 });
-                let gpu_line = if prev_key
+                let awaiting_earliest = matches!(line_handle, LineHandle::Timeseries(_))
+                    && earliest.0 == Timestamp(i64::MAX);
+                // Cached vertices use the previous origin. Draw nothing until the new one arrives.
+                let gpu_line = if awaiting_earliest {
+                    None
+                } else if prev_key
                     == Some((
                         range_key.0,
                         range_key.1,
@@ -1669,7 +1677,8 @@ fn extract_plot_lines_wasm(
                         content_gen,
                         zoh,
                         clip_key,
-                    )) {
+                    ))
+                {
                     cached.cloned()
                 } else {
                     let mut floats = plot_vertex_floats(

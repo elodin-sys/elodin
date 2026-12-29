@@ -420,7 +420,7 @@ bash .cursor/skills/qa-test-plan/elodin-editor/capture.sh sensor-camera /tmp/qa-
 #### - [ ] EDITOR-116 — geo-frames: coordinate / terrain
 
 - **Priority:** P2 | **Mode:** agent+visual | **Requires:** EDITOR-100
-- **Description:** ENU/NED/ECEF / geo framing and (when available) world_mesh terrain — §16.2 terrain & globes + §16.3 coordinate root.
+- **Description:** ENU/NED/ECEF / geo framing — §16.3 coordinate root.
 - **Expected duration:** < 2 min
 
 **Steps**

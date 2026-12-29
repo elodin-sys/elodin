@@ -44,16 +44,18 @@ use bevy_geo_frames::GeoContext;
 use bevy_geo_frames::GeoFramePlugin;
 use bevy_mat3_material::Mat3Material;
 use impeller::types::{ComponentId, LenPacket, PacketId, Timestamp, msg_id};
-use impeller_bevy::{CommandsExt, ConnectionAddr, MsgPacketTx, PacketTx};
+use impeller_bevy::{CommandsExt, ConnectionAddr, MsgPacketTx};
 use impeller_kdl::FromKdl;
 use impeller_wkt::{
-    CurrentTimestamp, DbConfig, DumpMetadata, GetTimeSeriesPredecessor, LastUpdated, MsgMetadata,
-    SchematicElem, SensorEffect, SensorPalette, SetMsgMetadata, opaque_bytes_msg_schema,
+    CurrentTimestamp, DbConfig, GetTimeSeriesPredecessor, LastUpdated, MsgMetadata, SchematicElem,
+    SensorEffect, SensorPalette, SetMsgMetadata, opaque_bytes_msg_schema,
 };
 
 const SENSOR_CAMERA_CONFIG_WARMUP_CYCLES: usize = 600;
 const SENSOR_CAMERA_PRIME_CYCLES: usize = 60;
-const MAX_CADENCE_DEBT_TICKS: i64 = 30;
+// Bound debt replay below the 63 ms sensor-camera latency budget so brief GPU jitter
+// catches up without dropping frames, while larger stalls jump straight back to live.
+const MAX_CADENCE_DEBT_TICKS: i64 = 3;
 const GATE_STALL_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A headless Bevy app dedicated to sensor camera rendering.
@@ -119,7 +121,8 @@ impl Plugin for HeadlessEditorPlugin {
                     // doesn't exist without `InputPlugin`.
                     .disable::<bevy::dev_tools::render_debug::RenderDebugOverlayPlugin>()
                     .set(AssetPlugin {
-                        watch_for_changes_override: Some(true),
+                        // Headless renders never hot-reload assets; watching large ELODIN_ASSETS trees can exhaust inotify.
+                        watch_for_changes_override: Some(false),
                         unapproved_path_mode: UnapprovedPathMode::Allow,
                         ..default()
                     }),
@@ -129,7 +132,6 @@ impl Plugin for HeadlessEditorPlugin {
             .add_plugins(bevy::dev_tools::infinite_grid::InfiniteGridPlugin)
             .add_plugins(bevy::pbr::wireframe::WireframePlugin::default())
             .add_plugins(bevy_mat3_material::Mat3MaterialPlugin)
-            .add_plugins(crate::plugins::world_mesh::EditorWorldMeshPlugin)
             .add_plugins(crate::rim_glow_material::RimGlowMaterialPlugin);
         app.add_plugins(crate::plugins::cesium::CesiumPlugin);
         app.add_plugins(crate::object_3d::Object3DAnimationPlugin);
@@ -159,6 +161,9 @@ impl Plugin for HeadlessEditorPlugin {
         .add_plugins(SensorCameraPlugin)
         .init_resource::<DiagnosticsStore>()
         .init_resource::<HeadlessMode>()
+        .insert_resource(bevy_cesium::CesiumMeshAssetUsages(
+            bevy::asset::RenderAssetUsages::RENDER_WORLD,
+        ))
         .add_systems(
             PreUpdate,
             (
@@ -197,7 +202,7 @@ impl Plugin for HeadlessEditorPlugin {
         .init_resource::<HeadlessSchematicSkybox>()
         .init_resource::<HeadlessSchematicLoad>()
         .init_resource::<HeadlessSkyboxRenderGate>()
-        .insert_resource(crate::stream_filter::StreamFilterRate::CameraMaxFps)
+        .insert_resource(crate::stream_filter::StreamFilterRate::FullResolution)
         .init_resource::<crate::skybox_db_assets::DbSkyboxAssetMirror>()
         .init_resource::<crate::skybox_db_assets::DbSkyboxSyncInFlight>()
         // Same SeriesStore subscription path as the interactive editor: empty
@@ -218,13 +223,16 @@ impl Plugin for HeadlessEditorPlugin {
             refresh_sensor_world_pos.after(impeller_bevy::backfill_cache),
         )
         .add_systems(Update, crate::update_eql_context)
-        .add_systems(Update, poll_headless_db_config)
         .add_systems(
             Update,
             crate::skybox_db_assets::sync_db_skybox_assets_from_config.before(sync_headless_skybox),
         )
         .add_systems(Update, sync_headless_skybox)
         .add_systems(Update, load_headless_scene)
+        .add_systems(
+            HeadlessIngest,
+            (impeller_bevy::sink, impeller_bevy::msg_sink),
+        )
         .set_runner(render_server_runner);
 
         app.add_systems(PreUpdate, crate::warn_missing_geo.before(PositionSync));
@@ -402,7 +410,6 @@ fn load_headless_scene(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut mat3_materials: ResMut<Assets<Mat3Material>>,
-    mut world_mesh_materials: ResMut<Assets<bevy_world_mesh::prelude::WorldMeshMaterial>>,
     asset_server: Res<AssetServer>,
     connection_addr: Option<Res<ConnectionAddr>>,
     mut geo_context: ResMut<GeoContext>,
@@ -523,56 +530,41 @@ fn load_headless_scene(
 
     let mut entities = Vec::new();
     for elem in &schematic.elems {
-        match elem {
-            SchematicElem::Object3d(obj) => {
-                if !obj.sensor_visible {
-                    continue;
-                }
-                let mut obj = obj.clone();
-                if obj.frame.is_none() {
-                    obj.frame = fallback_frame;
-                }
-                let expr = if obj.kernel.is_some() {
-                    eql.0.parse_str("0").unwrap_or(eql::Expr::FloatLiteral(0.0))
-                } else {
-                    let Ok(expr) = eql.0.parse_str(&obj.eql) else {
-                        tracing::warn!("Failed to parse EQL for object_3d: {}", obj.eql);
-                        continue;
-                    };
-                    expr
-                };
-                if let Ok(entity) = create_object_3d_entity(
-                    &mut commands,
-                    obj,
-                    expr,
-                    &eql.0,
-                    &mut materials,
-                    &mut meshes,
-                    &mut mat3_materials,
-                    &asset_server,
-                    &geo_context,
-                    connection_addr,
-                    // Headless render server is always DB-driven; no --kdl
-                    // local-iteration override.
-                    None,
-                ) {
-                    entities.push(entity);
-                }
-            }
-            SchematicElem::WorldMesh(world_mesh) => {
-                let mut world_mesh = world_mesh.clone();
-                if world_mesh.frame.is_none() {
-                    world_mesh.frame = fallback_frame;
-                }
-                entities.push(crate::plugins::world_mesh::spawn_world_mesh_terrain(
-                    &mut commands,
-                    &mut meshes,
-                    &mut materials,
-                    &mut world_mesh_materials,
-                    &world_mesh,
-                ));
-            }
-            _ => {}
+        let SchematicElem::Object3d(obj) = elem else {
+            continue;
+        };
+        if !obj.sensor_visible {
+            continue;
+        }
+        let mut obj = obj.clone();
+        if obj.frame.is_none() {
+            obj.frame = fallback_frame;
+        }
+        let expr = if obj.kernel.is_some() {
+            eql.0.parse_str("0").unwrap_or(eql::Expr::FloatLiteral(0.0))
+        } else {
+            let Ok(expr) = eql.0.parse_str(&obj.eql) else {
+                tracing::warn!("Failed to parse EQL for object_3d: {}", obj.eql);
+                continue;
+            };
+            expr
+        };
+        if let Ok(entity) = create_object_3d_entity(
+            &mut commands,
+            obj,
+            expr,
+            &eql.0,
+            &mut materials,
+            &mut meshes,
+            &mut mat3_materials,
+            &asset_server,
+            &geo_context,
+            connection_addr,
+            // Headless render server is always DB-driven; no --kdl
+            // local-iteration override.
+            None,
+        ) {
+            entities.push(entity);
         }
     }
     tracing::debug!(
@@ -845,18 +837,13 @@ fn sync_headless_skybox(params: SyncHeadlessSkyboxParams) {
     };
 }
 
-fn poll_headless_db_config(mut last_poll: Local<Option<Instant>>, packet_tx: Res<PacketTx>) {
-    let now = Instant::now();
-    if last_poll.is_some_and(|last| now.duration_since(last) < Duration::from_millis(200)) {
-        return;
-    }
-    *last_poll = Some(now);
-    packet_tx.send_msg(DumpMetadata);
-}
-
 // ---------------------------------------------------------------------------
 // Custom Bevy runner
 // ---------------------------------------------------------------------------
+
+/// Lightweight network-only schedule run while waiting between camera cadence ticks.
+#[derive(bevy::ecs::schedule::ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct HeadlessIngest;
 
 fn run_headless_update(app: &mut App) {
     app.update();
@@ -864,6 +851,10 @@ fn run_headless_update(app: &mut App) {
 
 fn run_headless_main_update(app: &mut App) {
     app.main_mut().update();
+}
+
+fn run_headless_ingest_only(app: &mut App) {
+    app.world_mut().run_schedule(HeadlessIngest);
 }
 
 enum SkyboxEmissionGate {
@@ -1046,6 +1037,10 @@ fn dispatch_sensor_frames(
                 return Some((camera_name, timestamp, bytes));
             };
             if config.format == "gray8" {
+                let gray_len = (config.width as usize).saturating_mul(config.height as usize);
+                if bytes.len() == gray_len {
+                    return Some((camera_name, timestamp, bytes));
+                }
                 let monochrome_lwir = effects.as_mut().is_some_and(|effects| {
                     effects.iter(app.world()).any(|(camera, effect)| {
                         camera.config_index == config_index
@@ -1189,7 +1184,11 @@ fn scheduled_due_ts(schedule: &CameraSchedule, horizon: Timestamp) -> Option<Tim
     }
 }
 
-fn mark_scheduled_render_complete(schedules: &mut [CameraSchedule], scheduled: &ScheduledRender) {
+fn mark_scheduled_render_complete(
+    schedules: &mut [CameraSchedule],
+    scheduled: &ScheduledRender,
+) -> u64 {
+    let mut skipped_total = 0u64;
     for schedule in schedules {
         if scheduled
             .camera_names
@@ -1201,6 +1200,7 @@ fn mark_scheduled_render_complete(schedules: &mut [CameraSchedule], scheduled: &
             {
                 let skipped = (scheduled.timestamp.0 - previous.0) / schedule.interval_us - 1;
                 if skipped > 0 {
+                    skipped_total += skipped as u64;
                     tracing::warn!(
                         camera = %schedule.name,
                         skipped,
@@ -1210,6 +1210,114 @@ fn mark_scheduled_render_complete(schedules: &mut [CameraSchedule], scheduled: &
             }
             schedule.last_rendered = Some(scheduled.timestamp);
             schedule.first_due = None;
+        }
+    }
+    skipped_total
+}
+
+const PERF_WINDOW_CAPACITY: usize = 2048;
+
+struct BoundedSamples {
+    buf: Vec<f64>,
+    next: usize,
+}
+
+impl BoundedSamples {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            next: 0,
+        }
+    }
+
+    fn push(&mut self, value: f64) {
+        if self.buf.len() < PERF_WINDOW_CAPACITY {
+            self.buf.push(value);
+        } else {
+            self.buf[self.next] = value;
+            self.next = (self.next + 1) % PERF_WINDOW_CAPACITY;
+        }
+    }
+
+    fn percentiles(&self) -> (f64, f64, f64) {
+        if self.buf.is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        let mut sorted = self.buf.clone();
+        sorted.sort_by(f64::total_cmp);
+        let pct = |p: f64| -> f64 {
+            let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
+            sorted[idx.min(sorted.len() - 1)]
+        };
+        (pct(0.50), pct(0.95), sorted[sorted.len() - 1])
+    }
+}
+
+struct HeadlessRenderPerf {
+    sim_to_render_start_ms: BoundedSamples,
+    render_and_emit_ms: BoundedSamples,
+    frames_total: u64,
+    idle_main_updates_total: u64,
+    skipped_ticks_total: u64,
+    last_periodic_log: Instant,
+    info_enabled: bool,
+}
+
+impl HeadlessRenderPerf {
+    fn new() -> Self {
+        Self {
+            sim_to_render_start_ms: BoundedSamples::new(),
+            render_and_emit_ms: BoundedSamples::new(),
+            frames_total: 0,
+            idle_main_updates_total: 0,
+            skipped_ticks_total: 0,
+            last_periodic_log: Instant::now(),
+            info_enabled: std::env::var_os("ELODIN_RENDER_SERVER_STATS").is_some(),
+        }
+    }
+
+    fn log_summary(&self, world: &World, final_report: bool) {
+        let frames = self.frames_total;
+        if frames == 0 {
+            return;
+        }
+        let emit_info = final_report || self.info_enabled;
+        if !emit_info && !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let (w50, w95, wmax) = self.sim_to_render_start_ms.percentiles();
+        let (r50, r95, rmax) = self.render_and_emit_ms.percentiles();
+        let idle_per_frame = self.idle_main_updates_total as f64 / frames as f64;
+        let rb = crate::sensor_camera::sensor_stage_timings_snapshot();
+        let (cesium_vis, cesium_res) = world
+            .get_resource::<bevy_cesium::CesiumStatus>()
+            .map_or((0, 0), |s| (s.visible_tiles, s.resident_tiles));
+        if emit_info {
+            tracing::info!(
+                frames,
+                skipped_ticks = self.skipped_ticks_total,
+                idle_updates_per_frame = format_args!("{idle_per_frame:.1}"),
+                wakeup_ms = format_args!("{w50:.2}/{w95:.2}/{wmax:.2}"),
+                render_ms = format_args!("{r50:.2}/{r95:.2}/{rmax:.2}"),
+                rb_map_ms = format_args!("{:.2}/{:.2}", rb.map_wait_mean_ms, rb.map_wait_max_ms),
+                rb_copy_ms = format_args!("{:.2}/{:.2}", rb.copy_mean_ms, rb.copy_max_ms),
+                agc_ms = format_args!("{:.2}/{:.2}", rb.agc_mean_ms, rb.agc_max_ms),
+                cesium_tiles = format_args!("{cesium_vis}/{cesium_res}"),
+                "render-server timing summary (p50/p95/max; rb & agc mean/max)"
+            );
+        } else {
+            tracing::debug!(
+                frames,
+                skipped_ticks = self.skipped_ticks_total,
+                idle_updates_per_frame = format_args!("{idle_per_frame:.1}"),
+                wakeup_ms = format_args!("{w50:.2}/{w95:.2}/{wmax:.2}"),
+                render_ms = format_args!("{r50:.2}/{r95:.2}/{rmax:.2}"),
+                rb_map_ms = format_args!("{:.2}/{:.2}", rb.map_wait_mean_ms, rb.map_wait_max_ms),
+                rb_copy_ms = format_args!("{:.2}/{:.2}", rb.copy_mean_ms, rb.copy_max_ms),
+                agc_ms = format_args!("{:.2}/{:.2}", rb.agc_mean_ms, rb.agc_max_ms),
+                cesium_tiles = format_args!("{cesium_vis}/{cesium_res}"),
+                "render-server periodic timing"
+            );
         }
     }
 }
@@ -1300,16 +1408,19 @@ fn render_server_runner(mut app: App) -> AppExit {
     let mut encoders = HashMap::new();
     let mut rendered_frames = 0u64;
     let mut render_time = Duration::ZERO;
+    let mut perf = HeadlessRenderPerf::new();
     // Once selected, a due tick remains pending across all readiness gates.
     // This prevents asset or terrain warm-up from moving an unrendered first
     // frame forward as LastUpdated continues to advance.
     let mut pending_render: Option<ScheduledRender> = None;
     let mut gate_stall = None;
     let mut tick_wait_started: Option<Instant> = None;
+    let mut last_idle_full_update = Instant::now();
 
     loop {
         if let Some(exit) = app.should_exit() {
             flush_pending_sensor_frames(&mut app, &mut encoders);
+            perf.log_summary(app.world(), true);
             encoders.clear();
             return exit;
         }
@@ -1367,7 +1478,21 @@ fn render_server_runner(mut app: App) -> AppExit {
             pending_render = next_scheduled_render(&schedules, sim_ts);
         }
         let Some(scheduled) = pending_render.as_ref() else {
-            run_headless_main_update(&mut app);
+            if !app
+                .world()
+                .resource::<crate::sensor_camera::SensorFrameReceiver>()
+                .0
+                .is_empty()
+            {
+                emit_completed_frames(&mut app, &mut encoders);
+            }
+            if last_idle_full_update.elapsed() >= Duration::from_millis(50) {
+                run_headless_main_update(&mut app);
+                perf.idle_main_updates_total += 1;
+                last_idle_full_update = Instant::now();
+            } else {
+                run_headless_ingest_only(&mut app);
+            }
             let next_wait_us = schedules
                 .iter()
                 .filter_map(|s| {
@@ -1418,10 +1543,16 @@ fn render_server_runner(mut app: App) -> AppExit {
         }
         gate_stall = None;
 
+        let wakeup_ms = (sim_ts.0 - render_ts.0).max(0) as f64 / 1000.0;
         let render_start = Instant::now();
         render_and_emit(&mut app, render_ts, due_names, &mut encoders);
-        render_time += render_start.elapsed();
+        let render_elapsed = render_start.elapsed();
+        render_time += render_elapsed;
         rendered_frames += 1;
+        perf.frames_total += 1;
+        perf.sim_to_render_start_ms.push(wakeup_ms);
+        perf.render_and_emit_ms
+            .push(render_elapsed.as_secs_f64() * 1000.0);
         if rendered_frames.is_multiple_of(120) {
             tracing::debug!(
                 average_ms = render_time.as_secs_f64() * 1000.0 / rendered_frames as f64,
@@ -1435,7 +1566,16 @@ fn render_server_runner(mut app: App) -> AppExit {
         let completed = pending_render
             .take()
             .expect("a rendered cadence tick must remain pending until completion");
-        mark_scheduled_render_complete(&mut schedules, &completed);
+        perf.skipped_ticks_total += mark_scheduled_render_complete(&mut schedules, &completed);
+        // Renders only move forward, and nothing here reads the past.
+        app.world_mut()
+            .resource_mut::<impeller_bevy::TelemetryCache>()
+            .drop_before(completed.timestamp);
+        last_idle_full_update = Instant::now();
+        if perf.last_periodic_log.elapsed() >= Duration::from_secs(10) {
+            perf.last_periodic_log = Instant::now();
+            perf.log_summary(app.world(), false);
+        }
     }
 }
 
@@ -1655,9 +1795,9 @@ mod tests {
             Some(Timestamp(t0.0 + interval))
         );
 
-        let horizon = Timestamp(t0.0 + 3 * interval + 100);
+        let horizon = Timestamp(t0.0 + MAX_CADENCE_DEBT_TICKS * interval + 100);
         let mut previous = t0;
-        for tick in 1..=3 {
+        for tick in 1..=MAX_CADENCE_DEBT_TICKS {
             let due = next_due_ts(Some(previous), horizon, interval).unwrap();
             assert_eq!(due, Timestamp(t0.0 + tick * interval));
             previous = due;

@@ -447,6 +447,13 @@ struct ImportVideoArgs {
         help = "Absolute timestamp of the first frame since the Unix epoch, e.g. 1764547200s or 1764547200000000us (a bare number is microseconds)"
     )]
     start_timestamp: Option<elodin_db::query::RowDescription>,
+    #[clap(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["offset", "start_timestamp"],
+        help = "Path to file with one strictly increasing microsecond timestamp per MP4 frame"
+    )]
+    frame_timestamps: Option<PathBuf>,
 }
 
 fn parse_fps(value: &str) -> Result<f64, String> {
@@ -968,7 +975,7 @@ async fn main() -> miette::Result<()> {
         Commands::ImportVideo(args) => {
             let reencode_options = (args.reencode || args.fps.is_some())
                 .then_some(elodin_db::import_video::ReencodeOptions { fps: args.fps });
-            elodin_db::import_video::run(
+            elodin_db::import_video::run_with_timestamps(
                 args.path,
                 args.video,
                 args.name,
@@ -976,6 +983,7 @@ async fn main() -> miette::Result<()> {
                 args.start_timestamp
                     .as_ref()
                     .map(elodin_db::utils::timestamp_micros),
+                args.frame_timestamps,
                 reencode_options,
             )
             .into_diagnostic()

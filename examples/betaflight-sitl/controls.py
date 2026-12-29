@@ -205,6 +205,8 @@ def semantic_to_rc(control: SemanticControl) -> RcCommand:
 def _immutable_copy(value: NDArray[np.generic] | None) -> NDArray[np.generic] | None:
     if value is None:
         return None
+    if isinstance(value, np.ndarray) and not value.flags.writeable:
+        return value
     copy = np.array(value, copy=True)
     copy.setflags(write=False)
     return copy
@@ -277,20 +279,30 @@ class ScriptedGuidance:
     throttle_duration: float = 10.0
     flight_throttle: float = 0.4
     phase: str = "boot"
+    _idle_control: SemanticControl = field(init=False, repr=False)
+    _arm_control: SemanticControl = field(init=False, repr=False)
+    _throttle_control: SemanticControl = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._idle_control = SemanticControl(angle_mode=False)
+        self._arm_control = SemanticControl(armed=True, angle_mode=False)
+        self._throttle_control = SemanticControl(
+            throttle=self.flight_throttle, armed=True, angle_mode=False
+        )
 
     def update(self, update: GuidanceUpdate) -> SemanticControl:
         t = update.sim_time
         if t < self.boot_grace:
             self.phase = "boot"
-            return SemanticControl(angle_mode=False)
+            return self._idle_control
         if t < self.boot_grace + self.arm_duration:
             self.phase = "arm"
-            return SemanticControl(armed=True, angle_mode=False)
+            return self._arm_control
         if t < self.boot_grace + self.arm_duration + self.throttle_duration:
             self.phase = "throttle"
-            return SemanticControl(throttle=self.flight_throttle, armed=True, angle_mode=False)
+            return self._throttle_control
         self.phase = "disarm"
-        return SemanticControl(angle_mode=False)
+        return self._idle_control
 
 
 @dataclass(frozen=True, slots=True)

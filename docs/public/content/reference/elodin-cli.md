@@ -21,6 +21,7 @@ This document contains the help content for the Elodin command-line programs.
 * [`elodin`↴](#elodin)
 * [`elodin login`↴](#elodin-login)
 * [`elodin upload`↴](#elodin-upload)
+* [`elodin runs`↴](#elodin-runs)
 * [`elodin editor`↴](#elodin-editor)
 * [`elodin run`↴](#elodin-run)
 * [`elodin monte-carlo`↴](#elodin-monte-carlo)
@@ -56,6 +57,7 @@ This document contains the help content for the Elodin command-line programs.
 * `determinism` — Compare deterministic witnesses and replay pre_commit hooks from them
 * `login` — Log in to Elodin Cloud through your browser
 * `upload` — Upload a stopped TelemetryDB directory, compacting transmitted logs
+* `runs` — List, inspect, and rename Elodin Cloud runs
 
 ###### **Options**
 
@@ -81,13 +83,10 @@ to inspect your identity and `elodin logout` to end that issuer's session.
 
 ## `elodin upload`
 
-**Usage:** `elodin upload <DB_PATH> [--project <NAME_OR_UUID>] [--json] [--timeout <SECONDS>] [--fps <FPS>]`
+**Usage:** `elodin upload <DB_PATH> [--project <NAME_OR_UUID>] [--name <NAME>] [--json] [--timeout <SECONDS>] [--fps <FPS>]`
 
-Only TelemetryDB directories containing `db_state` are supported. Stop the writer
-and keep it stopped until upload finishes. The command automatically sends only
-committed log bytes, excluding sparse preallocation. It does not modify the source database or infer
-simulation/flight provenance from its contents. Symlinks, special files, and
-nonportable paths are rejected.
+Upload a TelemetryDB directory containing `db_state`. Stop its writer and keep it
+stopped until the command finishes.
 
 Recorded video is uploaded as MP4. Each recorded sensor camera and each H.264
 message log, such as one from `elodinsink`, becomes `assets/videos/<name>.mp4`
@@ -102,22 +101,57 @@ directory. Upload preparation fails instead of keeping an uncapped or corrupt
 recognized video.
 
 ```bash
-elodin login
-elodin projects create demo
-elodin upload dbs/ball
-elodin upload dbs/ball --project demo --json
+elodin upload dbs/ball --project demo
+elodin upload dbs/ball --project demo --name "Ball flight 14" --json
 ```
 
-One available project is selected automatically; multiple projects prompt for a
-destination. In scripts, specify `--project` or `ELODIN_PROJECT`. Files stream
-with a manifest of sizes and SHA-256 digests. Success means the server has published
-the run, not merely accepted the upload. `--json` prints the final ticket/run status
-to stdout, with progress on stderr. Publication failures return a nonzero exit code.
+- **Project:** use a name or UUID with `--project` or `ELODIN_PROJECT`. A single
+  available project is selected automatically; otherwise the CLI prompts. Specify
+  the project explicitly in scripts.
+- **Name:** defaults to the directory name (`dbs/ball` → `ball`). `--name` overrides
+  both this default and embedded recording metadata.
+- **Output:** success means the run is published. `--json` writes the final status
+  to stdout; progress goes to stderr. Publication failures return a nonzero exit code.
+- **Resume:** rerun the same snapshot after interruption. `--restart` starts a new
+  upload. After a successful upload, the next invocation also starts a new one.
+  Retries replace the pending name with the current choice; recovery preserves
+  renames and clears made after publication.
+- **Timeout:** `--timeout` limits the publication wait, not transmission. A timed-out
+  upload may still publish; the error includes its ticket and status URL.
 
-`--timeout` bounds the publication wait (default 300 seconds), not transmission.
-On timeout the accepted upload may still publish; the error includes its ticket
-and status URL. Each invocation starts a new upload intent; chunk resumption and
-automatic transmission retries are not supported.
+**Name rules**
+
+- Surrounding whitespace is trimmed. Names allow up to 256 Unicode characters and no control characters.
+- Names must be unique within a project, with case-sensitive comparison.
+- Blank, invalid, or conflicting upload names publish as unnamed. Upload still
+  succeeds, without falling back to embedded metadata. Check the saved name with `elodin runs get`.
+
+Uploads preserve source files and metadata, sending only committed log bytes and
+excluding sparse preallocation. File sizes and SHA-256 checksums are verified.
+Symlinks, special files, and nonportable paths are rejected; simulation/flight provenance is not inferred.
+
+## `elodin runs`
+
+```bash
+elodin runs list --project demo
+elodin runs get "Drop test 14" --project demo --json
+elodin runs rename "Drop test 14" "Drop test 14 corrected" --project demo
+elodin runs rename "Drop test 14 corrected" --clear --project demo
+```
+
+- **Select a run:** `get` and `rename` accept a UUID or an exact, case-sensitive
+  saved name within the selected project. Project selection works as for upload.
+- **ID precedence:** UUID-shaped inputs always mean IDs, for projects and runs.
+  Use the actual ID from `list` for unnamed runs or names that look like UUIDs.
+- **Read:** `list` shows names and IDs, labeling unnamed runs `(unnamed)`. `get`
+  also shows original metadata and uploader details. All commands support `--json`.
+- **Rename:** requires effective member or admin access to the project and follows
+  the name rules above. Invalid edits fail; conflicts return `409 run_name_conflict`.
+  Errors leave the saved name unchanged.
+- **Clear:** use `--clear` without a new name to save a null name. After a rename,
+  use the new name or the unchanged ID. Missing names fail without changing a run.
+
+Edits change only the display name, preserving the run ID, storage, and original metadata.
 
 ## `elodin editor`
 
@@ -1099,12 +1133,12 @@ The export runs in parallel across components and is dramatically faster than th
 
 - Every component becomes a JSON channel (`drone.world_pos` → `/drone/world_pos`) with fields named after the component's `element_names`; dotted names nest (`e.r` → `.e.r`).
 - Pose components (`*.world_pos`, 7 elements) additionally publish `foxglove.FrameTransforms` on `/tf` (`world` → entity), driving the Foxglove 3D panel.
-- Schematic `object_3d` meshes/GLBs (including literal-pose entities), `line_3d` trajectories (decimated, pixel-width scale-invariant lines), constant `vector_arrow`s, and `world_mesh "globe"` (swapped to `earth.glb` on the Earth frame) become `foxglove.SceneUpdate` entities — **one topic per entity** (`/scene/<entity-id>`), because Foxglove backfills only the latest message per topic when a 3D panel (re)mounts. Data-driven `vector_arrow`s (≤30 Hz) publish one topic each (`/scene_dynamic/<name>`). Multiple `object_3d` on the same entity get unique ids (`{frame}-model`, `{frame}-model-2`, …). Literal poses compose with GLB `translate`/`rotate`.
+- Schematic `object_3d` meshes/GLBs (including literal-pose entities), `line_3d` trajectories (decimated, pixel-width scale-invariant lines), and constant `vector_arrow`s become `foxglove.SceneUpdate` entities — **one topic per entity** (`/scene/<entity-id>`), because Foxglove backfills only the latest message per topic when a 3D panel (re)mounts. Data-driven `vector_arrow`s (≤30 Hz) publish one topic each (`/scene_dynamic/<name>`). Multiple `object_3d` on the same entity get unique ids (`{frame}-model`, `{frame}-model-2`, …). Literal poses compose with GLB `translate`/`rotate`.
 - Viewport `near`/`far` are honored in the 3D panel `cameraState`; `far` is clamped to ≥4× the camera distance (derived from the viewport `pos` offset, including `translate_world(x,y,z)`-style method chains). Each 3D panel follows its own `look_at`/`pos` subject and subscribes to every scene topic.
 - A schematic `coordinate lat=… lon=… alt=…` node emits static world→`NED`/`ENU` anchor transforms and re-parents entities whose `object_3d` declares `frame="NED"`/`"ENU"` under them.
 - Message logs export as `foxglove.CompressedVideo` (native H.264 and sensor-camera RGBA re-encoded via openh264 when the `video-export` feature is on), `foxglove.RawImage` (sensor cameras without video-export), `foxglove.Log` (LogEntry streams → Log/`RosOut` panel), or base64 JSON (other).
 - Schematic KDL files and referenced GLB assets travel along as MCAP attachments; DB and component metadata as MCAP metadata records (including `elodin.time_offset_us` when timestamps are rebased).
-- The generated layout mirrors the Elodin schematic: tabs/splits map to Foxglove tabs/splits, `graph` EQL expressions expand to Plot panel series, `viewport` becomes a 3D panel following the vehicle, `component_monitor` becomes Raw Messages, `log_stream` becomes a Log panel. SQL `query_plot`, icons, thrusters, bloom/hdr, and non-globe `world_mesh` regions are skipped with a console note.
+- The generated layout mirrors the Elodin schematic: tabs/splits map to Foxglove tabs/splits, `graph` EQL expressions expand to Plot panel series, `viewport` becomes a 3D panel following the vehicle, `component_monitor` becomes Raw Messages, `log_stream` becomes a Log panel. SQL `query_plot`, icons, thrusters, and bloom/hdr are skipped with a console note.
 
 ```bash
 # Export and open locally (drag into app.foxglove.dev or the desktop app)
@@ -1284,9 +1318,10 @@ Import while the database is stopped.
 * `--reencode` — Re-encode the video as importable H.264 without changing frame timestamps, including a variable frame rate. An odd width or height is padded to the next even size.
 * `--name <NAME>` — Component name for the video, and the name the panel uses. Defaults to the file name without its extension. Must be a single path segment.
 * `--offset <DURATION>` — Time from the database's playback start to the first frame, for example `5s`, `1500ms`, or `5000000us` (`µs` is the same as `us`, and `ns` is nanoseconds). A bare number is microseconds and prints a warning. The playback start is the recorded start time, or the first sample when none was recorded. Default: `0`.
-* `--start-timestamp <TIMESTAMP>` — Absolute timestamp of the first frame since the Unix epoch, for example `1764547200s` or `1764547200000000us` (`µs` is the same as `us`, and `ms` and `ns` are accepted). A bare number is microseconds, for example a value copied with the editor TIME field's **µs** button. Conflicts with `--offset`.
+* `--start-timestamp <TIMESTAMP>` — Absolute timestamp of the first frame since the Unix epoch, for example `1764547200s` or `1764547200000000us` (`µs` is the same as `us`, and `ms` and `ns` are accepted). A bare number is microseconds, for example a value copied with the editor TIME field's **µs** button. Conflicts with `--offset` and `--frame-timestamps`.
+* `--frame-timestamps <FILE>` — Path to a text file with one strictly increasing microsecond timestamp per MP4 frame, overriding container presentation times when frames have variable capture or pipeline latency. Blank lines and `#` comments are skipped, and a CSV row uses its last field. Conflicts with `--offset` and `--start-timestamp`.
 
-Later frames keep their spacing from the imported file, so frame `i` lands at the first frame's timestamp plus its presentation time. The stored value is the sample index, not the frame bytes. Without `--fps` or `--reencode`, the source file is copied unchanged.
+Later frames keep their spacing from the imported file when using `--offset` or `--start-timestamp`, so frame `i` lands at the first frame's timestamp plus its presentation time; `--frame-timestamps` assigns each frame its explicit timestamp instead. The stored value is the sample index, not the frame bytes. Without `--fps` or `--reencode`, the source file is copied unchanged.
 
 ###### **Requirements**
 
@@ -1320,4 +1355,7 @@ elodin-db import-video ./flight-db flight.mov --name drone.fpv --fps 16
 
 # Normalize the codec and container while preserving each frame's timestamp
 elodin-db import-video ./flight-db flight.mov --name drone.fpv --reencode
+
+# Assign explicit per-frame timestamps (one microsecond timestamp per line)
+elodin-db import-video ./flight-db flight.mp4 --name drone.fpv --frame-timestamps frame_ts_us.txt
 ```

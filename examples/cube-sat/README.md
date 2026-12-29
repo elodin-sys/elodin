@@ -31,5 +31,4 @@ done
 ```
 
 Note: the rendered globe is world-fixed at the ECEF origin while the sim's
-`Earth` body spins at Earth rate, so continents lag ~22 degrees per orbit —
-the same approximation the previous `world_mesh "globe"` visual made.
+`Earth` body spins at Earth rate, so continents lag ~22 degrees per orbit.

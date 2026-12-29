@@ -1,0 +1,81 @@
+# Stock ArduPlane 4.7.1, simulated BDX at its solved Mojave cruise point.
+# These are simulation settings. No hardware drivers, mission or external estimator.
+# Open the flight log during alignment. Opening it in the arm command can shift
+# the first RC sample by one scheduler period under variable disk load.
+LOG_DISARMED 1
+SIM_RATE_HZ 300
+SCHED_LOOP_RATE 100
+AHRS_EKF_TYPE 3
+EK3_ENABLE 1
+EK3_IMU_MASK 1
+# Air start. The analogue SITL pitot's zero-flow offset is known (SITL_Airspeed.cpp).
+# Calibrating the sensor while already moving would subtract cruise pressure.
+ARSPD_TYPE 2
+ARSPD_USE 1
+ARSPD_SKIP_CAL 1
+ARSPD_OFFSET 2013
+ARSPD_RATIO 1.99
+ARSPD_AUTOCAL 0
+AIRSPEED_CRUISE 38
+AIRSPEED_MIN 25
+AIRSPEED_MAX 60
+SCALING_SPEED 38
+# Make the stock 4.7.1 roll rate feed-forward explicit for the gain-response test.
+RLL_RATE_FF 0.345
+TRIM_THROTTLE 21
+PTCH_TRIM_DEG 2.79
+STAB_PITCH_DOWN 0
+THR_SLEWRATE 0
+ROLL_LIMIT_DEG 45
+PTCH_LIM_MAX_DEG 25
+PTCH_LIM_MIN_DEG -20
+# ACRO commands roll and pitch rates. Centering the sticks damps rotation.
+ACRO_ROLL_RATE 180
+ACRO_PITCH_RATE 180
+ACRO_LOCKING 0
+# JSON only. AP_RCProtocol::FDM is index 18, so RC_PROTOCOLS uses bit 19.
+RC_PROTOCOLS 524288
+RC1_MIN 1000
+RC1_MAX 2000
+RC1_TRIM 1500
+RC2_MIN 1000
+RC2_MAX 2000
+RC2_TRIM 1500
+RC2_REVERSED 1
+RC3_MIN 1000
+RC3_MAX 2000
+RC3_TRIM 1000
+RC4_MIN 1000
+RC4_MAX 2000
+RC4_TRIM 1500
+# RC8 uses MANUAL at 1000 us, FBWA at 1500 us and ACRO at 1900 us.
+# Start in MANUAL during alignment and arm in FBWA before the pilot takes over.
+FLTMODE_CH 8
+FLTMODE1 0
+FLTMODE4 5
+FLTMODE6 4
+INITIAL_MODE 0
+ARMING_RUDDER 0
+# PWM above 1500 us rolls right, pitches down and yaws left in the plant.
+SERVO1_FUNCTION 4
+SERVO1_MIN 1000
+SERVO1_MAX 2000
+SERVO1_TRIM 1500
+SERVO2_FUNCTION 19
+SERVO2_MIN 1000
+SERVO2_MAX 2000
+SERVO2_TRIM 1496
+SERVO2_REVERSED 1
+SERVO3_FUNCTION 70
+SERVO3_MIN 1000
+SERVO3_MAX 2000
+SERVO3_TRIM 1000
+SERVO4_FUNCTION 21
+SERVO4_MIN 1000
+SERVO4_MAX 2000
+SERVO4_TRIM 1500
+SERVO4_REVERSED 1
+MAV1_EXT_STAT 5
+MAV1_RC_CHAN 5
+MAV1_EXTRA1 5
+MAV1_POSITION 2

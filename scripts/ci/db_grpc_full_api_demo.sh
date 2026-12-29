@@ -81,8 +81,8 @@ start_sim() {
     ELODIN_DB_PATH="${work}/db" \
     ELODIN_MAX_TICKS="${ticks}" \
     ELODIN_NON_INTERACTIVE=1 \
-    ELODIN_RC_JET_CONTROLLER_HOST="127.0.0.1:${db_port}" \
-    ELODIN_RC_JET_CONTROLLER_BIN="${controller_bin}" \
+    RUST_LOG=info \
+    ELODIN_RC_JET_SCRIPT=roll \
     elodin run examples/rc-jet/main.py --addr "127.0.0.1:${db_port}" \
     >"${sim_log}" 2>&1 &
   sim_pid=$!
@@ -142,9 +142,9 @@ assert_sim_log() {
     printf 'RC-jet simulation did not complete\n' >&2
     exit 1
   fi
-  if ! rg -q 'controller.*Connected to' "${sim_log}"; then
+  if ! rg -qF '[rc-jet] ArduPlane armed in FBWA, controller ready at tick ' "${sim_log}"; then
     rg -n '^' "${sim_log}" >&2 || true
-    printf 'RC controller did not connect\n' >&2
+    printf 'ArduPlane did not hand over in FBWA\n' >&2
     exit 1
   fi
   if ! rg -q 'Sensor cameras (spawned and primed|late-spawned)' "${sim_log}"; then
@@ -173,11 +173,7 @@ run_sim_fixed() {
 if [[ -n "${ELODIN_GRPC_DEMO_DB:-}" ]]; then
   cp -a "${ELODIN_GRPC_DEMO_DB}" "${work}/db"
 else
-  controller_bin="${ELODIN_RC_JET_CONTROLLER_BIN:-}"
-  if [[ -z "${controller_bin}" ]] && command -v cargo >/dev/null; then
-    cargo build --release -p rc-jet-controller
-    controller_bin="${root}/target/release/rc-jet-controller"
-  fi
+  bash examples/rc-jet/sitl/build.sh --if-missing
   start_sim "${ELODIN_GRPC_DEMO_TICKS:-90000}"
   wait_for_sim_ready
   PYTHONPATH="${generated}" python3 libs/db/examples/grpc_full_api_demo.py \

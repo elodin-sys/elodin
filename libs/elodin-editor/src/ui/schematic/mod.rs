@@ -26,7 +26,7 @@ use impeller_bevy::ComponentMetadataRegistry;
 use impeller_wkt::{
     ActionPane, ComponentMonitor, ComponentPath, GeoPositionGauge, HorizonGauge, Line3d,
     OrientationGauge, Panel, PointTrails, Schematic, SchematicElem, Split, VectorArrow3d,
-    VideoStream as WktVideoStream, Viewport, WindowSchematic, WorldMesh,
+    VideoStream as WktVideoStream, Viewport, WindowSchematic,
 };
 
 pub mod bindings;
@@ -76,7 +76,6 @@ pub struct SchematicParam<'w, 's> {
     pub objects_3d: Query<'w, 's, (Entity, &'static Object3DState)>,
     pub lines_3d: Query<'w, 's, (Entity, &'static Line3d)>,
     pub point_trails: Query<'w, 's, (Entity, &'static PointTrails)>,
-    pub world_meshes: Query<'w, 's, (Entity, &'static WorldMesh)>,
     pub vector_arrows: Query<
         'w,
         's,
@@ -89,8 +88,16 @@ pub struct SchematicParam<'w, 's> {
     pub windows_state: Query<'w, 's, (&'static tiles::WindowState, &'static tiles::WindowId)>,
     pub primary_window: Single<'w, 's, Entity, With<PrimaryWindow>>,
     pub current_document: Res<'w, CurrentDocument>,
-    pub video_streams: Query<'w, 's, &'static super::video_stream::VideoStream>,
+    pub video_streams: Query<
+        'w,
+        's,
+        (
+            &'static super::video_stream::VideoStream,
+            Option<&'static super::video_overlay::VideoOverlays>,
+        ),
+    >,
     pub log_streams: Query<'w, 's, &'static super::log_stream::LogStreamState>,
+    pub telemetry_panels: Query<'w, 's, &'static super::telemetry_panel::TelemetryPanelData>,
     pub hdr_enabled: Res<'w, HdrEnabled>,
     pub timeline_settings: Res<'w, TimelineSettings>,
     pub time_range_behavior: Res<'w, TimeRangeBehavior>,
@@ -114,7 +121,7 @@ impl SchematicParam<'_, '_> {
             Pane::Monitor(monitor) => Some(monitor.name.clone()),
             Pane::GeoPositionGauge(gauge)
             | Pane::OrientationGauge(gauge)
-            | Pane::HorizonGauge(gauge) => Some(gauge.name.clone()),
+            | Pane::HorizonGauge(gauge) => gauge.name.clone(),
             Pane::QueryTable(table) => Some(table.name.clone()),
             Pane::QueryPlot(plot) => self
                 .graph_states
@@ -132,6 +139,7 @@ impl SchematicParam<'_, '_> {
             Pane::DataOverview(pane) => Some(pane.name.clone()),
             Pane::VideoStream(pane) => Some(pane.name.clone()),
             Pane::LogStream(pane) => Some(pane.name.clone()),
+            Pane::TelemetryPanel(pane) => Some(pane.name.clone()),
         }
     }
 
@@ -447,10 +455,15 @@ impl SchematicParam<'_, '_> {
                     }
 
                     Pane::VideoStream(video_pane) => {
-                        let video_stream = self.video_streams.get(video_pane.entity).ok()?;
+                        let (video_stream, overlays) =
+                            self.video_streams.get(video_pane.entity).ok()?;
                         Some(Panel::VideoStream(WktVideoStream {
                             msg_name: video_stream.msg_name.clone(),
                             name: pane_name,
+                            width: overlays.and_then(|o| o.width),
+                            height: overlays.and_then(|o| o.height),
+                            frame_time_eql: overlays.and_then(|o| o.frame_time_eql.clone()),
+                            overlays: overlays.map(|o| o.specs.clone()).unwrap_or_default(),
                         }))
                     }
                     Pane::LogStream(ls_pane) => {
@@ -459,6 +472,12 @@ impl SchematicParam<'_, '_> {
                             msg_name: log_state.msg_name.clone(),
                             name: pane_name,
                         }))
+                    }
+                    Pane::TelemetryPanel(tp_pane) => {
+                        let tp = self.telemetry_panels.get(tp_pane.entity).ok()?;
+                        let mut spec = tp.spec.clone();
+                        spec.name = pane_name;
+                        Some(Panel::TelemetryPanel(spec))
                     }
                     Pane::DataOverview(_) => Some(Panel::DataOverview(pane_name)),
 
@@ -622,16 +641,6 @@ pub fn tiles_to_schematic(
                 SchematicElem::VectorArrow(a)
             }),
     );
-
-    schematic
-        .elems
-        .extend(param.world_meshes.iter().map(|(entity, world_mesh)| {
-            let mut wm = world_mesh.clone();
-            let node_id = impeller_wkt::NodeId::next();
-            bindings.bind_ephemeral(node_id, entity);
-            wm.node_id = node_id;
-            SchematicElem::WorldMesh(wm)
-        }));
 
     window_schematics.0.clear();
     let mut window_elems = Vec::new();
@@ -919,13 +928,36 @@ pub trait EqlExt {
     fn frame_conversion_name(&self) -> Option<&'static str>;
 }
 
+fn spatial_slice_part<'a>(
+    formula_name: &str,
+    inner: &'a eql::Expr,
+) -> Option<(&'a eql::ComponentPart, std::ops::Range<usize>)> {
+    let eql::Expr::ComponentPart(part) = inner else {
+        return None;
+    };
+    let comp = part.component.as_ref()?;
+    let dims = comp.schema.dim();
+    if dims.is_empty() {
+        return None;
+    }
+    let n_elems: usize = dims.iter().copied().map(|d| d as usize).product();
+    let range = eql::spatial_slice_range(formula_name, n_elems)?;
+    Some((part, range))
+}
+
 impl EqlExt for eql::Expr {
     fn requires_plot_evaluation(&self) -> bool {
         match self {
-            eql::Expr::Formula(_, _) | eql::Expr::BinaryOp(_, _, _) => true,
-            eql::Expr::ArrayAccess(expr, _)
-            | eql::Expr::Last(expr, _)
-            | eql::Expr::First(expr, _) => expr.requires_plot_evaluation(),
+            eql::Expr::Formula(formula, inner) => {
+                spatial_slice_part(formula.name(), inner).is_none()
+            }
+            eql::Expr::BinaryOp(_, _, _) => true,
+            eql::Expr::ArrayAccess(expr, i) => match &**expr {
+                eql::Expr::Formula(formula, inner) => !spatial_slice_part(formula.name(), inner)
+                    .is_some_and(|(_, range)| *i < range.len()),
+                _ => expr.requires_plot_evaluation(),
+            },
+            eql::Expr::Last(expr, _) | eql::Expr::First(expr, _) => expr.requires_plot_evaluation(),
             eql::Expr::Tuple(exprs) => exprs.iter().any(|e| e.requires_plot_evaluation()),
             eql::Expr::ComponentPart(_)
             | eql::Expr::Time(_)
@@ -986,6 +1018,19 @@ impl EqlExt for eql::Expr {
                             ElementAffine::default(),
                         )]
                     }
+                    eql::Expr::Formula(formula, inner) => {
+                        if let Some((part, range)) = spatial_slice_part(formula.name(), inner)
+                            && *i < range.len()
+                        {
+                            vec![(
+                                ComponentPath::from_name(&part.name),
+                                range.start + *i,
+                                ElementAffine::default(),
+                            )]
+                        } else {
+                            expr.to_graph_component_affines()
+                        }
+                    }
                     // For formulas or binary ops, extract components recursively
                     _ => expr.to_graph_component_affines(),
                 }
@@ -1030,7 +1075,13 @@ impl EqlExt for eql::Expr {
                 components.extend(right.to_graph_component_affines());
                 components
             }
-            eql::Expr::Formula(_, expr) => {
+            eql::Expr::Formula(formula, expr) => {
+                if let Some((part, range)) = spatial_slice_part(formula.name(), expr) {
+                    let path = ComponentPath::from_name(&part.name);
+                    return range
+                        .map(|i| (path.clone(), i, ElementAffine::default()))
+                        .collect();
+                }
                 // Extract components from the formula's receiver/operand. The
                 // formula itself is not affine, so the transform is dropped.
                 expr.to_graph_component_affines()
@@ -1280,6 +1331,93 @@ mod frame_conversion_tests {
             .parse_str("(rocket.world_pos[4], rocket.world_pos[5])")
             .unwrap();
         assert_eq!(expr.frame_conversion_name(), None);
+    }
+
+    #[test]
+    fn spatial_linear_and_angular_map_to_direct_component_slices() {
+        let pos = Arc::new(eql::Component::new(
+            "drone.world_pos".to_string(),
+            ComponentId::new("drone.world_pos"),
+            Schema::new(PrimType::F64, vec![7u64]).unwrap(),
+        ));
+        let vel = Arc::new(eql::Component::new(
+            "drone.world_vel".to_string(),
+            ComponentId::new("drone.world_vel"),
+            Schema::new(PrimType::F64, vec![6u64]).unwrap(),
+        ));
+        let ctx = eql::Context::from_leaves([pos, vel], Timestamp(0), Timestamp(1000));
+
+        let pos_lin = ctx.parse_str("drone.world_pos.linear()").unwrap();
+        assert!(!pos_lin.requires_plot_evaluation());
+        assert_eq!(
+            pos_lin
+                .to_graph_components()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect::<Vec<_>>(),
+            vec![4, 5, 6]
+        );
+
+        let vel_lin = ctx.parse_str("drone.world_vel.linear()").unwrap();
+        assert!(!vel_lin.requires_plot_evaluation());
+        assert_eq!(
+            vel_lin
+                .to_graph_components()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect::<Vec<_>>(),
+            vec![3, 4, 5]
+        );
+
+        let pos_ang = ctx.parse_str("drone.world_pos.angular()").unwrap();
+        assert!(!pos_ang.requires_plot_evaluation());
+        assert_eq!(
+            pos_ang
+                .to_graph_components()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+
+        let vel_ang = ctx.parse_str("drone.world_vel.angular()").unwrap();
+        assert!(!vel_ang.requires_plot_evaluation());
+        assert_eq!(
+            vel_ang
+                .to_graph_components()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        let both = ctx
+            .parse_str("(drone.world_pos.linear(), drone.world_vel.linear())")
+            .unwrap();
+        assert!(!both.requires_plot_evaluation());
+        assert_eq!(
+            both.to_graph_components()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect::<Vec<_>>(),
+            vec![4, 5, 6, 3, 4, 5]
+        );
+
+        let pos_z = eql::Expr::ArrayAccess(Box::new(pos_lin), 2);
+        assert!(!pos_z.requires_plot_evaluation());
+        assert_eq!(
+            pos_z
+                .to_graph_components()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect::<Vec<_>>(),
+            vec![6]
+        );
+
+        // Compound expressions still require evaluation, via local eql::eval.
+        let norm = ctx.parse_str("drone.world_pos.linear().norm()").unwrap();
+        assert!(norm.requires_plot_evaluation());
+        assert!(eql::eval::supports(&norm));
     }
 }
 

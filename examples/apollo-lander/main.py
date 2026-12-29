@@ -15,7 +15,6 @@ from sim import (
     DEFAULT_MAX_TICKS,
     DPS_FTP_THROTTLE,
     DPS_MAX_THRUST_N,
-    GUIDANCE_RATE_HZ,
     LUNAR_GRAVITY,
     PARAMS,
     REFERENCE,
@@ -113,7 +112,6 @@ vertical_gain = float(params.get("vertical_gain", 0.45))
 horizontal_gain = float(params.get("horizontal_gain", 0.05))
 init_pitch_deg = float(params.get("init_pitch_deg", -77.0))
 max_ticks = int(os.environ.get(MAX_TICKS_ENV, str(DEFAULT_MAX_TICKS)))
-guidance_period_ticks = max(1, round(SIMULATION_RATE_HZ / GUIDANCE_RATE_HZ))
 
 # The window opens mid-braking-burn: DPS at the fixed throttle point, vehicle
 # pitched back retrograde. Seed the command state to match so the first
@@ -210,7 +208,7 @@ def post_step(tick: int, ctx: el.StepContext) -> None:
     pitch_error_sum += (pitch - truth_pitch_now) ** 2
     error_samples += 1
 
-    if tick % guidance_period_ticks == 0 and not landed:
+    if not landed:
         state = {
             "tick": float(tick),
             "time_s": t_s,

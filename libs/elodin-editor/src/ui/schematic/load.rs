@@ -128,7 +128,7 @@ fn tabs_parent_for_panels(tile_state: &TileState, panel_count: usize) -> Option<
 /// default when absent so reloads are deterministic.
 ///
 /// Shared with the headless loader ([`crate::headless`]), which spawns the
-/// same `object_3d`/`world_mesh` entities and so needs the same ellipsoid for
+/// same `object_3d` entities and so needs the same ellipsoid for
 /// its ECEF/LLA conversions.
 pub(crate) fn schematic_geo_origin(schematic: &Schematic) -> bevy_geo_frames::GeoOrigin {
     schematic
@@ -275,9 +275,6 @@ pub struct LoadSchematicParams<'w, 's> {
     pub document_assets: Res<'w, Assets<SchematicDocumentAsset>>,
     pub meshes: ResMut<'w, Assets<Mesh>>,
     pub materials: ResMut<'w, Assets<StandardMaterial>>,
-    /// Optional: absent on wasm (world-mesh plugin is native-only).
-    pub world_mesh_materials:
-        Option<ResMut<'w, Assets<bevy_world_mesh::prelude::WorldMeshMaterial>>>,
     pub mat3_materials: ResMut<'w, Assets<Mat3Material>>,
     pub images: ResMut<'w, Assets<Image>>,
     pub icon_cache: ResMut<'w, IconTextureCache>,
@@ -578,13 +575,6 @@ impl LoadSchematicParams<'_, '_> {
                         arrow.frame = fallback_frame;
                     }
                     self.spawn_vector_arrow(arrow, None);
-                }
-                impeller_wkt::SchematicElem::WorldMesh(world_mesh) => {
-                    let mut wm = world_mesh.clone();
-                    if wm.frame.is_none() {
-                        wm.frame = fallback_frame;
-                    }
-                    self.spawn_world_mesh(wm);
                 }
                 impeller_wkt::SchematicElem::Window(_) => {}
                 impeller_wkt::SchematicElem::Theme(_) => {}
@@ -1172,23 +1162,6 @@ impl LoadSchematicParams<'_, '_> {
         }
     }
 
-    pub fn spawn_world_mesh(&mut self, world_mesh: impeller_wkt::WorldMesh) {
-        let Some(world_mesh_materials) = self.world_mesh_materials.as_mut() else {
-            warn!("skipping world_mesh: WorldMeshMaterial assets are unavailable");
-            return;
-        };
-        let entity = crate::plugins::world_mesh::spawn_world_mesh_terrain(
-            &mut self.commands,
-            &mut self.meshes,
-            &mut self.materials,
-            world_mesh_materials,
-            &world_mesh,
-        );
-        let mut e = self.commands.entity(entity);
-        e.insert((SchematicSpawned, world_mesh));
-        crate::spatial::parent_under_big_space(&mut e, self.big_space_root.as_deref());
-    }
-
     fn spawn_panel(
         &mut self,
         tile_state: &mut TileState,
@@ -1455,10 +1428,6 @@ impl LoadSchematicParams<'_, '_> {
                 tile_state.insert_tile(Tile::Pane(Pane::Monitor(pane)), parent_id, false)
             }
             Panel::GeoPositionGauge(gauge) => {
-                let label = gauge
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "Position Gauge".to_string());
                 // Preserve omitted `source` as None so the gauge keeps inheriting
                 // the live schematic `coordinate` (resolved at display time).
                 let entity = self
@@ -1468,14 +1437,10 @@ impl LoadSchematicParams<'_, '_> {
                         crate::ui::gauges::EqlBinding::new(gauge.eql.clone()),
                     ))
                     .id();
-                let pane = crate::ui::gauges::GaugePane::new(entity, label);
+                let pane = crate::ui::gauges::GaugePane::new(entity, gauge.name.clone());
                 tile_state.insert_tile(Tile::Pane(Pane::GeoPositionGauge(pane)), parent_id, false)
             }
             Panel::OrientationGauge(gauge) => {
-                let label = gauge
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "Orientation Gauge".to_string());
                 let entity = self
                     .commands
                     .spawn((
@@ -1484,14 +1449,10 @@ impl LoadSchematicParams<'_, '_> {
                         crate::ui::gauges::EqlBinding::new(gauge.eql.clone()),
                     ))
                     .id();
-                let pane = crate::ui::gauges::GaugePane::new(entity, label);
+                let pane = crate::ui::gauges::GaugePane::new(entity, gauge.name.clone());
                 tile_state.insert_tile(Tile::Pane(Pane::OrientationGauge(pane)), parent_id, false)
             }
             Panel::HorizonGauge(gauge) => {
-                let label = gauge
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "Horizon Gauge".to_string());
                 let entity = self
                     .commands
                     .spawn((
@@ -1500,7 +1461,7 @@ impl LoadSchematicParams<'_, '_> {
                         crate::ui::gauges::EqlBinding::new(gauge.eql.clone()),
                     ))
                     .id();
-                let pane = crate::ui::gauges::GaugePane::new(entity, label);
+                let pane = crate::ui::gauges::GaugePane::new(entity, gauge.name.clone());
                 tile_state.insert_tile(Tile::Pane(Pane::HorizonGauge(pane)), parent_id, false)
             }
             Panel::QueryTable(data) => {
@@ -1564,6 +1525,12 @@ impl LoadSchematicParams<'_, '_> {
                         },
                         crate::ui::video_stream::VideoDecoderHandle::default(),
                         crate::ui::video_stream::VideoFrameCache::default(),
+                        crate::ui::video_overlay::VideoOverlays::new(
+                            video_stream.overlays.clone(),
+                            video_stream.width,
+                            video_stream.height,
+                            video_stream.frame_time_eql.clone(),
+                        ),
                     ))
                     .id();
 
@@ -1597,6 +1564,23 @@ impl LoadSchematicParams<'_, '_> {
                     name: label,
                 };
                 tile_state.insert_tile(Tile::Pane(Pane::LogStream(pane)), parent_id, false)
+            }
+            Panel::TelemetryPanel(panel) => {
+                let label = panel
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "Telemetry".to_string());
+                let entity = self
+                    .commands
+                    .spawn(crate::ui::telemetry_panel::TelemetryPanelData::new(
+                        panel.clone(),
+                    ))
+                    .id();
+                let pane = crate::ui::telemetry_panel::TelemetryPanelPane {
+                    entity,
+                    name: label,
+                };
+                tile_state.insert_tile(Tile::Pane(Pane::TelemetryPanel(pane)), parent_id, false)
             }
             // Inspector and Hierarchy are now fixed sidebars, not tile panels.
             // Set the corresponding sidebar visibility flags so they appear.
@@ -2064,7 +2048,6 @@ mod tests {
             .init_asset::<StandardMaterial>()
             .init_asset::<Image>()
             .init_asset::<Mat3Material>()
-            .init_asset::<bevy_world_mesh::prelude::WorldMeshMaterial>()
             .init_asset::<SchematicDocumentAsset>();
         app.add_plugins(GeoFramePlugin {
             apply_transforms: false,
@@ -2162,9 +2145,6 @@ mod tests {
     #[test_case("line_3d \"(0,0,0)\""; "line_3d")]
     #[test_case("vector_arrow \"(0,0,1)\"" ; "vector_arrow")]
     #[test_case("object_3d \"(0,0,0,1, 0,0,0)\" { sphere radius=1.0 { color 0 0 0 } }" ; "object_3d")]
-    #[test_case("world_mesh \"death_valley\"" ; "world_mesh")]
-    #[test_case("world_mesh \"globe\"" ; "world_mesh_globe")]
-    #[test_case("world_mesh \"no_such_region\"" ; "world_mesh_unknown_region")]
     fn scene_roots_clear_cleanly(content: &str) {
         let mut app = test_app();
         let baseline = entity_count(&mut app);
@@ -2821,30 +2801,6 @@ mod tests {
     }
 
     #[test]
-    fn world_mesh_inherits_coordinate_frame_and_translate() {
-        let mut app = test_app();
-        let schematic = Schematic::from_kdl(
-            r#"
-            coordinate frame="NED"
-            world_mesh "no_such_region" translate="(1, 2, 3)"
-            "#,
-        )
-        .expect("parse test schematic");
-
-        load_schematic(&mut app, &schematic);
-
-        let mut query = app.world_mut().query_filtered::<
-            (&GeoPosition, &GeoRotation),
-            With<crate::plugins::world_mesh::WorldMeshTerrain>,
-        >();
-        let (geo_pos, geo_rot) = query.iter(app.world()).next().expect("world_mesh terrain");
-
-        assert_eq!(geo_pos.0, GeoFrame::NED);
-        assert_eq!(geo_pos.1, DVec3::new(1.0, 2.0, 3.0));
-        assert_eq!(geo_rot.0, GeoFrame::NED);
-    }
-
-    #[test]
     fn geo_position_gauge_omitted_source_stays_unset_and_tracks_coordinate() {
         // Omitted `source` must remain None on GeoPositionGaugeData so a later
         // `coordinate` change (or save/reload) keeps inheritance — not a
@@ -2949,6 +2905,49 @@ mod tests {
         assert_eq!(data.display, Some(GeoFrame::ECEF));
         assert!((data.reference.length() - 1.0).abs() < 1e-12);
         assert!(data.reference_kdl().is_some(), "non-identity reference");
+    }
+
+    #[test]
+    fn gauge_save_preserves_omitted_and_explicit_names_across_eql_edits() {
+        use impeller_wkt::{Panel, SchematicElem};
+
+        let mut app = test_app();
+        let schematic = Schematic::from_kdl(
+            r#"
+            hsplit {
+                horizon_gauge "a.world_pos"
+                horizon_gauge "a.world_pos" name="ADI"
+            }
+            "#,
+        )
+        .expect("parse test schematic");
+
+        load_schematic(&mut app, &schematic);
+
+        // Simulate inspector editing both bindings to a new expression.
+        {
+            let mut bindings = app
+                .world_mut()
+                .query::<&mut crate::ui::gauges::EqlBinding>();
+            for mut binding in bindings.iter_mut(app.world_mut()) {
+                binding.eql = "b.world_pos".into();
+            }
+        }
+
+        let saved = save_schematic(&mut app);
+        let Some(SchematicElem::Panel(Panel::HSplit(split))) = saved.elems.first() else {
+            panic!("expected HSplit, got {:?}", saved.elems);
+        };
+        let Panel::HorizonGauge(unnamed) = &split.panels[0] else {
+            panic!("expected unnamed HorizonGauge");
+        };
+        let Panel::HorizonGauge(named) = &split.panels[1] else {
+            panic!("expected named HorizonGauge");
+        };
+        assert_eq!(unnamed.eql, "b.world_pos");
+        assert_eq!(unnamed.name, None, "omitted name must stay None on save");
+        assert_eq!(named.eql, "b.world_pos");
+        assert_eq!(named.name.as_deref(), Some("ADI"));
     }
 
     #[test]

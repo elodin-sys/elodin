@@ -120,9 +120,13 @@ impl GpuInfo {
     }
 
     pub(crate) fn accelerated(&self) -> bool {
-        self.0.device_type != wgpu::DeviceType::Cpu
-            && self.0.backend != wgpu::Backend::Noop
-            && matches!(
+        if self.0.backend == wgpu::Backend::Noop || self.0.device_type == wgpu::DeviceType::Cpu {
+            return false;
+        }
+        // wgpu's browser backend reports DeviceType::Other and often an empty
+        // name. A WebGPU adapter that is not the CPU fallback is a real GPU.
+        self.0.backend == wgpu::Backend::BrowserWebGpu
+            || matches!(
                 self.0.device_type,
                 wgpu::DeviceType::IntegratedGpu
                     | wgpu::DeviceType::DiscreteGpu
@@ -131,19 +135,26 @@ impl GpuInfo {
     }
 
     pub(crate) fn hover(&self) -> String {
-        let mut lines = vec![
-            if self.accelerated() {
-                "GPU accelerated"
-            } else {
-                "Not GPU accelerated"
-            },
-            self.0.name.as_str(),
-        ];
+        self.hover_for(cfg!(target_arch = "wasm32"))
+    }
+
+    fn hover_for(&self, wasm: bool) -> String {
+        let mut lines = vec![if self.accelerated() {
+            "GPU accelerated"
+        } else {
+            "Not GPU accelerated"
+        }];
+        if !self.0.name.is_empty() {
+            lines.push(self.0.name.as_str());
+        }
         if !self.0.driver.is_empty() {
             lines.push(self.0.driver.as_str());
         }
         if !self.0.driver_info.is_empty() && self.0.driver_info != self.0.driver {
             lines.push(self.0.driver_info.as_str());
+        }
+        if wasm && self.0.backend == wgpu::Backend::Gl {
+            lines.push("Thruster particles require WebGPU");
         }
         lines.join("\n")
     }
@@ -244,6 +255,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn browser_webgpu_other_is_accelerated_and_omits_a_blank_name() {
+        let status = graphics_backend(
+            wgpu::Backend::BrowserWebGpu,
+            wgpu::DeviceType::Other,
+            "",
+            "",
+            "",
+        );
+        assert_eq!(status.label_for(true), "WebGPU");
+        assert!(status.accelerated());
+        assert_eq!(status.hover_for(true), "GPU accelerated");
+    }
+
+    #[test]
+    fn webgl_hover_says_particles_need_webgpu() {
+        let status = backend(wgpu::Backend::Gl, wgpu::DeviceType::DiscreteGpu);
+        assert!(
+            status
+                .hover_for(true)
+                .contains("Thruster particles require WebGPU")
+        );
+        assert!(!status.hover_for(false).contains("Thruster particles"));
+    }
+
+    #[test]
     fn wasm_gl_is_webgl() {
         let status = backend(wgpu::Backend::Gl, wgpu::DeviceType::DiscreteGpu);
         assert_eq!(status.label_for(true), "WebGL");
@@ -289,6 +325,15 @@ pub(crate) mod tests {
         let webgl_software = backend(wgpu::Backend::Gl, wgpu::DeviceType::Cpu);
         assert_eq!(webgl_software.label_for(true), "WebGL software");
         assert!(!webgl_software.accelerated());
+        assert!(
+            webgl_software
+                .hover_for(true)
+                .contains("Thruster particles require WebGPU")
+        );
+
+        let webgpu_software = backend(wgpu::Backend::BrowserWebGpu, wgpu::DeviceType::Cpu);
+        assert_eq!(webgpu_software.label_for(true), "WebGPU software");
+        assert!(!webgpu_software.accelerated());
 
         let noop = backend(wgpu::Backend::Noop, wgpu::DeviceType::Other);
         assert_eq!(noop.label_for(false), "No GPU");

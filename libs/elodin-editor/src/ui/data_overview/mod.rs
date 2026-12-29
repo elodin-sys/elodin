@@ -15,7 +15,9 @@ use bevy::{
 use bevy_egui::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use impeller::types::{ComponentId, Timestamp};
 use impeller_bevy::{CommandsExt, SimTimeStepFetch, SimTimeStepSource};
-use impeller_wkt::{ArrowIPC, ErrorResponse, SQLQuery, SimulationTimeStep, SparklineQuery};
+use impeller_wkt::{
+    ArrowIPC, DumpTimeRanges, DumpTimeRangesResp, ErrorResponse, SimulationTimeStep, SparklineQuery,
+};
 
 use crate::{
     EqlContext, SelectedTimeRange,
@@ -78,6 +80,8 @@ pub struct ComponentTimeRanges {
     pub state: TimeRangeQueryState,
     /// List of table names to query (for batched processing)
     pub tables_to_query: Vec<String>,
+    /// Component IDs paired with their table names for `DumpTimeRanges`
+    pub components_to_query: Vec<(ComponentId, String)>,
     /// Current batch index for processing
     pub current_batch: usize,
     pub row_settings: HashMap<ComponentId, DataOverviewRowSettings>,
@@ -123,9 +127,29 @@ fn finish_time_range_query(time_ranges: &mut ComponentTimeRanges) {
         && time_ranges.completed_queries >= time_ranges.total_queries
     {
         time_ranges.state = TimeRangeQueryState::QueryingSparklines(Instant::now());
+        time_ranges.total_queries = time_ranges.tables_to_query.len();
         time_ranges.current_batch = 0;
         time_ranges.completed_queries = 0;
     }
+}
+
+fn apply_time_ranges(time_ranges: &mut ComponentTimeRanges, resp: &DumpTimeRangesResp) {
+    let components = std::mem::take(&mut time_ranges.components_to_query);
+    for (component_id, table_name) in components {
+        if let Some(range) = resp.ranges.get(&component_id)
+            && range.count > 0
+        {
+            time_ranges
+                .ranges
+                .insert(table_name.clone(), (range.min, range.max));
+            time_ranges
+                .row_counts
+                .insert(table_name, range.count as usize);
+        } else {
+            time_ranges.row_counts.insert(table_name, 0);
+        }
+    }
+    finish_time_range_query(time_ranges);
 }
 
 #[derive(Clone, Debug)]
@@ -834,73 +858,6 @@ impl WidgetSystem for DataOverviewWidget<'_, '_> {
     }
 }
 
-/// Process a single table's timestamp range and row count result
-fn process_time_range_and_count(
-    table_name: &str,
-    batch: &RecordBatch,
-    time_ranges: &mut ComponentTimeRanges,
-) {
-    if batch.num_rows() == 0 {
-        return;
-    }
-
-    let schema = batch.schema();
-
-    // Find column indices
-    let min_col = schema.fields().iter().position(|f| f.name() == "min_time");
-    let max_col = schema.fields().iter().position(|f| f.name() == "max_time");
-    let count_col = schema.fields().iter().position(|f| f.name() == "row_count");
-
-    // Extract time range
-    if let (Some(min_idx), Some(max_idx)) = (min_col, max_col) {
-        let min_array = batch.column(min_idx);
-        let max_array = batch.column(max_idx);
-
-        let min_timestamps = min_array
-            .as_any()
-            .downcast_ref::<TimestampMicrosecondArray>();
-        let max_timestamps = max_array
-            .as_any()
-            .downcast_ref::<TimestampMicrosecondArray>();
-
-        if let (Some(mins), Some(maxs)) = (min_timestamps, max_timestamps)
-            && !mins.is_null(0)
-            && !maxs.is_null(0)
-        {
-            let min_ts = Timestamp(mins.value(0));
-            let max_ts = Timestamp(maxs.value(0));
-            time_ranges
-                .ranges
-                .insert(table_name.to_string(), (min_ts, max_ts));
-        }
-    }
-
-    // Extract row count
-    if let Some(count_idx) = count_col {
-        let count_array = batch.column(count_idx);
-
-        // Try different integer types for count
-        if let Some(counts) = count_array
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-        {
-            if !counts.is_null(0) {
-                time_ranges
-                    .row_counts
-                    .insert(table_name.to_string(), counts.value(0) as usize);
-            }
-        } else if let Some(counts) = count_array
-            .as_any()
-            .downcast_ref::<arrow::array::UInt64Array>()
-            && !counts.is_null(0)
-        {
-            time_ranges
-                .row_counts
-                .insert(table_name.to_string(), counts.value(0) as usize);
-        }
-    }
-}
-
 /// Extract f64 values from an Arrow array, returning multiple series for vector types
 /// Returns Vec of series, where each series is a Vec of values (one per row)
 fn extract_values_from_array(array: &dyn Array) -> Option<Vec<Vec<f64>>> {
@@ -1169,14 +1126,15 @@ pub fn trigger_time_range_queries(
     }
 
     time_ranges.state = TimeRangeQueryState::QueryingTimeRanges(Instant::now());
-    time_ranges.total_queries = table_names.len();
+    time_ranges.total_queries = 1;
     time_ranges.completed_queries = 0;
     time_ranges.current_batch = 0;
-    time_ranges.tables_to_query = table_names.into_iter().map(|(_a, b)| b).collect();
+    time_ranges.tables_to_query = table_names.iter().map(|(_, b)| b.clone()).collect();
+    time_ranges.components_to_query = table_names;
 }
 
-/// Send the time range and row count queries, in batches bounded by
-/// [`MAX_CONCURRENT_QUERIES`] because `RequestId` is a `u8`.
+/// Fetch timestamp ranges and row counts for all components in a single
+/// [`DumpTimeRanges`] request.
 ///
 /// These ranges drive component filtering and the timeline step, neither of
 /// which should depend on the Data Overview panel being open, so this runs as a
@@ -1189,55 +1147,33 @@ pub fn dispatch_time_range_queries(
         time_ranges.state,
         TimeRangeQueryState::QueryingTimeRanges(_)
     ) || time_ranges.pending_queries > 0
+        || time_ranges.components_to_query.is_empty()
     {
         return;
     }
-    let batch_start = time_ranges.current_batch * MAX_CONCURRENT_QUERIES;
-    if batch_start >= time_ranges.tables_to_query.len() {
-        return;
-    }
-    let batch_end = (batch_start + MAX_CONCURRENT_QUERIES).min(time_ranges.tables_to_query.len());
-    time_ranges.pending_queries = batch_end - batch_start;
-    time_ranges.current_batch += 1;
+    time_ranges.pending_queries = 1;
 
-    // These requests are queued as commands and so outlive the frame. A
+    // This request is queued as a command and so outlives the frame. A
     // session reset in between cancels the registered handlers, but not ones
     // whose registration is still sitting in the command queue.
     let generation = time_ranges.generation();
-    let batch: Vec<String> = time_ranges.tables_to_query[batch_start..batch_end].to_vec();
-    for table_name in batch {
-        let query = format!(
-            "SELECT min(time) as min_time, max(time) as max_time, count(*) as row_count FROM {}",
-            table_name
-        );
-        commands.send_req_reply(
-            SQLQuery(query),
-            move |In(res): In<Result<ArrowIPC<'static>, ErrorResponse>>,
-                  mut time_ranges: ResMut<ComponentTimeRanges>| {
-                // Stay registered until the completion marker (batch: None) so the
-                // request ID is not reused while that marker is still on its way.
-                let done = !res.as_ref().is_ok_and(|ipc| ipc.batch.is_some());
-                if !time_ranges.accepts(generation) {
-                    return done;
+    commands.send_req_reply(
+        DumpTimeRanges,
+        move |In(res): In<Result<DumpTimeRangesResp, ErrorResponse>>,
+              mut time_ranges: ResMut<ComponentTimeRanges>| {
+            if !time_ranges.accepts(generation) {
+                return true;
+            }
+            match res {
+                Ok(resp) => apply_time_ranges(&mut time_ranges, &resp),
+                Err(err) => {
+                    warn!("DumpTimeRanges failed: {}", err.description);
+                    finish_time_range_query(&mut time_ranges);
                 }
-                match res {
-                    Ok(ipc) => {
-                        if let Some(batch_data) = ipc.batch {
-                            let mut decoder = arrow::ipc::reader::StreamDecoder::new();
-                            let mut buffer = arrow::buffer::Buffer::from(batch_data.into_owned());
-                            if let Some(batch) = decoder.decode(&mut buffer).ok().and_then(|b| b) {
-                                process_time_range_and_count(&table_name, &batch, &mut time_ranges);
-                            }
-                        } else {
-                            finish_time_range_query(&mut time_ranges);
-                        }
-                    }
-                    Err(_) => finish_time_range_query(&mut time_ranges),
-                }
-                done
-            },
-        );
-    }
+            }
+            true
+        },
+    );
 }
 
 /// A recording that declares no `simulation_time_step` still has an implicit
@@ -1405,6 +1341,47 @@ mod sample_spacing_tests {
             time_ranges.state,
             TimeRangeQueryState::QueryingSparklines(_)
         ));
+    }
+
+    #[test]
+    fn apply_time_ranges_populates_ranges_counts_and_advances_to_sparklines() {
+        let populated = ComponentId::new("gyro");
+        let empty = ComponentId::new("unused");
+        let mut time_ranges = ComponentTimeRanges {
+            state: TimeRangeQueryState::QueryingTimeRanges(Instant::now()),
+            pending_queries: 1,
+            total_queries: 1,
+            tables_to_query: vec!["gyro".into(), "unused".into()],
+            components_to_query: vec![(populated, "gyro".into()), (empty, "unused".into())],
+            ..Default::default()
+        };
+
+        let resp = DumpTimeRangesResp {
+            ranges: HashMap::from([(
+                populated,
+                impeller_wkt::ComponentTimeRange {
+                    min: Timestamp(100),
+                    max: Timestamp(1_100),
+                    count: 11,
+                },
+            )]),
+        };
+
+        apply_time_ranges(&mut time_ranges, &resp);
+
+        assert_eq!(
+            time_ranges.ranges.get("gyro"),
+            Some(&(Timestamp(100), Timestamp(1_100)))
+        );
+        assert_eq!(time_ranges.row_counts.get("gyro"), Some(&11));
+        assert!(!time_ranges.ranges.contains_key("unused"));
+        assert_eq!(time_ranges.row_counts.get("unused"), Some(&0));
+        assert!(matches!(
+            time_ranges.state,
+            TimeRangeQueryState::QueryingSparklines(_)
+        ));
+        assert_eq!(time_ranges.total_queries, 2);
+        assert_eq!(time_ranges.pending_queries, 0);
     }
 
     fn estimate_app() -> App {

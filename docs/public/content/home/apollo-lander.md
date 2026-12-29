@@ -152,15 +152,19 @@ won't dwell on it here.
 
 The important distinction for SITL is this: **the deterministic physics runs as JAX
 systems, but everything that talks to the outside world happens in a `post_step`
-callback** — plain Python that runs after each tick.
+callback** — plain Python that runs after each telemetry frame.
 
-#### Run real Python every tick: `post_step` and `StepContext`
+#### Run real Python on each telemetry frame: `post_step` and `StepContext`
 
-`world.run(..., post_step=fn)` calls your function after each simulation tick (and
-`pre_step=fn` before it). Your callback receives the tick number and a
+`world.run(..., post_step=fn)` calls your function after each telemetry frame with
+the frame's last simulation tick (and `pre_step=fn` before it with the frame's
+first tick). When `telemetry_rate` equals `simulation_rate` (the default), that is
+every tick; Apollo sets `simulation_rate=120.0` and `telemetry_rate=24.0`, so
+Elodin batches five physics ticks per frame and runs `post_step` at 24 Hz to match
+the guidance rate. Your callback receives the tick number and a
 `StepContext`, which gives you direct read/write access to the simulation database.
 Crucially, **this is normal Python, not JAX** — so you can open sockets, call
-libraries, and manage state across ticks.
+libraries, and manage state across frames.
 
 The Apollo example uses exactly this to drive the live controller (`main.py`,
 abbreviated):

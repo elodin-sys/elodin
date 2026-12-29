@@ -153,6 +153,8 @@ extern "C-unwind" fn decompress_callback(
             rgba,
             width,
             height,
+            source_width: in_width as usize,
+            source_height: in_height as usize,
         };
 
         unsafe {

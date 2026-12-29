@@ -90,9 +90,11 @@ class Noise:
         self.noise_covariance = noise_covariance
         self.bias_drift_covariance = bias_drift_covariance
         self.key = rng.fold_in(rng.key(seed), device)
+        # Separate bias innovations without changing the measurement-noise stream.
+        self.bias_key = rng.fold_in(self.key, 0xB1A5)
 
     def drift_bias(self, bias: jax.Array, tick: SensorTick, dt: float) -> jax.Array:
-        key = rng.fold_in(self.key, tick)
+        key = rng.fold_in(self.bias_key, tick)
         std_dev = jnp.sqrt(self.bias_drift_covariance)
         drift = std_dev * rng.normal(key, shape=bias.shape, dtype=bias.dtype) * dt
         return bias + drift

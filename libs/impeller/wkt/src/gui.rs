@@ -607,7 +607,6 @@ pub enum SchematicElem {
     Line3d(Line3d),
     PointTrails(PointTrails),
     VectorArrow(VectorArrow3d),
-    WorldMesh(WorldMesh),
     Window(WindowSchematic),
     Theme(ThemeConfig),
     Timeline(TimelineConfig),
@@ -694,6 +693,17 @@ pub enum Panel {
     DataOverview(Option<String>),
     VideoStream(VideoStream),
     LogStream(LogStream),
+    TelemetryPanel(TelemetryPanel),
+}
+
+fn gauge_label<'a>(name: Option<&'a str>, eql: &'a str, default: &'a str) -> &'a str {
+    name.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let eql = eql.trim();
+            (!eql.is_empty()).then_some(eql)
+        })
+        .unwrap_or(default)
 }
 
 impl Panel {
@@ -706,9 +716,15 @@ impl Panel {
             Panel::ComponentMonitor(monitor) => {
                 monitor.name.as_deref().unwrap_or(&monitor.component_name)
             }
-            Panel::GeoPositionGauge(gauge) => gauge.name.as_deref().unwrap_or("Position Gauge"),
-            Panel::OrientationGauge(gauge) => gauge.name.as_deref().unwrap_or("Orientation Gauge"),
-            Panel::HorizonGauge(gauge) => gauge.name.as_deref().unwrap_or("Horizon Gauge"),
+            Panel::GeoPositionGauge(gauge) => {
+                gauge_label(gauge.name.as_deref(), &gauge.eql, "Position Gauge")
+            }
+            Panel::OrientationGauge(gauge) => {
+                gauge_label(gauge.name.as_deref(), &gauge.eql, "Orientation Gauge")
+            }
+            Panel::HorizonGauge(gauge) => {
+                gauge_label(gauge.name.as_deref(), &gauge.eql, "Horizon Gauge")
+            }
             Panel::ActionPane(action_pane) => action_pane.name.as_str(),
             Panel::QueryTable(query_table) => query_table.name.as_deref().unwrap_or("Query Table"),
             Panel::QueryPlot(query_plot) => &query_plot.name,
@@ -719,6 +735,7 @@ impl Panel {
             Panel::DataOverview(name) => name.as_deref().unwrap_or("Data Overview"),
             Panel::VideoStream(v) => v.name.as_deref().unwrap_or("Video Stream"),
             Panel::LogStream(l) => l.name.as_deref().unwrap_or("Log Stream"),
+            Panel::TelemetryPanel(t) => t.name.as_deref().unwrap_or("Telemetry"),
         }
     }
 
@@ -1975,36 +1992,6 @@ impl Asset for Object3D {
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[cfg_attr(feature = "bevy", derive(bevy::prelude::Component))]
-pub struct WorldMesh {
-    /// The terrain region identifier (e.g. "death_valley" or "globe").
-    pub region: String,
-
-    /// Optional override for LOD depth.
-    #[serde(default)]
-    pub lod_count: Option<u32>,
-
-    /// Optional translation applied to the terrain root, in meters.
-    #[serde(default)]
-    pub translate: Option<(f64, f64, f64)>,
-
-    /// Optional coordinate frame for the terrain axes.
-    #[serde(default)]
-    pub frame: Option<bevy_geo_frames::GeoFrame>,
-
-    /// Whether the terrain is visible.
-    #[serde(default = "default_true")]
-    pub visible: bool,
-
-    #[serde(default)]
-    pub node_id: NodeId,
-}
-
-impl Asset for WorldMesh {
-    const NAME: &'static str = "world_mesh";
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-#[cfg_attr(feature = "bevy", derive(bevy::prelude::Component))]
 pub struct ComponentMonitor {
     /// The component name that we are monitoring.
     ///
@@ -2143,6 +2130,99 @@ impl DisplayFrame {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayShape {
+    #[default]
+    Ring,
+    Circle,
+    Cross,
+    Plus,
+    Diamond,
+    Box,
+}
+
+impl OverlayShape {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ring => "ring",
+            Self::Circle => "circle",
+            Self::Cross => "cross",
+            Self::Plus => "plus",
+            Self::Diamond => "diamond",
+            Self::Box => "box",
+        }
+    }
+
+    pub fn from_str_ci(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "ring" => Some(Self::Ring),
+            "circle" | "dot" => Some(Self::Circle),
+            "cross" | "x" => Some(Self::Cross),
+            "plus" | "+" => Some(Self::Plus),
+            "diamond" => Some(Self::Diamond),
+            "box" | "rect" => Some(Self::Box),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub enum VideoOverlay {
+    Marker {
+        pos: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<String>,
+        #[serde(default)]
+        shape: OverlayShape,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radius: Option<f32>,
+        #[serde(default = "default_overlay_color")]
+        color: Color,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_width: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label_eql: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        highlight_eql: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        highlight_mask: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        highlight_color: Option<Color>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter_eql: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_age_ms: Option<u64>,
+    },
+    Ellipse {
+        center: String,
+        covariance: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confidence: Option<f64>,
+        #[serde(default = "default_overlay_color")]
+        color: Color,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_width: Option<f32>,
+        #[serde(default)]
+        dashed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_age_ms: Option<u64>,
+    },
+}
+
+fn default_overlay_color() -> Color {
+    Color::WHITE
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct VideoStream {
     /// Message name of the frames: H.264 access units, or raw pixels when a
@@ -2150,6 +2230,19 @@ pub struct VideoStream {
     pub msg_name: String,
     /// Display name for the tile
     pub name: Option<String>,
+    /// Pixel space of the overlay coordinates. Defaults to the video's own size,
+    /// which is only known once a frame arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// EQL `(entrance_ns, latency_ns)` or `capture_ns`: shows the frame captured
+    /// then, instead of the one at the playhead
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_time_eql: Option<String>,
+    /// Declarative 2D telemetry overlays drawn in source-image pixel space
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlays: Vec<VideoOverlay>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -2158,6 +2251,135 @@ pub struct LogStream {
     pub msg_name: String,
     /// Display name for the tile
     pub name: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryFormat {
+    #[default]
+    Scalar,
+    Enum,
+    Age,
+    LatencyAge,
+    Uv,
+    Size2d,
+    Vec3,
+    CountPositive,
+    Cov2dAxes,
+    AltEcef,
+    AttCovNed,
+    AttErrNed,
+    CamGeom,
+    CamProjUv,
+}
+
+impl TelemetryFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Enum => "enum",
+            Self::Age => "age",
+            Self::LatencyAge => "latency_age",
+            Self::Uv => "uv",
+            Self::Size2d => "size2d",
+            Self::Vec3 => "vec3",
+            Self::CountPositive => "count_positive",
+            Self::Cov2dAxes => "cov2d_axes",
+            Self::AltEcef => "alt_ecef",
+            Self::AttCovNed => "att_cov_ned",
+            Self::AttErrNed => "att_err_ned",
+            Self::CamGeom => "cam_geom",
+            Self::CamProjUv => "cam_proj_uv",
+        }
+    }
+
+    pub fn from_str_ci(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "scalar" => Some(Self::Scalar),
+            "enum" => Some(Self::Enum),
+            "age" => Some(Self::Age),
+            "latency_age" => Some(Self::LatencyAge),
+            "uv" => Some(Self::Uv),
+            "size2d" => Some(Self::Size2d),
+            "vec3" => Some(Self::Vec3),
+            "count_positive" => Some(Self::CountPositive),
+            "cov2d_axes" => Some(Self::Cov2dAxes),
+            "alt_ecef" => Some(Self::AltEcef),
+            "att_cov_ned" => Some(Self::AttCovNed),
+            "att_err_ned" => Some(Self::AttErrNed),
+            "cam_geom" => Some(Self::CamGeom),
+            "cam_proj_uv" => Some(Self::CamProjUv),
+            _ => None,
+        }
+    }
+
+    /// Whether the readout depends on a camera, so `cam_params` is required.
+    pub fn needs_camera(self) -> bool {
+        matches!(self, Self::CamGeom | Self::CamProjUv)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+pub struct TelemetryField {
+    pub label: String,
+    pub eql: String,
+    #[serde(default)]
+    pub column: u8,
+    #[serde(default)]
+    pub format: TelemetryFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub signed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enum_map: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitmask: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_eql: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_eql: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_ms: Option<u64>,
+    /// Optional `[fx, fy, cx, cy, width, height, yaw_c2b_deg, pitch_c2b_deg, roll_c2b_deg]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cam_params: Option<[f64; 9]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoid_undulation_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Color>,
+}
+
+fn default_section_columns() -> u8 {
+    1
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct TelemetrySection {
+    pub title: String,
+    #[serde(default = "default_section_columns")]
+    pub columns: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub col_titles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<TelemetryField>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct TelemetryPanel {
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
+    #[serde(default = "default_true")]
+    pub hide_empty: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<TelemetrySection>,
 }
 
 fn default_format() -> String {
@@ -2556,5 +2778,26 @@ mod tests {
             artifact.hash_payload().unwrap(),
             artifact.hash_payload().unwrap()
         );
+    }
+
+    #[test]
+    fn gauge_panel_label_falls_back_from_name_to_eql_to_default() {
+        let mut gauge = HorizonGauge {
+            eql: "bdx.world_pos".into(),
+            source: None,
+            reference: None,
+            name: Some("ADI".into()),
+            node_id: NodeId::default(),
+        };
+        assert_eq!(Panel::HorizonGauge(gauge.clone()).label(), "ADI");
+
+        gauge.name = None;
+        assert_eq!(Panel::HorizonGauge(gauge.clone()).label(), "bdx.world_pos");
+
+        gauge.name = Some("  ".into());
+        assert_eq!(Panel::HorizonGauge(gauge.clone()).label(), "bdx.world_pos");
+
+        gauge.eql = "  ".into();
+        assert_eq!(Panel::HorizonGauge(gauge).label(), "Horizon Gauge");
     }
 }

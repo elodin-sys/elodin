@@ -190,14 +190,6 @@ assets/
   color_schemes/             # optional UI themes (not copied into DB by name alone)
     default_dark.json
     default_light.json
-
-  terrains/
-    planar/<region>/         # world_mesh region="<region>"
-      region.toml            # optional; built-in presets exist
-      config.tc              # preprocess output
-      data/height/<tile>.bin
-      data/albedo/<tile>.bin
-    spherical/               # globe-style terrain
 ```
 
 | Folder | Purpose | Referenced by |
@@ -206,7 +198,6 @@ assets/
 | `schematics/` | KDL schematics & window subtrees | Active key `schematics/main.kdl`; `window path="…"` |
 | `skyboxes/` | Cubemap skyboxes | `skybox name="…"` + `manifest.ron` |
 | `color_schemes/` | Editor theme JSON | `theme scheme=…` (local only; built-ins need no files) |
-| `terrains/` | Planar / spherical `world_mesh` atlases | `world_mesh "death_valley"` etc. |
 
 **Agent tips:**
 - Prefer paths relative to the asset root (`path="edu-450-v2-drone.glb"`), not filesystem paths outside it.

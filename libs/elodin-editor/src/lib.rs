@@ -73,6 +73,7 @@ pub struct Coordinate(pub Option<GeoFrame>);
 
 /// `navigator.gpu` is not a usable adapter. Brave defines the property and
 /// still returns null from `requestAdapter()`, and wgpu then refuses WebGL.
+/// Linux Chrome does the same until Vulkan is enabled.
 #[cfg(target_arch = "wasm32")]
 static WASM_WEBGPU_ADAPTER: AtomicBool = AtomicBool::new(false);
 
@@ -84,12 +85,26 @@ static WASM_WEBGPU_ADAPTER: AtomicBool = AtomicBool::new(false);
 pub async fn prepare_wasm_graphics() {
     let available = wgpu::util::is_browser_webgpu_supported().await;
     WASM_WEBGPU_ADAPTER.store(available, Ordering::Relaxed);
-    let message: &str = if available {
-        "elodin-web: graphics backends WebGPU | WebGL"
+    let message = wasm_graphics_probe_message(available, browser_defines_navigator_gpu());
+    if available {
+        web_sys::console::log_1(&message.into());
     } else {
-        "elodin-web: no WebGPU adapter; graphics backend WebGL"
+        web_sys::console::warn_1(&message.into());
+    }
+}
+
+/// `navigator.gpu` exists. A null `requestAdapter()` is a different failure
+/// from a browser that never defined the property.
+#[cfg(target_arch = "wasm32")]
+fn browser_defines_navigator_gpu() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
     };
-    web_sys::console::log_1(&message.into());
+    let navigator = window.navigator();
+    let key = wasm_bindgen::JsValue::from_str("gpu");
+    js_sys::Reflect::get(navigator.as_ref(), &key)
+        .ok()
+        .is_some_and(|gpu| !gpu.is_undefined() && !gpu.is_null())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -103,6 +118,27 @@ pub(crate) fn wasm_render_backends(webgpu_adapter: bool) -> wgpu::Backends {
         wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL
     } else {
         wgpu::Backends::GL
+    }
+}
+
+/// Console line for the wasm graphics probe.
+///
+/// `navigator_gpu` is whether the browser defined `navigator.gpu`. Linux Chrome
+/// and Brave define it and still return null from `requestAdapter()` until
+/// Vulkan and ANGLE share one device.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+pub(crate) fn wasm_graphics_probe_message(
+    adapter_available: bool,
+    navigator_gpu: bool,
+) -> &'static str {
+    if adapter_available {
+        "elodin-web: graphics backends WebGPU | WebGL"
+    } else if navigator_gpu {
+        "elodin-web: navigator.gpu is present but requestAdapter() returned null; graphics backend WebGL. \
+         Linux Chrome and Brave need Vulkan, Default ANGLE Vulkan, and Vulkan from ANGLE \
+         (--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE). Thruster particles require WebGPU."
+    } else {
+        "elodin-web: no navigator.gpu; graphics backend WebGL. Thruster particles require WebGPU."
     }
 }
 
@@ -148,6 +184,22 @@ mod wasm_backend_tests {
     #[test]
     fn missing_adapter_is_webgl_only() {
         assert_eq!(wasm_render_backends(false), wgpu::Backends::GL);
+    }
+
+    #[test]
+    fn probe_message_names_the_linux_null_adapter_case() {
+        use super::wasm_graphics_probe_message;
+
+        assert_eq!(
+            wasm_graphics_probe_message(true, true),
+            "elodin-web: graphics backends WebGPU | WebGL"
+        );
+        let null_adapter = wasm_graphics_probe_message(false, true);
+        assert!(null_adapter.contains("requestAdapter() returned null"));
+        assert!(null_adapter.contains("Vulkan,DefaultANGLEVulkan,VulkanFromANGLE"));
+        let missing = wasm_graphics_probe_message(false, false);
+        assert!(missing.contains("no navigator.gpu"));
+        assert!(!missing.contains("requestAdapter()"));
     }
 }
 
@@ -265,7 +317,7 @@ mod stream_filter {
         #[default]
         FullResolution,
         /// Limit the headless render-server stream to its fastest camera.
-        #[cfg_attr(not(target_family = "unix"), allow(dead_code))]
+        #[allow(dead_code)]
         CameraMaxFps,
     }
 
@@ -801,7 +853,7 @@ impl Plugin for EditorPlugin {
             })
             .add_plugins(plugins::gpu_info::GpuInfoPlugin);
         #[cfg(target_arch = "wasm32")]
-        app.add_plugins(plugins::wasm_shadows::plugin);
+        app.add_plugins(plugins::wasm_shaders::plugin);
         // After DefaultPlugins so the render app exists for the external-texture upload.
         #[cfg(target_family = "wasm")]
         app.add_plugins(webcodecs_video::bevy::WebcodecsVideoPlugin)
@@ -922,7 +974,7 @@ impl Plugin for EditorPlugin {
             )
             .add_systems(
                 Update,
-                impeller_bevy::backfill_cache.after(crate::ui::plot::update_series_fetch_priority),
+                impeller_bevy::backfill_cache.after(crate::ui::plot::queue_timestamp_read),
             )
             .add_systems(
                 Update,
@@ -944,6 +996,8 @@ impl Plugin for EditorPlugin {
                 Update,
                 (
                     ui::gauges::compile_gauge_exprs,
+                    ui::video_overlay::compile_video_overlays,
+                    ui::telemetry_panel::compile_telemetry_panels,
                     retry_viewport_eql_compile,
                     ui::schematic::retry_pending_graphs,
                 )
@@ -996,8 +1050,6 @@ impl Plugin for EditorPlugin {
             .add_plugins(bevy_mat3_material::Mat3MaterialPlugin)
             .add_plugins(rim_glow_material::RimGlowMaterialPlugin)
             .add_plugins(object_3d::Object3DPlugin);
-        #[cfg(not(target_family = "wasm"))]
-        app.add_plugins(plugins::world_mesh::EditorWorldMeshPlugin);
         app.add_plugins(GeoFramePlugin {
             apply_transforms: false,
             ..default()
@@ -2250,6 +2302,7 @@ struct SeriesStoreReconnect<'w> {
     msg_handlers: ResMut<'w, MsgRequestIdHandlers>,
     req_handlers: ResMut<'w, RequestIdHandlers>,
     req_queue: Option<ResMut<'w, impeller_bevy::RequestQueue>>,
+    msg_queue: Option<ResMut<'w, impeller_bevy::MsgRequestQueue>>,
     packet_id_handlers: ResMut<'w, PacketIdHandlers>,
     telemetry_cache: ResMut<'w, impeller_bevy::TelemetryCache>,
     backfill_state: ResMut<'w, impeller_bevy::BackfillState>,
@@ -2295,6 +2348,9 @@ pub(crate) fn sync_series_store_session_from_db_config(
     if let Some(queue) = series.req_queue.as_mut() {
         queue.cancel(&mut editor_ui.commands);
     }
+    if let Some(queue) = series.msg_queue.as_mut() {
+        queue.cancel(&mut editor_ui.commands);
+    }
     hard_clear_series_store(
         &mut series.telemetry_cache,
         &mut series.backfill_state,
@@ -2337,6 +2393,9 @@ fn clear_state_new_connection(
         &mut series.visible_prefetch,
     );
     if let Some(queue) = series.req_queue.as_mut() {
+        queue.cancel(&mut editor_ui.commands);
+    }
+    if let Some(queue) = series.msg_queue.as_mut() {
         queue.cancel(&mut editor_ui.commands);
     }
 
@@ -2538,6 +2597,14 @@ fn resolve_time_range_anchors(
     } else {
         full_latest
     };
+    // At the first sample, a playhead-relative half-open window would be
+    // empty. Include that one timestamp so a rewind replaces the previous
+    // display and fetch ranges, even while playback is paused.
+    let selected_latest = if selected_latest == earliest && earliest < db_latest {
+        Timestamp(earliest.0 + 1)
+    } else {
+        selected_latest
+    };
     let selected = behavior.calculate_selected_range(earliest, selected_latest);
     (full_range, selected)
 }
@@ -2690,6 +2757,13 @@ impl TimeRangeBehavior {
             (self.start, self.end),
             (Offset::Latest(_), Offset::Latest(_))
         )
+    }
+
+    /// True when the window's right edge moves with the newest sample: always
+    /// for `FULL RANGE`, and for `LAST_*` only while LIVE pins the playhead there.
+    pub(crate) const fn tracks_live_edge(self, following_latest: bool) -> bool {
+        matches!(self.end, Offset::Latest(d) if d.is_zero())
+            && (!self.is_trailing_window() || following_latest)
     }
 
     /// Parse a schematic `timeline range=...` value into a time-window behavior.
@@ -2908,6 +2982,23 @@ mod time_range_tests {
     }
 
     #[test]
+    fn rewind_to_first_sample_selects_a_nonempty_window() {
+        let first = timestamp_secs(100);
+        let last = timestamp_secs(200);
+        for (behavior, replay) in [
+            (TimeRangeBehavior::LAST_30S, false),
+            (TimeRangeBehavior::LAST_30S, true),
+            (TimeRangeBehavior::FULL, true),
+        ] {
+            let (_, selected) = resolve_time_range_anchors(first, last, first, behavior, replay);
+            assert_eq!(selected, Ok(first..Timestamp(first.0 + 1)));
+        }
+        let (_, full) =
+            resolve_time_range_anchors(first, last, first, TimeRangeBehavior::FULL, false);
+        assert_eq!(full, Ok(first..last));
+    }
+
+    #[test]
     fn non_replay_full_mid_playhead_keeps_full_db_selection() {
         let earliest = timestamp_secs(0);
         let db_latest = timestamp_secs(100);
@@ -2965,6 +3056,22 @@ mod time_range_tests {
         assert!(TimeRangeBehavior::LAST_5S.is_trailing_window());
         assert!(TimeRangeBehavior::last(Duration::from_secs(7)).is_trailing_window());
         assert!(!TimeRangeBehavior::FULL.is_trailing_window());
+    }
+
+    #[test]
+    fn tracks_live_edge_needs_live_only_for_trailing_windows() {
+        let fixed = TimeRangeBehavior {
+            start: Offset::Earliest(Duration::ZERO),
+            end: Offset::Fixed(timestamp_secs(10)),
+        };
+        for (behavior, playhead, live) in [
+            (TimeRangeBehavior::FULL, true, true),
+            (TimeRangeBehavior::LAST_5S, false, true),
+            (fixed, false, false),
+        ] {
+            assert_eq!(behavior.tracks_live_edge(false), playhead, "{behavior}");
+            assert_eq!(behavior.tracks_live_edge(true), live, "{behavior}");
+        }
     }
 
     #[test]

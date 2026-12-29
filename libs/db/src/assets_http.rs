@@ -595,6 +595,23 @@ pub(crate) fn is_reserved_asset_key(key: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn metadata_etag(meta: &std::fs::Metadata) -> Option<String> {
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    Some(format!("\"{mtime:x}-{ino:x}-{}\"", meta.len()))
+}
+
 fn asset_etag(bytes: &[u8]) -> String {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
@@ -646,7 +663,13 @@ fn resolve_byte_range(header: &str, len: u64) -> Result<Option<(u64, u64)>, ()> 
 }
 
 enum AssetBody {
-    Full(Vec<u8>),
+    Full {
+        bytes: Vec<u8>,
+        etag: String,
+    },
+    NotModified {
+        etag: String,
+    },
     Partial {
         bytes: Vec<u8>,
         start: u64,
@@ -658,11 +681,24 @@ enum AssetBody {
     },
 }
 
+fn etag_matches(if_none_match: Option<&str>, etag: &str) -> bool {
+    if_none_match.is_some_and(|inm| {
+        inm.split(',')
+            .map(str::trim)
+            .any(|tag| tag == etag || tag == "*")
+    })
+}
+
 /// Read an asset, seeking to a single byte range instead of loading the file
 /// when the request asks for one.
-fn read_asset_body(path: PathBuf, range: Option<String>) -> io::Result<AssetBody> {
+fn read_asset_body(
+    path: PathBuf,
+    range: Option<String>,
+    if_none_match: Option<String>,
+) -> io::Result<AssetBody> {
     let mut file = File::open(path)?;
-    let total = file.metadata()?.len();
+    let meta = file.metadata()?;
+    let total = meta.len();
     let span = match range
         .as_deref()
         .map(|header| resolve_byte_range(header, total))
@@ -672,9 +708,21 @@ fn read_asset_body(path: PathBuf, range: Option<String>) -> io::Result<AssetBody
         Some(Ok(None)) | None => None,
     };
     let Some((start, end)) = span else {
-        let mut bytes = Vec::new();
+        if let Some(etag) = metadata_etag(&meta) {
+            if etag_matches(if_none_match.as_deref(), &etag) {
+                return Ok(AssetBody::NotModified { etag });
+            }
+            let mut bytes = Vec::with_capacity(total as usize);
+            file.read_to_end(&mut bytes)?;
+            return Ok(AssetBody::Full { bytes, etag });
+        }
+        let mut bytes = Vec::with_capacity(total as usize);
         file.read_to_end(&mut bytes)?;
-        return Ok(AssetBody::Full(bytes));
+        let etag = asset_etag(&bytes);
+        if etag_matches(if_none_match.as_deref(), &etag) {
+            return Ok(AssetBody::NotModified { etag });
+        }
+        return Ok(AssetBody::Full { bytes, etag });
     };
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = vec![0u8; (end - start + 1) as usize];
@@ -716,22 +764,16 @@ async fn get_asset(
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    match tokio::task::spawn_blocking(move || read_asset_body(full, range)).await {
-        Ok(Ok(AssetBody::Full(bytes))) => {
-            let etag = asset_etag(&bytes);
-            if let Some(inm) = if_none_match.as_deref()
-                && inm
-                    .split(',')
-                    .map(str::trim)
-                    .any(|tag| tag == etag || tag == "*")
-            {
-                let mut res = StatusCode::NOT_MODIFIED.into_response();
-                if let Ok(val) = HeaderValue::from_str(&etag) {
-                    res.headers_mut().insert(header::ETAG, val);
-                }
-                accept_ranges(&mut res);
-                return res;
+    match tokio::task::spawn_blocking(move || read_asset_body(full, range, if_none_match)).await {
+        Ok(Ok(AssetBody::NotModified { etag })) => {
+            let mut res = StatusCode::NOT_MODIFIED.into_response();
+            if let Ok(val) = HeaderValue::from_str(&etag) {
+                res.headers_mut().insert(header::ETAG, val);
             }
+            accept_ranges(&mut res);
+            res
+        }
+        Ok(Ok(AssetBody::Full { bytes, etag })) => {
             let mut res = bytes.into_response();
             if let Ok(val) = HeaderValue::from_str(&etag) {
                 res.headers_mut().insert(header::ETAG, val);

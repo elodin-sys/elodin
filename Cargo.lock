@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "aleph-serial-bridge"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "blackbox",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "aleph-setup"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "fastrand 1.9.0",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "aleph-status"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "db-macros",
@@ -897,20 +897,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-watcher"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74775c968d086c9d1fcf647270d79a469762dad4df4fc180f4511bea9dbba0cb"
-dependencies = [
- "async-trait",
- "notify 5.2.0",
- "serde",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "async_shared"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1220,17 +1206,16 @@ dependencies = [
 [[package]]
 name = "bbqueue"
 version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68917624e17aad88607cb5a5936f6da9b607c48c711e4e9ed101e7189aed28c2"
 dependencies = [
  "const-init",
- "critical-section",
  "maitake-sync 0.3.0",
- "portable-atomic",
- "tokio",
 ]
 
 [[package]]
 name = "betaflight-sitl-controller"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
@@ -1256,8 +1241,8 @@ dependencies = [
 
 [[package]]
 name = "bevy-cesium"
-version = "0.5.7"
-source = "git+https://github.com/elodin-sys/bevy-cesium?rev=18cbe4b26235d5127fdaab08334ef127a2595b11#18cbe4b26235d5127fdaab08334ef127a2595b11"
+version = "0.6.0"
+source = "git+https://github.com/elodin-sys/bevy-cesium?rev=9958d1b14a0469962610d816bd91add07d92abf9#9958d1b14a0469962610d816bd91add07d92abf9"
 dependencies = [
  "bevy",
  "cxx",
@@ -1332,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "bevy_ai_skybox"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "bevy",
  "chrono",
@@ -2935,30 +2920,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bevy_world_mesh"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "bevy",
- "big_space",
- "bincode",
- "bitflags 2.13.2",
- "bytemuck",
- "image",
- "indicatif 0.18.6",
- "itertools 0.12.1",
- "lru",
- "ndarray 0.15.6",
- "noise",
- "rayon",
- "serde",
- "tiff 0.9.1",
- "toml 0.8.23",
- "ureq 2.12.1",
-]
-
-[[package]]
 name = "bevy_world_serialization"
 version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2987,7 +2948,6 @@ source = "git+https://github.com/aevyrie/big_space?rev=5f255228e9b4ff30756347b80
 dependencies = [
  "async-channel",
  "bevy_app",
- "bevy_camera",
  "bevy_color",
  "bevy_ecs",
  "bevy_gizmos",
@@ -3021,26 +2981,6 @@ name = "bimap"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230c5f1ca6a325a32553f8640d31ac9b49f2411e901e427570154868b46da4f7"
-
-[[package]]
-name = "bincode"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36eaf5d7b090263e8150820482d5d93cd964a81e4019913c972f4edcc6edb740"
-dependencies = [
- "bincode_derive",
- "serde",
- "unty",
-]
-
-[[package]]
-name = "bincode_derive"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf95709a440f45e986983918d0e8a1f30a9b1df04918fc828670606804ac3c09"
-dependencies = [
- "virtue",
-]
 
 [[package]]
 name = "bindgen"
@@ -3212,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "blackbox"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "zerocopy",
 ]
@@ -3890,18 +3830,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "console"
-version = "0.16.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e96a4956774c13c126a8b5af4daa79384f4d826534c95a02d76afb39e2ab64e3"
-dependencies = [
- "encode_unicode",
- "libc",
- "unicode-width 0.2.2",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "console-api"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4325,7 +4253,7 @@ dependencies = [
 
 [[package]]
 name = "cranelift-mlir"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -5374,7 +5302,7 @@ dependencies = [
 
 [[package]]
 name = "db-macros"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "convert_case 0.6.0",
  "darling 0.20.11",
@@ -5717,7 +5645,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elodin"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "base64 0.22.1",
  "bevy",
@@ -5760,7 +5688,7 @@ dependencies = [
 
 [[package]]
 name = "elodin-db"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -5858,7 +5786,7 @@ dependencies = [
 
 [[package]]
 name = "elodin-db-tests"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "arrow",
  "elodin-db",
@@ -5882,7 +5810,7 @@ dependencies = [
 
 [[package]]
 name = "elodin-editor"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "ab_glyph",
  "arc-swap",
@@ -5902,7 +5830,6 @@ dependencies = [
  "bevy_mat3_material",
  "bevy_picking",
  "bevy_render",
- "bevy_world_mesh",
  "big_space",
  "bitvec",
  "const-fnv1a-hash",
@@ -5980,7 +5907,7 @@ dependencies = [
 
 [[package]]
 name = "elodin-macros"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "convert_case 0.6.0",
  "darling 0.20.11",
@@ -5992,7 +5919,7 @@ dependencies = [
 
 [[package]]
 name = "elodin-model"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "cc",
  "cranelift-mlir",
@@ -6004,7 +5931,7 @@ dependencies = [
 
 [[package]]
 name = "elodin-web"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "bevy",
  "console_error_panic_hook",
@@ -6017,7 +5944,7 @@ dependencies = [
 
 [[package]]
 name = "elodin-witness"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "blake3",
  "serde",
@@ -6234,7 +6161,7 @@ checksum = "f8970033a4282a7bcf899b38b5ed3a58b732fe093d03785d58648515d8d309da"
 
 [[package]]
 name = "eql"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "bevy_geo_frames",
  "bevy_math",
@@ -7079,7 +7006,7 @@ version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc7f0ce6237abcc0523f2a5502b1e3fe5802daaae47ac14e166fe49551301ea9"
 dependencies = [
- "inotify 0.11.5",
+ "inotify",
  "js-sys",
  "libc",
  "libudev-sys",
@@ -7204,19 +7131,6 @@ name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
-
-[[package]]
-name = "globset"
-version = "0.4.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07c34a9410465b45bd9787443bc7370f37735bad04b0f0cd57ff1a3186c98988"
-dependencies = [
- "aho-corasick",
- "bstr",
- "log",
- "regex-automata",
- "regex-syntax",
-]
 
 [[package]]
 name = "gloo-timers"
@@ -7359,7 +7273,7 @@ checksum = "b40ca9252762c466af32d0b1002e91e4e1bc5398f77455e55474deb466355ff5"
 
 [[package]]
 name = "gst-elodin-plugin"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "gst-plugin-version-helper",
@@ -7553,7 +7467,7 @@ dependencies = [
 
 [[package]]
 name = "hamann-chen-line"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
@@ -7613,8 +7527,6 @@ version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
- "allocator-api2",
- "equivalent",
  "foldhash 0.1.5",
 ]
 
@@ -7929,7 +7841,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.10",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -8161,22 +8073,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ignore"
-version = "0.4.33"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00b69833ed729dc5aa7d19541d96d6cf8e9137194207a04916d658e43168402f"
-dependencies = [
- "crossbeam-deque",
- "globset",
- "log",
- "memchr",
- "regex-automata",
- "same-file",
- "walkdir",
- "winapi-util",
-]
-
-[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8195,7 +8091,7 @@ dependencies = [
  "ravif",
  "rayon",
  "rgb",
- "tiff 0.11.3",
+ "tiff",
  "zune-core",
  "zune-jpeg",
 ]
@@ -8218,7 +8114,7 @@ checksum = "6e44b0a4eaa4c82f441d50a963f2d5f05a787240aeee097597033e72accfd22f"
 
 [[package]]
 name = "impeller"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "bevy",
  "const-fnv1a-hash",
@@ -8242,7 +8138,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-bbq"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "bbqueue",
  "impeller",
@@ -8251,7 +8147,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-bevy"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "address",
  "bbqueue",
@@ -8283,7 +8179,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-cli"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -8312,7 +8208,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-frame"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "cobs 0.2.3",
  "impeller",
@@ -8320,7 +8216,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-kdl"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "bevy_geo_frames",
  "impeller",
@@ -8336,7 +8232,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-stellar"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "bbqueue",
  "fastrand 2.5.0",
@@ -8357,7 +8253,7 @@ dependencies = [
 
 [[package]]
 name = "impeller-wkt"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "bevy",
  "bevy_geo_frames",
@@ -8442,23 +8338,10 @@ version = "0.17.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "183b3088984b400f4cfac3620d5e076c84da5364016b4f49473de574b2586235"
 dependencies = [
- "console 0.15.11",
+ "console",
  "number_prefix",
  "portable-atomic",
  "unicode-width 0.2.2",
- "web-time",
-]
-
-[[package]]
-name = "indicatif"
-version = "0.18.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9433806cd6b4ec1aba79c021c7e4c58fb4c3b9977c085062e611ac929998fb0c"
-dependencies = [
- "console 0.16.6",
- "portable-atomic",
- "unicode-width 0.2.2",
- "unit-prefix",
  "web-time",
 ]
 
@@ -8476,17 +8359,6 @@ name = "inflections"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a257582fdcde896fd96463bf2d40eefea0580021c0712a0e2b028b60b47a837a"
-
-[[package]]
-name = "inotify"
-version = "0.9.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8069d3ec154eb856955c1c0fbffefbf5f3c40a104ec912d4797314c1801abff"
-dependencies = [
- "bitflags 1.3.2",
- "inotify-sys",
- "libc",
-]
 
 [[package]]
 name = "inotify"
@@ -8516,7 +8388,7 @@ checksum = "d57a1694cff80cdd6c8a4cae63984578e2617528d3c266e53f56dfd3e279e9f7"
 
 [[package]]
 name = "inscriber"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
@@ -8817,12 +8689,6 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
 ]
-
-[[package]]
-name = "jpeg-decoder"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
 
 [[package]]
 name = "js-sys"
@@ -9207,7 +9073,7 @@ dependencies = [
 
 [[package]]
 name = "lqr"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
@@ -9222,15 +9088,6 @@ dependencies = [
  "serde",
  "stellarator",
  "zerocopy",
-]
-
-[[package]]
-name = "lru"
-version = "0.12.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "234cf4f4a04dc1f57e24b96cc0cd600cf2af460d4161ac5ecdd0af8e1f3b2a38"
-dependencies = [
- "hashbrown 0.15.5",
 ]
 
 [[package]]
@@ -9415,7 +9272,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d77c365d697828821727b9bc09e6bc3c518b8c63804e79e1be5a5ae091a7c5f"
 dependencies = [
  "cordyceps",
- "critical-section",
  "loom",
  "mutex-traits",
  "mycelium-bitfield",
@@ -9518,7 +9374,7 @@ dependencies = [
 
 [[package]]
 name = "mekf"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
@@ -9749,18 +9605,17 @@ dependencies = [
 
 [[package]]
 name = "monte-carlo"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "chrono",
  "csv",
  "glob",
- "indicatif 0.17.11",
+ "indicatif",
  "miette 7.6.0",
  "nix 0.29.0",
  "s10",
  "serde",
  "serde_json",
- "stellarator",
  "sysinfo 0.34.2",
  "tempfile",
  "thiserror 2.0.21",
@@ -9845,7 +9700,7 @@ checksum = "fd20c287ed0dab57c8ee6bb2c4dc6b6c5d9634a9625bf5099647136d10b579cc"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
- "indicatif 0.17.11",
+ "indicatif",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -10031,19 +9886,6 @@ dependencies = [
 
 [[package]]
 name = "ndarray"
-version = "0.15.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adb12d4e967ec485a5f71c6311fe28158e9d6f4bc4a447b474184d0f91a8fa32"
-dependencies = [
- "matrixmultiply",
- "num-complex",
- "num-integer",
- "num-traits",
- "rawpointer",
-]
-
-[[package]]
-name = "ndarray"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "882ed72dce9365842bf196bdeedf5055305f11fc8c03dee7bb0194a6cad34841"
@@ -10164,17 +10006,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
-name = "noise"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6da45c8333f2e152fc665d78a380be060eb84fad8ca4c9f7ac8ca29216cff0cc"
-dependencies = [
- "num-traits",
- "rand 0.8.8",
- "rand_xorshift 0.3.0",
-]
-
-[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10216,31 +10047,13 @@ dependencies = [
 
 [[package]]
 name = "notify"
-version = "5.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "729f63e1ca555a43fe3efa4f3efdf4801c479da85b432242a7b726f353c88486"
-dependencies = [
- "bitflags 1.3.2",
- "crossbeam-channel",
- "filetime",
- "fsevent-sys",
- "inotify 0.9.6",
- "kqueue",
- "libc",
- "mio 0.8.11",
- "walkdir",
- "windows-sys 0.45.0",
-]
-
-[[package]]
-name = "notify"
 version = "8.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4d3d07927151ff8575b7087f245456e549fea62edf0ec4e565a5ee50c8402bc3"
 dependencies = [
  "bitflags 2.13.2",
  "fsevent-sys",
- "inotify 0.11.5",
+ "inotify",
  "kqueue",
  "libc",
  "log",
@@ -10258,7 +10071,7 @@ checksum = "c02b49179cfebc9932238d04d6079912d26de0379328872846118a0fa0dbb302"
 dependencies = [
  "file-id",
  "log",
- "notify 8.2.0",
+ "notify",
  "notify-types",
  "walkdir",
 ]
@@ -10283,7 +10096,7 @@ dependencies = [
 
 [[package]]
 name = "nox"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "approx",
  "bevy_math",
@@ -10312,14 +10125,14 @@ dependencies = [
 
 [[package]]
 name = "nox-array"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "zerocopy",
 ]
 
 [[package]]
 name = "nox-frames"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "approx",
  "hifitime",
@@ -10329,7 +10142,7 @@ dependencies = [
 
 [[package]]
 name = "nox-py"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "approx",
  "arrow",
@@ -10350,11 +10163,11 @@ dependencies = [
  "impeller-kdl",
  "impeller-stellar",
  "impeller-wkt",
- "indicatif 0.17.11",
+ "indicatif",
  "libloading",
  "miette 7.6.0",
  "muxide",
- "ndarray 0.16.1",
+ "ndarray",
  "nox",
  "numpy",
  "openh264",
@@ -10543,7 +10356,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b94caae805f998a07d33af06e6a3891e38556051b8045c615470a71590e13e78"
 dependencies = [
  "libc",
- "ndarray 0.16.1",
+ "ndarray",
  "num-complex",
  "num-integer",
  "num-traits",
@@ -11733,7 +11546,7 @@ dependencies = [
 
 [[package]]
 name = "postcard-c-codegen"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "clap 4.6.7",
  "convert_case 0.6.0",
@@ -12017,7 +11830,7 @@ dependencies = [
  "core_detect",
  "num-traits",
  "rand 0.10.3",
- "rand_xorshift 0.5.0",
+ "rand_xorshift",
  "regex-syntax",
  "rusty-fork",
  "tempfile",
@@ -12506,15 +12319,6 @@ dependencies = [
 
 [[package]]
 name = "rand_xorshift"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d25bf25ec5ae4a3f1b92f929810509a2f53d7dca2f50b794ff57e3face536c8f"
-dependencies = [
- "rand_core 0.6.4",
-]
-
-[[package]]
-name = "rand_xorshift"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
@@ -12639,19 +12443,11 @@ dependencies = [
 
 [[package]]
 name = "rc-jet-controller"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
- "anyhow",
- "clap 4.6.7",
- "colored",
  "device_query",
  "gilrs",
- "impeller",
- "impeller-stellar",
- "impeller-wkt",
- "stellarator",
- "tracing",
- "tracing-subscriber",
+ "libc",
 ]
 
 [[package]]
@@ -12918,7 +12714,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
- "webpki-roots 1.0.10",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -13023,7 +12819,7 @@ dependencies = [
 
 [[package]]
 name = "roci"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "bbqueue",
@@ -13049,7 +12845,7 @@ dependencies = [
 
 [[package]]
 name = "roci-adcs"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "approx",
  "nox",
@@ -13122,14 +12918,14 @@ dependencies = [
 
 [[package]]
 name = "rtsp-ingest"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rtsp-streamer"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
@@ -13317,22 +13113,19 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "s10"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
- "async-watcher",
  "cargo_metadata",
  "clap 4.6.7",
  "futures",
- "futures-lite",
- "ignore",
  "miette 7.6.0",
  "nix 0.29.0",
  "nu-ansi-term 0.49.0",
  "serde",
- "smallvec",
  "stellarator",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
@@ -14095,7 +13888,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stellarator"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "blocking",
  "futures",
@@ -14123,11 +13916,11 @@ dependencies = [
 
 [[package]]
 name = "stellarator-buf"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 
 [[package]]
 name = "stellarator-macros"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -14563,7 +14356,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "tegrastats-bridge"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "db-macros",
@@ -14762,17 +14555,6 @@ dependencies = [
 
 [[package]]
 name = "tiff"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba1310fcea54c6a9a4fd1aad794ecc02c31682f6bfbecdf460bf19533eed1e3e"
-dependencies = [
- "flate2",
- "jpeg-decoder",
- "weezl",
-]
-
-[[package]]
-name = "tiff"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
@@ -14787,8 +14569,8 @@ dependencies = [
 
 [[package]]
 name = "tiles-core"
-version = "0.4.3"
-source = "git+https://github.com/elodin-sys/bevy-cesium?rev=18cbe4b26235d5127fdaab08334ef127a2595b11#18cbe4b26235d5127fdaab08334ef127a2595b11"
+version = "0.5.0"
+source = "git+https://github.com/elodin-sys/bevy-cesium?rev=9958d1b14a0469962610d816bd91add07d92abf9#9958d1b14a0469962610d816bd91add07d92abf9"
 dependencies = [
  "base64 0.22.1",
  "draco-core",
@@ -14800,7 +14582,7 @@ dependencies = [
  "js-sys",
  "serde",
  "serde_json",
- "ureq 3.5.1",
+ "ureq",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -14981,6 +14763,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
@@ -15159,7 +14942,8 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
- "webpki-roots 1.0.10",
+ "webpki-roots",
+ "zstd 0.13.3",
 ]
 
 [[package]]
@@ -15635,22 +15419,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7264e107f553ccae879d21fbea1d6724ac785e8c3bfc762137959b5802826ef3"
 
 [[package]]
-name = "unit-prefix"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81e544489bf3d8ef66c953931f56617f423cd4b5494be343d9b9d3dda037b9a3"
-
-[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
-
-[[package]]
-name = "unty"
-version = "0.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d49784317cd0d1ee7ec5c716dd598ec5b4483ea832a2dced265471cc0f690ae"
 
 [[package]]
 name = "upon"
@@ -15662,21 +15434,6 @@ dependencies = [
  "serde",
  "unicode-ident",
  "unicode-width 0.2.2",
-]
-
-[[package]]
-name = "ureq"
-version = "2.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
-dependencies = [
- "base64 0.22.1",
- "log",
- "once_cell",
- "rustls",
- "rustls-pki-types",
- "url",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -15693,7 +15450,7 @@ dependencies = [
  "rustls-pki-types",
  "ureq-proto",
  "utf8-zero",
- "webpki-roots 1.0.10",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -15843,7 +15600,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "video-streamer"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -15862,7 +15619,7 @@ dependencies = [
 
 [[package]]
 name = "video-toolbox"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
@@ -15877,12 +15634,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "virtue"
-version = "0.0.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
-
-[[package]]
 name = "viuer"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -15890,7 +15641,7 @@ checksum = "0ae7c6870b98c838123f22cac9a594cbe2d74ea48d79271c08f8c9e680b40fac"
 dependencies = [
  "ansi_colours",
  "base64 0.22.1",
- "console 0.15.11",
+ "console",
  "crossterm 0.28.1",
  "image",
  "lazy_static",
@@ -16268,7 +16019,7 @@ dependencies = [
 
 [[package]]
 name = "webcodecs-video"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "bevy",
  "bevy_egui",
@@ -16279,15 +16030,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "wgpu",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "0.26.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
-dependencies = [
- "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -17152,7 +16894,7 @@ dependencies = [
 
 [[package]]
 name = "wmm"
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 dependencies = [
  "approx",
  "bindgen 0.70.1",

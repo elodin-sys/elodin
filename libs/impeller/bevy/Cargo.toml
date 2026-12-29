@@ -22,7 +22,7 @@ bevy.workspace = true
 # channels
 thingbuf = "0.1.6"
 impeller-bbq.path = "../bbq"
-bbqueue.path = "../../bbqueue"
+bbqueue.version = "0.7.0"
 bbqueue.features = ["std", "maitake-sync-0_3"]
 bbqueue.default-features = false
 stellarator-buf.path = "../../stellarator/buf"

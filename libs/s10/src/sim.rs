@@ -1,4 +1,4 @@
-use std::iter;
+use crate::CancellationToken;
 use std::process::Stdio;
 use std::sync::Arc;
 #[allow(unused_imports)]
@@ -7,19 +7,14 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
 };
-use stellarator::util::CancelToken;
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
 use tracing::debug;
 use which::which;
 
-use crate::DEFAULT_WATCH_TIMEOUT;
 use crate::cgroup::CgroupScope;
+use crate::error::Error;
 use crate::probe::ReadyProbe;
-use crate::{
-    error::Error,
-    watch::{WatchExitPolicy, python_source_changed, watch_filtered},
-};
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::{collections::HashSet, fs};
@@ -53,6 +48,17 @@ pub struct SimRecipe {
 
 fn default_addr() -> SocketAddr {
     SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 2240)
+}
+
+/// Path of the plan a sim was launched under. A sim whose own recipes differ writes them there
+/// and exits with `REPLAN_EXIT_CODE`.
+pub const PLAN_ENV: &str = "ELODIN_PLAN";
+pub const REPLAN_EXIT_CODE: i32 = 75;
+
+/// Created when a launcher relaunches after a replan. The next sim to check the plan removes
+/// it and runs whatever its recipes are, so recipes that differ every launch cannot loop.
+pub fn plan_retry_marker(plan: &std::path::Path) -> PathBuf {
+    plan.with_extension("retry")
 }
 
 #[cfg(target_os = "linux")]
@@ -131,7 +137,7 @@ fn signal_process_group(root_pid: nix::unistd::Pid, signal: nix::sys::signal::Si
 impl SimRecipe {
     pub async fn run(
         self,
-        cancel_token: CancelToken,
+        cancel_token: CancellationToken,
         cgroup: Option<Arc<CgroupScope>>,
     ) -> Result<(), Error> {
         debug!("running sim");
@@ -146,6 +152,12 @@ impl SimRecipe {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         cmd.env("TRACY_PORT", "8089");
+        // XLA:CPU AOT cache loads emit spurious feature-mismatch errors on Sapphire Rapids.
+        if std::env::var_os("TF_CPP_MIN_LOG_LEVEL").is_none()
+            && !self.env.contains_key("TF_CPP_MIN_LOG_LEVEL")
+        {
+            cmd.env("TF_CPP_MIN_LOG_LEVEL", "3");
+        }
         cmd.envs(self.env.iter());
         let port = crate::liveness::serve_tokio().await?;
         let child = cmd
@@ -194,7 +206,7 @@ impl SimRecipe {
         }
 
         tokio::select! {
-            _ = cancel_token.wait() => {
+            _ = cancel_token.cancelled() => {
                 if let Some(pid) = child_pid {
                     signal_process_group(pid, nix::sys::signal::Signal::SIGTERM);
                     signal_process_tree(pid, nix::sys::signal::Signal::SIGTERM);
@@ -237,41 +249,13 @@ impl SimRecipe {
                     };
                     crate::recipe::append_log_line(log_path, "sim", &line).await?;
                 }
-                if !status.success() {
-                    Err(Error::SimBuildFailed(status.code()))
-                } else {
-                    Ok(())
+                match status.code() {
+                    Some(0) => Ok(()),
+                    Some(REPLAN_EXIT_CODE) => Err(Error::Replan),
+                    code => Err(Error::SimBuildFailed(code)),
                 }
             }
         }
-    }
-
-    pub async fn watch(
-        self,
-        cancel_token: CancelToken,
-        cgroup: Option<Arc<CgroupScope>>,
-    ) -> Result<(), Error> {
-        let dir = if self.path.is_dir() {
-            self.path.clone()
-        } else {
-            let path = std::fs::canonicalize(&self.path)?;
-            path.parent()
-                .expect("path does not have a parent directory")
-                .to_path_buf()
-        };
-        watch_filtered(
-            DEFAULT_WATCH_TIMEOUT,
-            |token| {
-                let this = self.clone();
-                let cgroup = cgroup.clone();
-                async move { this.run(token, cgroup).await }
-            },
-            cancel_token,
-            iter::once(dir),
-            WatchExitPolicy::ReturnOnSuccess,
-            python_source_changed,
-        )
-        .await
     }
 }
 

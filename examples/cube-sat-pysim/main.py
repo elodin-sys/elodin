@@ -472,16 +472,17 @@ class ReactionWheel(el.Archetype):
 @el.system
 def rw_effector(
     rw_force: el.GraphQuery[RWEdge],
-    force_query: el.Query[el.WorldPos],
-    rw_query: el.Query[RWForce],
+    force_query: el.Query[el.WorldPos, el.WorldVel],
+    rw_query: el.Query[RWForce, RWAngMomentum],
 ) -> el.Query[el.Force]:
-    return rw_force.edge_fold(
-        force_query,
-        rw_query,
-        el.Force,
-        el.SpatialForce(),
-        lambda f, pos, force: f + el.SpatialForce(torque=pos.angular() @ force.torque()),
-    )
+    def inner(f, pos, vel, force, ang_momentum):
+        omega_body = pos.angular().inverse() @ vel.angular()
+        # rw_ang_momentum integrates the torque on the body, so the wheel holds the opposite.
+        h_w = -ang_momentum
+        gyro_torque = -np.cross(omega_body, h_w)
+        return f + el.SpatialForce(torque=pos.angular() @ (force.torque() + gyro_torque))
+
+    return rw_force.edge_fold(force_query, rw_query, el.Force, el.SpatialForce(), inner)
 
 
 J2 = 1.08262668e-3

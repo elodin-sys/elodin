@@ -1,7 +1,7 @@
 use address::{Authority, HostRef, IPAddress, ParseError};
 use bevy::prelude::Resource;
 use impeller::types::{IntoLenPacket, LenPacket, Msg, OwnedPacket};
-use impeller_bbq::{AsyncArcQueueRx, AsyncArcQueueTx, PacketGrantR, RxExt};
+use impeller_bbq::{AsyncArcQueueInner, AsyncArcQueueRx, AsyncArcQueueTx, PacketGrantR, RxExt};
 use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -465,11 +465,12 @@ pub fn channels() -> (
     thingbuf::mpsc::Receiver<Option<LenPacket>>,
     AsyncArcQueueTx,
 ) {
-    use bbqueue::ArcBBQueue;
+    use bbqueue::BBQueue;
+    use bbqueue::traits::bbqhdl::BbqHandle;
     use bbqueue::traits::storage::BoxedSlice;
-    let queue = ArcBBQueue::new_with_storage(BoxedSlice::new(QUEUE_LEN));
-    let incoming_packet_rx = queue.framed_consumer_with_header::<usize>();
-    let incoming_packet_tx = queue.framed_producer_with_header::<usize>();
+    let queue: AsyncArcQueueInner = Arc::new(BBQueue::new_with_storage(BoxedSlice::new(QUEUE_LEN)));
+    let incoming_packet_rx = queue.framed_consumer::<usize>();
+    let incoming_packet_tx = queue.framed_producer::<usize>();
     let (outgoing_packet_tx, outgoing_packet_rx) =
         thingbuf::mpsc::channel::<Option<LenPacket>>(4096);
     (
@@ -486,11 +487,12 @@ pub fn msg_channels() -> (
     thingbuf::mpsc::Receiver<Option<LenPacket>>,
     AsyncArcQueueTx,
 ) {
-    use bbqueue::ArcBBQueue;
+    use bbqueue::BBQueue;
+    use bbqueue::traits::bbqhdl::BbqHandle;
     use bbqueue::traits::storage::BoxedSlice;
-    let queue = ArcBBQueue::new_with_storage(BoxedSlice::new(QUEUE_LEN));
-    let incoming_packet_rx = queue.framed_consumer_with_header::<usize>();
-    let incoming_packet_tx = queue.framed_producer_with_header::<usize>();
+    let queue: AsyncArcQueueInner = Arc::new(BBQueue::new_with_storage(BoxedSlice::new(QUEUE_LEN)));
+    let incoming_packet_rx = queue.framed_consumer::<usize>();
+    let incoming_packet_tx = queue.framed_producer::<usize>();
     let (outgoing_packet_tx, outgoing_packet_rx) =
         thingbuf::mpsc::channel::<Option<LenPacket>>(4096);
     (

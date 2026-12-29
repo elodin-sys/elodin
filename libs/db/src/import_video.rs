@@ -130,6 +130,65 @@ pub fn run(
     start_timestamp: Option<i64>,
     reencode_options: Option<ReencodeOptions>,
 ) -> Result<(), Error> {
+    run_with_timestamps(
+        db_path,
+        video,
+        name,
+        offset,
+        start_timestamp,
+        None,
+        reencode_options,
+    )
+}
+
+fn read_frame_timestamps(path: &Path, expected_len: usize) -> Result<Vec<i64>, Error> {
+    let text = std::fs::read_to_string(path)?;
+    let mut out = Vec::with_capacity(expected_len);
+    for (line_no, raw) in text.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let field = trimmed.rsplit(',').next().unwrap_or(trimmed).trim();
+        let ts: i64 = field.parse().map_err(|_| {
+            invalid_input(format!(
+                "{}:{}: invalid microsecond timestamp {field:?}",
+                path.display(),
+                line_no + 1
+            ))
+        })?;
+        if let Some(&prev) = out.last()
+            && ts <= prev
+        {
+            return Err(invalid_input(format!(
+                "{}:{}: frame timestamps must be strictly increasing ({ts} <= {prev})",
+                path.display(),
+                line_no + 1
+            )));
+        }
+        out.push(ts);
+    }
+    if out.len() != expected_len {
+        return Err(invalid_input(format!(
+            "{}: expected {expected_len} frame timestamps, got {}",
+            path.display(),
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+/// Like [`run`], with optional per-frame database timestamps (microseconds,
+/// one per MP4 frame) instead of uniform container PTS offset.
+pub fn run_with_timestamps(
+    db_path: PathBuf,
+    video: PathBuf,
+    name: Option<String>,
+    offset: Option<i64>,
+    start_timestamp: Option<i64>,
+    frame_timestamps_path: Option<PathBuf>,
+    reencode_options: Option<ReencodeOptions>,
+) -> Result<(), Error> {
     let source = video.display().to_string();
     let name = match name {
         Some(name) => name,
@@ -152,9 +211,9 @@ pub fn run(
     }
 
     let created = !db_path.exists();
-    if created && start_timestamp.is_none() {
+    if created && start_timestamp.is_none() && frame_timestamps_path.is_none() {
         return Err(invalid_input(
-            "database does not exist; pass --start-timestamp to create it, or record a simulation first",
+            "database does not exist; pass --start-timestamp or --frame-timestamps to create it, or record a simulation first",
         ));
     }
 
@@ -226,22 +285,36 @@ pub fn run(
     } else {
         DB::open(db_path.clone())?
     };
-    let start = match start_timestamp {
-        Some(start) => start,
-        None => {
-            let playback_start = utils::resolve_playback_start(&db_path)?.ok_or_else(|| {
-                invalid_input("database has no playback start; pass --start-timestamp")
-            })?;
-            playback_start
-                .timestamp()
-                .checked_add(offset.unwrap_or(0))
-                .ok_or_else(|| invalid_input(format!("{source}: timestamp overflow")))?
-        }
+    let explicit_ts = frame_timestamps_path
+        .as_deref()
+        .map(|p| read_frame_timestamps(p, frame_pts.len()))
+        .transpose()?;
+    let (start, end) = if let Some(ref ts) = explicit_ts {
+        let first = *ts.first().expect("track has frames");
+        let last = *ts.last().expect("track has frames");
+        let end = last
+            .checked_add(duration_us)
+            .ok_or_else(|| invalid_input(format!("{source}: timestamp overflow")))?;
+        (first, end)
+    } else {
+        let start = match start_timestamp {
+            Some(start) => start,
+            None => {
+                let playback_start = utils::resolve_playback_start(&db_path)?.ok_or_else(|| {
+                    invalid_input("database has no playback start; pass --start-timestamp")
+                })?;
+                playback_start
+                    .timestamp()
+                    .checked_add(offset.unwrap_or(0))
+                    .ok_or_else(|| invalid_input(format!("{source}: timestamp overflow")))?
+            }
+        };
+        let end = last_pts
+            .checked_add(duration_us)
+            .and_then(|end| start.checked_add(end))
+            .ok_or_else(|| invalid_input(format!("{source}: timestamp overflow")))?;
+        (start, end)
     };
-    let end = last_pts
-        .checked_add(duration_us)
-        .and_then(|end| start.checked_add(end))
-        .ok_or_else(|| invalid_input(format!("{source}: timestamp overflow")))?;
     if created {
         db.set_earliest_timestamp(Timestamp(start))?;
     }
@@ -295,10 +368,17 @@ pub fn run(
     let width = avc1.width;
     let height = avc1.height;
     let frame_count = frame_pts.len();
-    let samples = frame_pts
-        .iter()
+    let sample_times: Vec<Timestamp> = match explicit_ts {
+        Some(ts) => ts.into_iter().map(Timestamp).collect(),
+        None => frame_pts
+            .iter()
+            .map(|pts_us| Timestamp(start + pts_us))
+            .collect(),
+    };
+    let samples = sample_times
+        .into_iter()
         .enumerate()
-        .map(|(index, pts_us)| (Timestamp(start + pts_us), index as i64))
+        .map(|(index, ts)| (ts, index as i64))
         .chain([(Timestamp(end), -1)]);
     write_frame_index(&db, &name, asset_key, samples)?;
     db.last_updated.update_max(Timestamp(end));
@@ -345,4 +425,27 @@ pub(crate) fn write_frame_index(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_frame_timestamps_validates_count_and_monotonicity() {
+        let dir = std::env::temp_dir().join(format!("elodin-fts-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ok_file = dir.join("ok.txt");
+        std::fs::write(&ok_file, "# header\n1000\n0, 2000\n3000\n").unwrap();
+        assert_eq!(
+            read_frame_timestamps(&ok_file, 3).unwrap(),
+            vec![1000, 2000, 3000]
+        );
+        assert!(read_frame_timestamps(&ok_file, 2).is_err());
+
+        let bad_file = dir.join("non_mono.txt");
+        std::fs::write(&bad_file, "1000\n1000\n2000\n").unwrap();
+        assert!(read_frame_timestamps(&bad_file, 3).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

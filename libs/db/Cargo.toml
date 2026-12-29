@@ -157,7 +157,7 @@ reqwest = { version = "0.12", default-features = false, features = [
 prost = { version = "0.14.4", optional = true }
 sha2 = { version = "0.10", optional = true }
 tokio-stream = { version = "0.1.19", features = ["net"], optional = true }
-tonic = { version = "=0.14.6", optional = true }
+tonic = { version = "=0.14.6", features = ["zstd"], optional = true }
 tonic-prost = { version = "=0.14.6", optional = true }
 
 # codegen

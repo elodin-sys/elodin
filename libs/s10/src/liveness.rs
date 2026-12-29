@@ -3,8 +3,13 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "stellarator")]
 use stellarator::{io::AsyncRead, net};
-use tokio::{io::AsyncWriteExt, sync::OnceCell};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::OnceCell,
+};
 
 pub async fn serve_tokio() -> std::io::Result<u16> {
     static PORT: OnceCell<u16> = OnceCell::const_new();
@@ -46,6 +51,52 @@ pub async fn serve_tokio() -> std::io::Result<u16> {
     .copied()
 }
 
+pub async fn monitor_tokio(port: u16) {
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    tracing::debug!("Monitoring liveness on {}", addr);
+
+    const MAX_RETRIES: u32 = 10;
+    const INITIAL_DELAY_MS: u64 = 10;
+
+    let mut retries = 0;
+    let mut delay_ms = INITIAL_DELAY_MS;
+
+    let mut stream = loop {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => break stream,
+            Err(err) => {
+                retries += 1;
+                if retries > MAX_RETRIES {
+                    tracing::error!(
+                        "Failed to connect to liveness server after {} retries: {}",
+                        MAX_RETRIES,
+                        err
+                    );
+                    std::process::exit(1);
+                }
+                tracing::debug!(
+                    "Retrying liveness connection in {}ms (attempt {}/{})",
+                    delay_ms,
+                    retries,
+                    MAX_RETRIES
+                );
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                delay_ms = delay_ms.saturating_mul(2).min(500);
+            }
+        }
+    };
+    let mut buf = [0u8; 8];
+    loop {
+        if stream.read_exact(&mut buf).await.is_err() {
+            tracing::info!("Liveness server disconnected, terminating");
+            std::process::exit(0);
+        }
+        let i = u64::from_be_bytes(buf);
+        tracing::trace!("Received {}", i);
+    }
+}
+
+#[cfg(feature = "stellarator")]
 pub async fn monitor(port: u16) {
     let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
     tracing::debug!("Monitoring liveness on {}", addr);

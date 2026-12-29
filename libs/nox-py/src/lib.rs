@@ -210,6 +210,14 @@ pub fn elodin(m: &Bound<'_, PyModule>) -> PyResult<()> {
         cranelift_compile::_stablehlo_object_target,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(
+        cranelift_compile::_externalize_stablehlo_constants,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        cranelift_compile::_cached_stablehlo_constants_available,
+        m
+    )?)?;
     m.add(
         "__version__",
         concat!(env!("CARGO_PKG_VERSION"), "+", env!("GIT_HASH")),

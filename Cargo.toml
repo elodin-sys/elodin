@@ -21,7 +21,6 @@ members = [
     "libs/db/macros",
     "fsw/roci/adcs",
     "libs/wmm",
-    "libs/bbqueue",
     "libs/s10",
     "libs/impeller",
     "libs/impeller/stellar",
@@ -59,7 +58,6 @@ members = [
     "examples/betaflight-sitl/controller",
     "libs/bevy_geo_frames",
     "libs/bevy_mat3_material",
-    "libs/bevy_world_mesh",
     "libs/bevy_ai_skybox",
     "libs/cranelift-mlir",
     "libs/elodin-model",
@@ -70,9 +68,10 @@ members = [
 exclude = ["fsw/sensor-fw", "fsw/blackbox", "docs/memserve"]
 
 [workspace.package]
-version = "0.22.1-alpha.0"
+version = "0.23.1-alpha.0"
 edition = "2024"
 repository = "https://github.com/elodin-sys/elodin"
+license = "MIT OR Apache-2.0"
 
 # At -O0 its C++ objects carry weak libstdc++ members that make the linker pull
 # them in beside bevy-cesium's own basisu, duplicating its symbols.
@@ -108,8 +107,8 @@ inherits = "release"
 lto = "thin"
 
 [workspace.dependencies]
-# v0.5.7
-bevy-cesium = { git = "https://github.com/elodin-sys/bevy-cesium", rev = "18cbe4b26235d5127fdaab08334ef127a2595b11" }
+# v0.6.0
+bevy-cesium = { git = "https://github.com/elodin-sys/bevy-cesium", rev = "9958d1b14a0469962610d816bd91add07d92abf9" }
 db-macros.path = "libs/db/macros"
 roci.path = "fsw/roci"
 roci.default-features = false
