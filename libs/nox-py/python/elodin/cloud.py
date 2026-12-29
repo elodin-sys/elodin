@@ -13,6 +13,7 @@ import os
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from operator import index
 from typing import Any, Self
 from uuid import UUID
 
@@ -145,7 +146,6 @@ class QuickClient:
             raise RuntimeError("Cloud samples have no publication identity")
         if self._publication is not None and publication != self._publication:
             raise RuntimeError("Recording changed during this analysis; start a new execution")
-        self._publication = publication
         try:
             dtype = _DTYPES[page["primitive"]]
             shape = page["shape"]
@@ -153,8 +153,14 @@ class QuickClient:
                 raise ValueError("invalid shape")
             timestamps = table.column("time_us").to_numpy(zero_copy_only=False)
             column = table.column("values").combine_chunks()
-            values = column.flatten().to_numpy(zero_copy_only=False)
-            if values.dtype != dtype or column.null_count or table.column("time_us").null_count:
+            flat = column.flatten()
+            values = flat.to_numpy(zero_copy_only=False)
+            if (
+                values.dtype != dtype
+                or flat.null_count
+                or column.null_count
+                or table.column("time_us").null_count
+            ):
                 raise ValueError("invalid sample type")
             width = int(np.prod(shape))
             if any(len(value) != width for value in column):
@@ -162,15 +168,18 @@ class QuickClient:
             values = values.reshape((len(timestamps), *shape))
         except (KeyError, ValueError, TypeError):
             raise RuntimeError("Invalid typed Cloud sample page") from None
+        self._publication = publication
         return page, timestamps, values
 
     def time_series(
         self, name: str, start_us: int, stop_us: int, limit: int | None = None
     ) -> tuple[np.ndarray, np.ndarray]:
-        if limit is not None and limit <= 0:
-            raise ValueError("limit must be positive")
+        limit = None if limit is None else index(limit)
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be non-negative")
         chunks_t, chunks_v = [], []
         cursor = None
+        seen_cursors = set()
         remaining = limit
         primitive, shape = None, None
         while True:
@@ -198,8 +207,9 @@ class QuickClient:
             following = page.get("next_cursor")
             if following is None or remaining == 0:
                 break
-            if not isinstance(following, str) or following == cursor or not len(timestamps):
+            if not isinstance(following, str) or following in seen_cursors or not len(timestamps):
                 raise RuntimeError("Cloud sample cursor did not advance")
+            seen_cursors.add(following)
             cursor = following
         return np.concatenate(chunks_t), np.concatenate(chunks_v)
 
@@ -226,7 +236,7 @@ class QuickClient:
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
             raise AttributeError(name)
-        raise RuntimeError(f"{name} is unavailable in quick mode; set full_database: true")
+        raise AttributeError(f"{name} is unavailable in quick mode; set full_database: true")
 
 
 @dataclass(frozen=True)
@@ -289,7 +299,7 @@ def __getattr__(name: str) -> Any:
         "analysis_result",
         "download_files",
     } or name.startswith("signal_"):
-        raise RuntimeError(
+        raise AttributeError(
             f"{name} is a script function; use elodin.cloud.runs() and run.client() in an analysis"
         )
     raise AttributeError(name)

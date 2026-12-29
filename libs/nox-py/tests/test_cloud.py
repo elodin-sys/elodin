@@ -67,9 +67,9 @@ def test_scope_requires_cloud_environment(monkeypatch):
     monkeypatch.delenv("ELODIN_CLOUD_TOKEN", raising=False)
     with pytest.raises(RuntimeError, match="only inside a Cloud execution"):
         cloud.runs()
-    with pytest.raises(RuntimeError, match="script function"):
+    with pytest.raises(AttributeError, match="script function"):
         _ = cloud.signal_stats
-    with pytest.raises(RuntimeError, match="script function"):
+    with pytest.raises(AttributeError, match="script function"):
         _ = cloud.open_recording
 
 
@@ -123,7 +123,7 @@ def test_latest_and_empty_series():
     timestamps, values = db.time_series("position", 0, 10)
     assert timestamps.shape == (0,)
     assert values.shape == (0, 3)
-    with pytest.raises(RuntimeError, match="full_database: true"):
+    with pytest.raises(AttributeError, match="full_database: true"):
         db.sql("SELECT 1")
 
 
@@ -272,3 +272,108 @@ def test_trusted_runner_manifest_uses_local_full_database(monkeypatch, tmp_path)
     scoped = cloud.runs()[0]
     assert scoped.id == run
     assert scoped._address == "127.0.0.1:2240"
+
+
+@pytest.mark.parametrize("shape", [[], [2, 3]])
+def test_zero_limit_returns_typed_empty_arrays(shape):
+    broker = Broker([page([], [], "f32", shape, cursor="unused")])
+    timestamps, values = cloud.QuickClient(broker, str(uuid4())).time_series(
+        "position", 0, 3, limit=0
+    )
+    assert timestamps.shape == (0,) and timestamps.dtype == np.dtype("<i8")
+    assert values.shape == (0, *shape) and values.dtype == np.dtype("<f4")
+    assert len(broker.requests) == 1
+    assert broker.requests[0][1]["limit"] == 0
+
+
+@pytest.mark.parametrize("limit", [np.int64(1), np.uint64(1)])
+def test_numpy_integer_limit_serializes_through_real_broker(monkeypatch, limit):
+    from io import BytesIO
+
+    monkeypatch.setenv("ELODIN_CLOUD_BROKER_URL", "http://broker.test")
+    monkeypatch.setenv("ELODIN_CLOUD_TOKEN", "test-capability")
+    broker = cloud._Broker()
+    body = Broker([page([1], [7])]).read("/samples", {})
+    requests = []
+
+    def respond(request, *, timeout):
+        requests.append(json.loads(request.data))
+        return BytesIO(body)
+
+    monkeypatch.setattr(broker._http, "open", respond)
+    timestamps, values = cloud.QuickClient(broker, str(uuid4())).time_series(
+        "counter", 0, 3, limit=limit
+    )
+    assert timestamps.tolist() == [1] and values.tolist() == [7]
+    assert requests[0]["limit"] == 1
+
+
+def test_quick_client_capability_probes_report_missing_attributes():
+    db = cloud.QuickClient(Broker([]), str(uuid4()))
+    assert not hasattr(db, "sql")
+    assert getattr(db, "sql", None) is None
+    with pytest.raises(AttributeError, match="full_database: true"):
+        db.sql("SELECT 1")
+
+
+@pytest.mark.parametrize("name", ["find_runs", "signal_stats", "open_recording"])
+def test_module_capability_probes_report_script_functions_absent(name):
+    assert not hasattr(cloud, name)
+    assert getattr(cloud, name, None) is None
+    with pytest.raises(AttributeError, match="script function"):
+        getattr(cloud, name)
+
+
+def nullable_page(primitive, values):
+    scalar = pa.from_numpy_dtype(cloud._DTYPES[primitive])
+    table = pa.table(
+        {
+            "time_us": pa.array([1], type=pa.int64()),
+            "values": pa.array([values], type=pa.list_(scalar)),
+        }
+    ).replace_schema_metadata(
+        {"primitive": primitive, "publication": "run-v1", "shape": "[2]", "next_cursor": "null"}
+    )
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    return sink.getvalue().to_pybytes()
+
+
+@pytest.mark.parametrize("primitive", ["f32", "f64"])
+def test_float_child_nulls_are_rejected_but_nan_is_preserved(primitive):
+    db = cloud.QuickClient(Broker([nullable_page(primitive, [1.0, None])]), str(uuid4()))
+    with pytest.raises(RuntimeError, match="Invalid typed Cloud sample page"):
+        db.time_series("position", 0, 3)
+    db = cloud.QuickClient(Broker([nullable_page(primitive, [1.0, float("nan")])]), str(uuid4()))
+    _, values = db.time_series("position", 0, 3)
+    assert values[0, 0] == 1.0 and np.isnan(values[0, 1])
+
+
+def test_invalid_first_page_does_not_pin_publication():
+    # Use valid IPC with an invalid primitive so validation fails after reading metadata.
+    raw = Broker([page([1], [7])]).read("/samples", {})
+    table = pa.ipc.open_stream(raw).read_all()
+    metadata = {
+        **table.schema.metadata,
+        b"primitive": b"invalid",
+        b"publication": b"invalid-publication",
+    }
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema.with_metadata(metadata)) as writer:
+        writer.write_table(table)
+    broker = Broker([sink.getvalue().to_pybytes(), page([1], [7], publication="valid-publication")])
+    db = cloud.QuickClient(broker, str(uuid4()))
+    with pytest.raises(RuntimeError, match="Invalid typed Cloud sample page"):
+        db.time_series("counter", 0, 3)
+    timestamps, values = db.time_series("counter", 0, 3)
+    assert timestamps.tolist() == [1] and values.tolist() == [7]
+    assert broker.requests[1][1]["publication"] is None
+
+
+def test_multi_page_cursor_cycle_is_rejected():
+    broker = Broker([page([1], [7], cursor=cursor) for cursor in ("a", "b", "a")])
+    db = cloud.QuickClient(broker, str(uuid4()))
+    with pytest.raises(RuntimeError, match="cursor did not advance"):
+        db.time_series("counter", 0, 3)
+    assert len(broker.requests) == 3
