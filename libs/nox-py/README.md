@@ -838,3 +838,21 @@ exec.history(["drone.world_pos", "drone.imu.accel", "drone.motors.0.rpm"])
 ## License
 
 See the repository's LICENSE file for details.
+
+### Cloud analyses
+
+`elodin.cloud.runs()` returns the recordings authorized for a Cloud execution, with
+`id`, `name`, `start_us`, `end_us` and a `client()` context manager. Outside an execution it
+raises an error. For example:
+
+```python
+import elodin.cloud as cloud
+
+for run in cloud.runs():
+    with run.client() as db:
+        print(run.name, db.components())
+```
+
+Quick mode supports `components`, `time_series`, `latest` and `earliest_timestamp` using
+the same signatures as `elodin.db.Client`. For other methods, request
+`full_database: true`. Write analysis output files to `os.environ["ELODIN_OUTPUT_DIR"]`.
