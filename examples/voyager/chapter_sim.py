@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import elodin as el
@@ -9,7 +9,7 @@ import spiceypy as spice
 
 SPICE_DIR = Path(__file__).resolve().parent / "nasa_spice_data"
 START = "1979-02-22T00:00:00"
-END = "1979-02-28T00:00:00"
+END = "1979-03-05T00:00:00"
 TIME_STEP = 3600.0
 MASS_KG = 825.0
 
@@ -38,12 +38,18 @@ JupiterTrack = el.Annotated[
 ]
 
 
-@el.system
-def interpolate_jupiter(
-    stage_time: el.Query[el.StageTime], q: el.Query[JupiterTrack]
-) -> el.Query[JupiterPosition]:
+GALILEAN_SYSTEM = ("JUPITER", "IO", "EUROPA", "GANYMEDE", "CALLISTO")
+SystemPositions = el.Annotated[
+    jax.Array, el.Component("system_positions", el.ComponentType(el.PrimitiveType.F64, (5, 3)))
+]
+SystemTracks = el.Annotated[
+    jax.Array, el.Component("system_tracks", el.ComponentType(el.PrimitiveType.F64, (5, 2, 6)))
+]
+
+
+def interpolate(track, stage_time):
     # Cubic Hermite basis for [p0, v0, p1, v1]; the velocity terms scale by the step length.
-    s = stage_time[0] / TIME_STEP
+    s = stage_time / TIME_STEP
     basis = jnp.stack(
         [
             2 * s**3 - 3 * s**2 + 1,
@@ -52,7 +58,23 @@ def interpolate_jupiter(
             (s**3 - s**2) * TIME_STEP,
         ]
     )
-    return q.map(JupiterPosition, lambda track: basis @ track.reshape(4, 3))
+    return basis @ track.reshape(4, 3)
+
+
+@el.system
+def interpolate_jupiter(
+    stage_time: el.Query[el.StageTime], q: el.Query[JupiterTrack]
+) -> el.Query[JupiterPosition]:
+    return q.map(JupiterPosition, lambda track: interpolate(track, stage_time[0]))
+
+
+@el.system
+def interpolate_system(
+    stage_time: el.Query[el.StageTime], q: el.Query[SystemTracks]
+) -> el.Query[SystemPositions]:
+    return q.map(
+        SystemPositions, lambda tracks: jax.vmap(interpolate, (0, None))(tracks, stage_time[0])
+    )
 
 
 def reference_state(et: float, target: str = "VOYAGER 1") -> np.ndarray:
@@ -62,6 +84,24 @@ def reference_state(et: float, target: str = "VOYAGER 1") -> np.ndarray:
 
 
 def run(gravity, chapter: int) -> None:
+    if chapter == 3:
+        kernel = SPICE_DIR / "jup365.bsp"
+        if not kernel.is_file():
+            raise FileNotFoundError(f"Missing {kernel}. Run download_spice_data.sh --moons first")
+        spice.furnsh(str(kernel))
+        track_name = "voyager1.system_tracks"
+        targets = GALILEAN_SYSTEM
+        positions, tracks, update = SystemPositions, SystemTracks, interpolate_system
+    else:
+        track_name = "voyager1.jupiter_track"
+        targets = ("JUPITER BARYCENTER",)
+        positions, tracks, update = JupiterPosition, JupiterTrack, interpolate_jupiter
+
+    def source_states(et):
+        states = np.stack([reference_state(et, target) for target in targets])
+        return states if chapter == 3 else states[0]
+
+    initial_sources = source_states(start_et)
     initial_state = reference_state(start_et)
     world = el.World()
     world.spawn(
@@ -71,8 +111,8 @@ def run(gravity, chapter: int) -> None:
                 world_vel=el.WorldVel(linear=jnp.asarray(initial_state[3:])),
                 inertia=el.Inertia(MASS_KG),
             ),
-            el.C(JupiterPosition, reference_state(start_et, "JUPITER BARYCENTER")[:3]),
-            el.C(JupiterTrack, np.zeros((2, 6))),
+            el.C(positions, initial_sources[..., :3].copy()),
+            el.C(tracks, np.stack([initial_sources, initial_sources], axis=-2)),
         ],
         name="voyager1",
     )
@@ -80,8 +120,8 @@ def run(gravity, chapter: int) -> None:
 
     def pre_step(tick: int, ctx: el.StepContext) -> None:
         et = start_et + tick * TIME_STEP
-        track = [reference_state(t, "JUPITER BARYCENTER") for t in (et, et + TIME_STEP)]
-        ctx.write_component("voyager1.jupiter_track", np.stack(track))
+        track = np.stack([source_states(et), source_states(et + TIME_STEP)], axis=-2)
+        ctx.write_component(track_name, track)
 
     def post_step(tick: int, ctx: el.StepContext) -> None:
         et = start_et + (tick + 1) * TIME_STEP
@@ -99,13 +139,11 @@ def run(gravity, chapter: int) -> None:
         print(f"Max position error: {max(position_errors_km):.3f} km")
 
     print(f"Voyager 1 chapter {chapter}: {START} to {END} ({steps} hourly steps)")
-    print("Sun and Jupiter gravity only; other planets, SRP and thrust are omitted.")
-    start_timestamp = int(
-        datetime.fromisoformat(START).replace(tzinfo=timezone.utc).timestamp() * 1_000_000
-    )
+    print("Other planets, SRP and thrust are omitted.")
+    start_timestamp = int(datetime.fromisoformat(START).replace(tzinfo=UTC).timestamp() * 1_000_000)
     world.run(
         el.six_dof(
-            sys=interpolate_jupiter | gravity,
+            sys=update | gravity,
             integrator=el.Integrator.Rk78,
         ),
         simulation_rate=1.0 / TIME_STEP,
