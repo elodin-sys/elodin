@@ -2092,12 +2092,25 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
 // ---------------------------------------------------------------------------
 
 #[derive(SystemParam)]
-pub struct StreamClock<'w> {
+pub struct StreamClock<'w, 's> {
     telemetry: Res<'w, impeller_bevy::TelemetryCache>,
+    entity_map: Res<'w, impeller_bevy::EntityMap>,
+    component_values: Query<'w, 's, &'static impeller_wkt::ComponentValue>,
     time: Res<'w, CurrentTimestamp>,
     earliest: Res<'w, impeller_wkt::EarliestTimestamp>,
     paused: Res<'w, super::Paused>,
     speed: Res<'w, super::timeline::PlaybackSpeed>,
+}
+
+#[derive(QueryData)]
+#[query_data(mutable)]
+pub struct ConnectStreamQuery {
+    entity: Entity,
+    stream: &'static mut VideoStream,
+    decoder: &'static VideoDecoderHandle,
+    cache: &'static mut VideoFrameCache,
+    asset: Option<&'static mut crate::ui::video_asset::VideoAsset>,
+    overlays: Option<&'static crate::ui::video_overlay::VideoOverlays>,
 }
 
 /// Bevy system that transitions every `VideoStream` from `WaitingToConnect`
@@ -2105,13 +2118,7 @@ pub struct StreamClock<'w> {
 /// currently visible.  This ensures the raw-frame cache starts filling
 /// immediately for all streams.
 pub fn connect_streams(
-    mut query: Query<(
-        Entity,
-        &mut VideoStream,
-        &VideoDecoderHandle,
-        &mut VideoFrameCache,
-        Option<&mut crate::ui::video_asset::VideoAsset>,
-    )>,
+    mut query: Query<ConnectStreamQuery>,
     mut commands: Commands,
     last_updated: Res<impeller_wkt::LastUpdated>,
     limits: Res<impeller_bevy::PlaybackCacheLimits>,
@@ -2119,7 +2126,20 @@ pub fn connect_streams(
     sensor_configs: Option<Res<SensorCameraConfigs>>,
 ) {
     let count = query.iter().count().max(1);
-    for (entity, mut stream, decoder, mut cache, mut asset) in &mut query {
+    let samples = SampleSource {
+        entity_map: &clock.entity_map,
+        values: &clock.component_values,
+        cache: &clock.telemetry,
+    };
+    for ConnectStreamQueryItem {
+        entity,
+        mut stream,
+        decoder,
+        mut cache,
+        mut asset,
+        overlays,
+    } in &mut query
+    {
         if stream.render_local
             || sensor_configs.as_ref().is_some_and(|configs| {
                 configs
@@ -2135,17 +2155,19 @@ pub fn connect_streams(
             cache.max_raw_bytes = limits.video_bytes / count;
             cache.max_decoded_bytes = limits.decoded_bytes / count;
         }
+        let raw_capture_ts = overlays.and_then(|o| o.capture_time(samples, clock.time.0));
+        let query_db_time = resolve_asset_query_db_time(clock.time.0, raw_capture_ts);
         if let Some(asset) = asset.as_mut() {
             asset.drive(
                 &mut cache,
-                clock.time.0,
+                query_db_time,
                 clock.paused.0,
                 clock.speed.0,
                 &clock.telemetry,
             );
             #[cfg(target_family = "wasm")]
             {
-                let pivot = asset.eviction_pivot(clock.time.0).unwrap_or(clock.time.0);
+                let pivot = asset.eviction_pivot(query_db_time).unwrap_or(query_db_time);
                 cache.eviction_pivot = Some(pivot);
                 cache.evict_raw_if_needed(pivot);
                 cache.evict_if_needed();
@@ -2166,8 +2188,8 @@ pub fn connect_streams(
         }
         #[cfg(target_family = "wasm")]
         {
-            cache.eviction_pivot = Some(clock.time.0);
-            cache.evict_raw_if_needed(clock.time.0);
+            cache.eviction_pivot = Some(query_db_time);
+            cache.evict_raw_if_needed(query_db_time);
             cache.evict_if_needed();
         }
         match &mut stream.state {
@@ -2214,7 +2236,7 @@ pub fn connect_streams(
                         entity,
                         &stream,
                         &mut cache,
-                        (clock.time.0, clock.earliest.0, last_updated.0),
+                        (query_db_time, clock.earliest.0, last_updated.0),
                         sensor_configs.as_deref(),
                     );
                 }

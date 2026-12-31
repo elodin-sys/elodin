@@ -419,3 +419,15 @@ def test_concurrent_workers_produce_deterministic_package(tmp_path):
     assert r1["tiles"] == r2["tiles"] == 2
     assert r1["files"] == r2["files"]
     validate_package(Path(spec_parallel["output"]), spec_parallel, exact=True)
+
+
+def test_resolve_workers_honors_env_unless_explicitly_overridden(monkeypatch):
+    from elodin.terrain_prepare import DEFAULT_WORKERS, _resolve_workers
+
+    monkeypatch.delenv("ELODIN_TERRAIN_WORKERS", raising=False)
+    assert _resolve_workers({}) == DEFAULT_WORKERS
+    monkeypatch.setenv("ELODIN_TERRAIN_WORKERS", "6")
+    assert _resolve_workers({}) == 6
+    assert _resolve_workers({"workers": 3}) == 3
+    with pytest.raises(ValueError, match="at least 1"):
+        _resolve_workers({"workers": 0})

@@ -22,9 +22,9 @@ enum TerrainCommand {
 struct PrepareArgs {
     /// Python simulation declaring the terrain regions to prepare.
     python: PathBuf,
-    /// Number of concurrent download workers.
-    #[arg(long, default_value_t = 16)]
-    workers: usize,
+    /// Number of concurrent download workers (default: ELODIN_TERRAIN_WORKERS or 16).
+    #[arg(long)]
+    workers: Option<usize>,
     /// Traverse tileset metadata and report tile counts without downloading geometry.
     #[arg(long)]
     dry_run: bool,
@@ -38,13 +38,13 @@ pub fn run(args: Args) -> miette::Result<()> {
             "Expected a Python simulation file (.py) declaring terrain regions"
         ));
     }
-    if args.workers == 0 {
+    if args.workers == Some(0) {
         return Err(miette!("--workers must be at least 1"));
     }
     prepare_script(&args.python, args.workers, args.dry_run)
 }
 
-fn prepare_script(path: &Path, workers: usize, dry_run: bool) -> miette::Result<()> {
+fn prepare_script(path: &Path, workers: Option<usize>, dry_run: bool) -> miette::Result<()> {
     let python = super::editor::python_bin()?;
     let work = tempfile::tempdir().into_diagnostic()?;
     let request_path = work.path().join("terrain.json");
@@ -65,7 +65,9 @@ fn prepare_script(path: &Path, workers: usize, dry_run: bool) -> miette::Result<
     let basemap_path = work.path().join("earth-lowres.glb");
     fs::write(&basemap_path, basemap()?).into_diagnostic()?;
     request["basemap"] = serde_json::json!(basemap_path);
-    request["workers"] = serde_json::json!(workers);
+    if let Some(workers) = workers {
+        request["workers"] = serde_json::json!(workers);
+    }
     if dry_run {
         request["dry_run"] = serde_json::json!(true);
     }
