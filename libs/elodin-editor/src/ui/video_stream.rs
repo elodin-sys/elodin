@@ -1605,6 +1605,35 @@ fn drive_webcodecs(
 // Widget implementation — cache-first playback
 // ---------------------------------------------------------------------------
 
+fn resolve_asset_query_db_time(db_time: Timestamp, raw_capture_ts: Option<Timestamp>) -> Timestamp {
+    raw_capture_ts.unwrap_or(db_time)
+}
+
+fn resolve_overlay_time(
+    render_local: bool,
+    has_video: bool,
+    last_displayed_ts: Option<Timestamp>,
+    current_ts: Timestamp,
+    db_time: Timestamp,
+    has_capture_time: bool,
+    fallback_db_ts: Option<Timestamp>,
+) -> Option<Timestamp> {
+    if render_local || !has_video {
+        return Some(db_time);
+    }
+    match last_displayed_ts {
+        Some(disp_ts) if disp_ts != current_ts => {
+            if has_capture_time {
+                None
+            } else {
+                fallback_db_ts
+            }
+        }
+        Some(_) => Some(db_time),
+        None => None,
+    }
+}
+
 impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
     type Args = VideoStreamWidgetArgs;
     type Output = ();
@@ -1641,10 +1670,12 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
             values: &state.component_values,
             cache: &state.telemetry,
         };
-        let captured_ts = overlays
+        let raw_capture_ts = overlays
             .as_ref()
+            .and_then(|overlays| overlays.capture_time(samples, db_time));
+        let query_db_time = resolve_asset_query_db_time(db_time, raw_capture_ts);
+        let captured_ts = raw_capture_ts
             .filter(|_| asset.is_none())
-            .and_then(|overlays| overlays.capture_time(samples, db_time))
             .map(|captured| cache.frame_captured_at(captured));
         let current_ts = {
             #[cfg(target_family = "wasm")]
@@ -1652,7 +1683,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                 match asset.as_deref_mut() {
                     Some(asset) if asset.is_ready() => asset.playback_media(
                         &state.telemetry,
-                        db_time,
+                        query_db_time,
                         state.paused.0,
                         state.speed.0,
                     ),
@@ -1663,7 +1694,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
             {
                 match asset.as_ref() {
                     Some(asset) if asset.is_ready() => asset
-                        .media_timestamp(&state.telemetry, db_time)
+                        .media_timestamp(&state.telemetry, query_db_time)
                         .unwrap_or(Timestamp(i64::MIN)),
                     _ => captured_ts.unwrap_or(db_time),
                 }
@@ -1989,22 +2020,25 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                 if let Some((overlays, src_size)) = overlays {
                     // Pin overlays to the actually displayed video frame when the decoder lags;
                     // suppress overlays while an out-of-range seek keyframe is temporarily shown.
-                    let overlay_time = if !stream.render_local && has_video {
-                        match cache.last_displayed_ts {
-                            Some(disp_ts) if disp_ts != current_ts => match asset.as_ref() {
+                    let fallback_db_ts =
+                        cache
+                            .last_displayed_ts
+                            .and_then(|disp_ts| match asset.as_ref() {
                                 Some(asset) if asset.is_ready() => {
                                     asset.db_timestamp_for_media(&state.telemetry, disp_ts, db_time)
                                 }
-                                None if captured_ts.is_some() => None,
                                 None => Some(disp_ts),
                                 _ => None,
-                            },
-                            Some(_) => Some(db_time),
-                            None => None,
-                        }
-                    } else {
-                        Some(db_time)
-                    };
+                            });
+                    let overlay_time = resolve_overlay_time(
+                        stream.render_local,
+                        has_video,
+                        cache.last_displayed_ts,
+                        current_ts,
+                        db_time,
+                        raw_capture_ts.is_some(),
+                        fallback_db_ts,
+                    );
                     if let Some(overlay_time) = overlay_time {
                         crate::ui::video_overlay::paint_video_overlays(
                             ui.painter(),
@@ -2965,5 +2999,56 @@ mod tests {
                 "captured at {captured}"
             );
         }
+    }
+
+    #[test]
+    fn video_asset_query_and_overlay_time_honor_frame_time_eql() {
+        let db_time = Timestamp(1_000_000);
+        let capture_time = Timestamp(912_000);
+        assert_eq!(
+            resolve_asset_query_db_time(db_time, Some(capture_time)),
+            capture_time
+        );
+        assert_eq!(resolve_asset_query_db_time(db_time, None), db_time);
+
+        // Displayed frame matches requested media time -> render overlays at db_time.
+        assert_eq!(
+            resolve_overlay_time(
+                false,
+                true,
+                Some(Timestamp(500_000)),
+                Timestamp(500_000),
+                db_time,
+                true,
+                Some(Timestamp(800_000)),
+            ),
+            Some(db_time),
+        );
+        // Decoder lagging behind a frame_time_eql seek -> suppress stale overlays.
+        assert_eq!(
+            resolve_overlay_time(
+                false,
+                true,
+                Some(Timestamp(400_000)),
+                Timestamp(500_000),
+                db_time,
+                true,
+                Some(Timestamp(800_000)),
+            ),
+            None,
+        );
+        // Without frame_time_eql, lagging decoder pins overlays to displayed frame's db time.
+        assert_eq!(
+            resolve_overlay_time(
+                false,
+                true,
+                Some(Timestamp(400_000)),
+                Timestamp(500_000),
+                db_time,
+                false,
+                Some(Timestamp(800_000)),
+            ),
+            Some(Timestamp(800_000)),
+        );
     }
 }

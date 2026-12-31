@@ -317,7 +317,7 @@ impl<'a> Reader<'a> {
             t_air_c: self.number("t_air_c", TEMPERATURE_C),
             t_sky_zenith_c: self.number("t_sky_zenith_c", TEMPERATURE_C),
             t_base_c: self.number("t_base_c", TEMPERATURE_C),
-            sun_gain: self.number("sun_gain", 0.0..=1000.0),
+            sun_gain: self.number("sun_gain", -1000.0..=1000.0),
             transmission_km: self.number("transmission_km", 0.001..=1000.0),
             dde: self.number("dde", 0.0..=8.0),
             // The shader mixes toward the 4-neighbour mean by this weight.
@@ -456,6 +456,27 @@ mod tests {
         assert_eq!(lwir.agc.stats_range_c, [-60.0, 140.0]);
         assert_eq!(lwir.temporal_noise_sigma_dn, 2.526);
         assert_eq!(lwir.clutter_octaves, 5);
+    }
+
+    #[test]
+    fn signed_sun_gain_accepts_negative_and_rejects_out_of_range() {
+        let mut params = lwir_params();
+        params["sun_gain"] = json!(-12.5);
+        let SensorEffect::Lwir(lwir) = SensorEffect::parse("lwir", &params, Some(13.5)).unwrap()
+        else {
+            panic!("expected lwir");
+        };
+        assert_eq!(lwir.sun_gain, -12.5);
+
+        for bad_gain in [-1001.0, 1001.0] {
+            params["sun_gain"] = json!(bad_gain);
+            let (_, _, bad) =
+                invalid(SensorEffect::parse("lwir", &params, Some(13.5)).unwrap_err());
+            assert!(
+                bad.iter().any(|msg| msg.contains("sun_gain")),
+                "expected sun_gain error for {bad_gain}, got {bad:?}"
+            );
+        }
     }
 
     #[test]

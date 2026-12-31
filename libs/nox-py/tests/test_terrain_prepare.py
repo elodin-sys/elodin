@@ -399,3 +399,23 @@ def test_provider_detail_limit_is_reported_without_fabricating_finer_tiles(tmp_p
 def test_invalid_region_rejected_before_download(bounds):
     with pytest.raises(ValueError):
         TerrainRegion(bounds)
+
+
+def test_dry_run_counts_tiles_without_downloading_glbs_or_writing_output(tmp_path):
+    source = Source()
+    spec = {**request(tmp_path), "dry_run": True}
+    report = prepare(spec, source)
+    assert report["dry_run"] is True
+    assert report["tiles"] == 2
+    assert not any(call.endswith(".glb") for call in source.calls)
+    assert not Path(spec["output"]).exists()
+
+
+def test_concurrent_workers_produce_deterministic_package(tmp_path):
+    spec_serial = {**request(tmp_path / "serial"), "workers": 1}
+    spec_parallel = {**request(tmp_path / "parallel"), "workers": 4}
+    r1 = prepare(spec_serial, Source())
+    r2 = prepare(spec_parallel, Source())
+    assert r1["tiles"] == r2["tiles"] == 2
+    assert r1["files"] == r2["files"]
+    validate_package(Path(spec_parallel["output"]), spec_parallel, exact=True)

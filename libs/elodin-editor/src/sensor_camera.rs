@@ -1436,6 +1436,38 @@ type ThermalMaskSourceMeshes<'w, 's> = Query<
     ),
 >;
 
+fn resolve_thermal_tag<'a>(
+    tags: &'a [ThermalTagConfig],
+    object_eql: &str,
+    ancestor_names: &[&str],
+) -> Option<&'a ThermalTagConfig> {
+    let mut entity_default = None;
+    let mut best_node: Option<(usize, &'a ThermalTagConfig)> = None;
+    for tag in tags {
+        let matches_entity = object_eql
+            .strip_prefix(&tag.entity_name)
+            .is_some_and(|suffix| suffix.starts_with(".world_pos"));
+        if !matches_entity {
+            continue;
+        }
+        match tag.node.as_deref() {
+            Some(node_name) => {
+                if let Some(depth) = ancestor_names.iter().position(|&name| name == node_name)
+                    && best_node.is_none_or(|(best_depth, _)| depth < best_depth)
+                {
+                    best_node = Some((depth, tag));
+                }
+            }
+            None => {
+                if entity_default.is_none() {
+                    entity_default = Some(tag);
+                }
+            }
+        }
+    }
+    best_node.map(|(_, tag)| tag).or(entity_default)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_thermal_mask_proxies(
     mut commands: Commands,
@@ -1443,6 +1475,7 @@ fn spawn_thermal_mask_proxies(
     source_meshes: ThermalMaskSourceMeshes,
     mut removed_meshes: RemovedComponents<Mesh3d>,
     parents: Query<&ChildOf>,
+    names: Query<&Name>,
     objects: Query<&Object3DState>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut inspected: Local<HashSet<Entity>>,
@@ -1459,7 +1492,11 @@ fn spawn_thermal_mask_proxies(
             continue;
         }
         let mut ancestor = mesh_entity;
+        let mut ancestor_names: Vec<&str> = Vec::new();
         let object = loop {
+            if let Ok(name) = names.get(ancestor) {
+                ancestor_names.push(name.as_str());
+            }
             if let Ok(object) = objects.get(ancestor) {
                 break Some(object);
             }
@@ -1468,15 +1505,8 @@ fn spawn_thermal_mask_proxies(
             };
             ancestor = parent.parent();
         };
-        let tag = object.and_then(|object| {
-            tags.0.iter().find(|tag| {
-                object
-                    .data
-                    .eql
-                    .strip_prefix(&tag.entity_name)
-                    .is_some_and(|suffix| suffix.starts_with(".world_pos"))
-            })
-        });
+        let tag = object
+            .and_then(|object| resolve_thermal_tag(&tags.0, &object.data.eql, &ancestor_names));
         if let Some(tag) = tag {
             let key = (tag.temperature_c.to_bits(), tag.emissivity.to_bits());
             let material = material_cache
@@ -2961,6 +2991,7 @@ mod tests {
         let mut world = World::new();
         world.insert_resource(ThermalTagConfigs(vec![ThermalTagConfig {
             entity_name: "heat_source".to_string(),
+            node: None,
             temperature_c: 400.0,
             emissivity: 0.9,
         }]));
@@ -3015,6 +3046,7 @@ mod tests {
         let mut world = World::new();
         world.insert_resource(ThermalTagConfigs(vec![ThermalTagConfig {
             entity_name: "heat_source".to_string(),
+            node: None,
             temperature_c: 400.0,
             emissivity: 0.9,
         }]));
@@ -3040,5 +3072,108 @@ mod tests {
             "an untagged mesh should stay untagged across frames, not \
              suddenly match"
         );
+    }
+
+    #[test]
+    fn spawn_thermal_mask_proxies_prefers_matching_node_tag_and_falls_back_to_entity_tag() {
+        let mut world = World::new();
+        world.insert_resource(ThermalTagConfigs(vec![
+            ThermalTagConfig {
+                entity_name: "aircraft".to_string(),
+                node: None,
+                temperature_c: 18.0,
+                emissivity: 0.92,
+            },
+            ThermalTagConfig {
+                entity_name: "aircraft".to_string(),
+                node: Some("Engine".to_string()),
+                temperature_c: 120.0,
+                emissivity: 0.95,
+            },
+        ]));
+        world.insert_resource(Assets::<StandardMaterial>::default());
+
+        let mut meshes = Assets::<Mesh>::default();
+        let mesh_handle = meshes.add(Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        ));
+        world.insert_resource(meshes);
+
+        let root = world.spawn(object_3d_state("aircraft.world_pos")).id();
+        let engine_node = world.spawn((Name::new("Engine"), ChildOf(root))).id();
+        let engine_mesh = world
+            .spawn((Mesh3d(mesh_handle.clone()), ChildOf(engine_node)))
+            .id();
+        let wing_mesh = world
+            .spawn((Name::new("Wing"), Mesh3d(mesh_handle), ChildOf(root)))
+            .id();
+
+        let system_id = world.register_system(spawn_thermal_mask_proxies);
+        world.run_system(system_id).expect("system runs");
+
+        let proxies: Vec<(Entity, Handle<StandardMaterial>)> = world
+            .query_filtered::<(&ChildOf, &MeshMaterial3d<StandardMaterial>), With<ThermalMaskProxy>>()
+            .iter(&world)
+            .map(|(child_of, mat)| (child_of.parent(), mat.0.clone()))
+            .collect();
+        let materials = world.resource::<Assets<StandardMaterial>>();
+        let colors_by_parent: HashMap<Entity, LinearRgba> = proxies
+            .into_iter()
+            .map(|(parent, handle)| {
+                (
+                    parent,
+                    materials.get(&handle).unwrap().base_color.to_linear(),
+                )
+            })
+            .collect();
+        assert_eq!(colors_by_parent.len(), 2);
+        assert_eq!(
+            colors_by_parent[&engine_mesh],
+            LinearRgba::from_vec4(thermal_mask_rgba(120.0, 0.95))
+        );
+        assert_eq!(
+            colors_by_parent[&wing_mesh],
+            LinearRgba::from_vec4(thermal_mask_rgba(18.0, 0.92))
+        );
+    }
+
+    #[test]
+    fn spawn_thermal_mask_proxies_node_only_tag_leaves_other_meshes_untagged() {
+        let mut world = World::new();
+        world.insert_resource(ThermalTagConfigs(vec![ThermalTagConfig {
+            entity_name: "aircraft".to_string(),
+            node: Some("Engine".to_string()),
+            temperature_c: 120.0,
+            emissivity: 0.95,
+        }]));
+        world.insert_resource(Assets::<StandardMaterial>::default());
+
+        let mut meshes = Assets::<Mesh>::default();
+        let mesh_handle = meshes.add(Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        ));
+        world.insert_resource(meshes);
+
+        let root = world.spawn(object_3d_state("aircraft.world_pos")).id();
+        let engine_mesh = world
+            .spawn((
+                Name::new("Engine"),
+                Mesh3d(mesh_handle.clone()),
+                ChildOf(root),
+            ))
+            .id();
+        world.spawn((Name::new("Wing"), Mesh3d(mesh_handle), ChildOf(root)));
+
+        let system_id = world.register_system(spawn_thermal_mask_proxies);
+        world.run_system(system_id).expect("system runs");
+
+        let proxies: Vec<Entity> = world
+            .query_filtered::<&ChildOf, With<ThermalMaskProxy>>()
+            .iter(&world)
+            .map(ChildOf::parent)
+            .collect();
+        assert_eq!(proxies, vec![engine_mesh]);
     }
 }

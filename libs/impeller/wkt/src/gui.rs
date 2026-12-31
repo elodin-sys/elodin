@@ -2406,6 +2406,8 @@ pub fn vertical_fov_from_hfov(hfov_degrees: f32, width: u32, height: u32) -> f32
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThermalTagConfig {
     pub entity_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
     pub temperature_c: f32,
     pub emissivity: f32,
 }

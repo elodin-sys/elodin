@@ -263,7 +263,9 @@ fn pseudo_temperature(uv: vec2<f32>) -> f32 {
         scene_temperature = sky_temperature(uv);
     } else {
         let color = textureSampleLevel(screen_texture, texture_sampler, uv, 0.0);
-        let lit_luminance = luminance(color.rgb);
+        // Clamp HDR scene luminance to [0, 1] so specular highlights cannot
+        // push surface_temperature outside the nominal sun_gain span.
+        let lit_luminance = clamp(luminance(color.rgb), 0.0, 1.0);
         let distance = view_distance(raw_depth);
         var surface_temperature =
             settings.thermal.z + settings.thermal.w * (lit_luminance - 0.5) * 2.0;

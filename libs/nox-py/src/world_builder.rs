@@ -659,12 +659,13 @@ impl WorldBuilder {
         Ok(())
     }
 
-    #[pyo3(signature = (entity, temperature_c, emissivity = 1.0))]
+    #[pyo3(signature = (entity, temperature_c, emissivity = 1.0, node = None))]
     fn thermal_tag(
         &mut self,
         entity: crate::entity::EntityId,
         temperature_c: f32,
         emissivity: f32,
+        node: Option<String>,
     ) -> Result<(), crate::error::Error> {
         if !temperature_c.is_finite() {
             return Err(Error::PyO3(PyValueError::new_err(
@@ -674,6 +675,13 @@ impl WorldBuilder {
         if !(emissivity.is_finite() && (0.0..=1.0).contains(&emissivity)) {
             return Err(Error::PyO3(PyValueError::new_err(
                 "thermal_tag emissivity must be finite and between 0 and 1",
+            )));
+        }
+        if let Some(ref node_name) = node
+            && node_name.trim().is_empty()
+        {
+            return Err(Error::PyO3(PyValueError::new_err(
+                "thermal_tag node must be non-empty when provided",
             )));
         }
         let entity_name = self
@@ -691,6 +699,7 @@ impl WorldBuilder {
             .clone();
         let tag = crate::world::ThermalTagConfig {
             entity_name: entity_name.clone(),
+            node: node.clone(),
             temperature_c,
             emissivity,
         };
@@ -699,7 +708,7 @@ impl WorldBuilder {
             .metadata
             .thermal_tags
             .iter_mut()
-            .find(|existing| existing.entity_name == entity_name)
+            .find(|existing| existing.entity_name == entity_name && existing.node == node)
         {
             *existing = tag;
         } else {
