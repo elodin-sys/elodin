@@ -1513,8 +1513,9 @@ impl SensorOriginParams<'_, '_> {
     ///
     /// Every position is rounded to f32 relative to the origin, so a view `d`
     /// metres from it is off by up to about `d * f32::EPSILON`. That only shows
-    /// on things close to the view. The origin may move when, for everything the
-    /// view draws, the error stays below [`MAX_VIEW_SHIFT_PX`].
+    /// on things close to the view. The origin may move when, for every mesh and
+    /// grid the view draws, the error stays below [`MAX_VIEW_SHIFT_PX`]. Thruster
+    /// particles and body axes are not checked.
     ///
     /// Trails and meshes without bounds could be anywhere, so they count as
     /// close. So does everything in a cinematic view, because the atmosphere
@@ -1553,7 +1554,7 @@ impl SensorOriginParams<'_, '_> {
         all_clear.then(|| settings.grid_position_double(cell, transform))
     }
 
-    /// Whether a view at `eye` draws anything closer than `clearance`.
+    /// Whether a view at `eye` draws a mesh or grid closer than `clearance`.
     fn draws_within(&self, clearance: f32, eye: Vec3, layers: Option<&RenderLayers>) -> bool {
         let layers = layers.cloned().unwrap_or_default();
         let visible =
@@ -1575,10 +1576,10 @@ impl SensorOriginParams<'_, '_> {
     }
 }
 
-/// While the main views are far from everything they draw, the origin moves to a
-/// sensor camera instead, see [`SensorOriginParams::position`]. There is still
-/// only one origin, so a sensor camera far from a main view that is close to
-/// something keeps its f32 error.
+/// While the main views are far from every mesh and grid they draw, the origin
+/// moves to a visible sensor camera instead, see
+/// [`SensorOriginParams::position`]. There is still only one origin, so a sensor
+/// camera far from a main view that is close to something keeps its f32 error.
 #[allow(clippy::type_complexity)]
 fn set_floating_origin(
     query: Query<
