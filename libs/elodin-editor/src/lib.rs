@@ -1464,15 +1464,17 @@ const FALLBACK_VIEWPORT_HEIGHT: u32 = 2160;
 #[derive(SystemParam)]
 #[allow(clippy::type_complexity)]
 struct SensorOriginParams<'w, 's> {
+    visible_panes: sensor_camera::VisibleSensorPanes<'w, 's>,
     sensor_cameras: Query<
         'w,
         's,
         (
+            &'static sensor_camera::SensorCamera,
             &'static GlobalTransform,
             &'static Transform,
             &'static GridCell,
         ),
-        (With<sensor_camera::SensorCamera>, Without<FloatingOrigin>),
+        Without<FloatingOrigin>,
     >,
     views: Query<
         'w,
@@ -1506,8 +1508,8 @@ struct SensorOriginParams<'w, 's> {
 }
 
 impl SensorOriginParams<'_, '_> {
-    /// Position of the sensor camera closest to the main views, if the floating
-    /// origin can move there without a visible change in any of them.
+    /// Position of the visible sensor camera closest to the main views, if the
+    /// floating origin can move there without a visible change in any of them.
     ///
     /// Every position is rounded to f32 relative to the origin, so a view `d`
     /// metres from it is off by up to about `d * f32::EPSILON`. That only shows
@@ -1530,7 +1532,8 @@ impl SensorOriginParams<'_, '_> {
         let (_, sensor, transform, cell) = self
             .sensor_cameras
             .iter()
-            .filter_map(|(sensor, transform, cell)| {
+            .filter(|(camera, ..)| self.visible_panes.shows(camera))
+            .filter_map(|(_, sensor, transform, cell)| {
                 Some((distance_to_views(sensor)?, sensor, transform, cell))
             })
             .min_by(|(a, ..), (b, ..)| a.total_cmp(b))?;
@@ -3466,16 +3469,29 @@ mod tests {
 
     /// A sensor camera with a 10 degree, 600 pixel picture looks at a target
     /// 100 m away while a main view stands `view_distance` away, with an object
-    /// `near_view` metres in front of it if given.
+    /// `near_view` metres in front of it if given. With `hidden_sensor`, a second
+    /// sensor camera without a visible pane stands halfway to the main view.
     ///
     /// Returns how far the target is drawn from where it belongs, in pixels.
-    fn sensor_target_shift_px(view_distance: f64, near_view: Option<f32>) -> f32 {
+    fn sensor_target_shift_px(
+        view_distance: f64,
+        near_view: Option<f32>,
+        hidden_sensor: bool,
+    ) -> f32 {
         let mut app = App::new();
         app.add_plugins((
             bevy::app::TaskPoolPlugin::default(),
             spatial::FloatingOriginPlugin::new(16_000., 100.),
         ))
         .add_systems(PreUpdate, set_floating_origin);
+        let config = |name: &str| sensor_camera::SensorCameraConfig {
+            camera_name: name.into(),
+            ..default()
+        };
+        app.insert_resource(sensor_camera::SensorCameraConfigs(vec![
+            config("visible"),
+            config("hidden"),
+        ]));
         app.update();
 
         let root = app.world().resource::<spatial::BigSpaceRootEntity>().0;
@@ -3496,6 +3512,8 @@ mod tests {
         let sensor = place(sensor_position);
         let target = place(sensor_position + target_offset);
         let view = place(view_position);
+        let hidden =
+            hidden_sensor.then(|| place(sensor_position + direction * (view_distance / 2.0)));
         let near_object =
             near_view.map(|distance| place(view_position + DVec3::X * f64::from(distance)));
 
@@ -3506,9 +3524,22 @@ mod tests {
             )
         };
         let world = app.world_mut();
+        for (name, visible) in [("visible", true), ("hidden", false)] {
+            world.spawn((
+                ui::video_stream::VideoStream {
+                    render_local: true,
+                    msg_name: name.into(),
+                    ..default()
+                },
+                ui::video_stream::IsTileVisible(visible),
+            ));
+        }
         let sensor = world
             .spawn((sensor, sensor_camera::SensorCamera { config_index: 0 }))
             .id();
+        if let Some(hidden) = hidden {
+            world.spawn((hidden, sensor_camera::SensorCamera { config_index: 1 }));
+        }
         let target = world.spawn((target, bounds())).id();
         if let Some(near_object) = near_object {
             world.spawn((near_object, bounds()));
@@ -3541,7 +3572,7 @@ mod tests {
     #[test]
     fn sensor_camera_target_stays_put_when_main_view_is_far_away() {
         for view_distance in [1e5, 1e6, 1e7, 1e8] {
-            let shift = sensor_target_shift_px(view_distance, None);
+            let shift = sensor_target_shift_px(view_distance, None, false);
             assert!(
                 shift < 0.01,
                 "main view {view_distance} m away moved the target by {shift} px"
@@ -3549,12 +3580,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hidden_sensor_camera_does_not_take_the_origin() {
+        let shift = sensor_target_shift_px(1e7, None, true);
+        assert!(shift < 0.01, "target moved by {shift} px");
+    }
+
     /// Known limitation, not wanted behavior: one origin cannot serve two far
     /// apart views that are both close to something. The main view wins. Expect
     /// the opposite here once every view has its own origin (#646).
     #[test]
     fn sensor_camera_still_drifts_when_far_main_view_is_close_to_an_object() {
-        let shift = sensor_target_shift_px(1e7, Some(10.0));
+        let shift = sensor_target_shift_px(1e7, Some(10.0), false);
         assert!(shift > 1.0, "target moved by only {shift} px");
     }
 

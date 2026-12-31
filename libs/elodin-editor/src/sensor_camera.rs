@@ -19,6 +19,7 @@ use bevy::{
         Core3d, Core3dSystems, FullscreenShader,
         tonemapping::{DebandDither, Tonemapping, tonemapping},
     },
+    ecs::system::SystemParam,
     image::Image,
     light::AmbientLight,
     math::{DVec3, Vec3},
@@ -1293,28 +1294,50 @@ fn spawn_sensor_cameras(
     spawned.0 = true;
 }
 
+/// Tells which sensor cameras have a visible pane that renders locally.
+///
+/// `Camera::is_active` cannot tell: it also goes off between two preview frames.
+#[derive(SystemParam)]
+pub(crate) struct VisibleSensorPanes<'w, 's> {
+    configs: Res<'w, SensorCameraConfigs>,
+    streams: Query<
+        'w,
+        's,
+        (
+            &'static crate::ui::video_stream::VideoStream,
+            &'static crate::ui::video_stream::IsTileVisible,
+        ),
+    >,
+}
+
+impl VisibleSensorPanes<'_, '_> {
+    pub(crate) fn shows(&self, sensor: &SensorCamera) -> bool {
+        self.configs
+            .0
+            .get(sensor.config_index)
+            .is_some_and(|config| {
+                self.streams.iter().any(|(stream, visible)| {
+                    visible.0 && stream.render_local && stream.msg_name == config.camera_name
+                })
+            })
+    }
+}
+
 /// Local previews render only visible panes, at the configured wall-clock rate.
 /// UI samples the output texture; only auto-AGC LWIR reads back its temp map.
 fn update_local_sensor_activity(
-    configs: Res<SensorCameraConfigs>,
-    streams: Query<(
-        &crate::ui::video_stream::VideoStream,
-        &crate::ui::video_stream::IsTileVisible,
-    )>,
+    panes: VisibleSensorPanes,
     mut cameras: Query<(&SensorCamera, &mut Camera), Without<ThermalMaskPass>>,
     mut passes: Query<(&ThermalMaskPass, &mut Camera), Without<SensorCamera>>,
     mut last_frames: Local<HashMap<usize, Instant>>,
 ) {
     let now = Instant::now();
     for (sensor, mut camera) in &mut cameras {
-        let Some(config) = configs.0.get(sensor.config_index) else {
+        let Some(config) = panes.configs.0.get(sensor.config_index) else {
             continue;
         };
-        let visible = streams.iter().any(|(stream, visible)| {
-            visible.0 && stream.render_local && stream.msg_name == config.camera_name
-        });
         let interval = Duration::from_secs_f32(1.0 / config.fps.clamp(1.0, 60.0));
-        camera.is_active = visible
+        camera.is_active = panes.shows(sensor)
             && last_frames
                 .get(&sensor.config_index)
                 .is_none_or(|last| now.duration_since(*last) >= interval);
