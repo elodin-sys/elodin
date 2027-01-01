@@ -1064,19 +1064,46 @@ pub struct VideoStreamWidget<'w, 's> {
 // DB request helpers
 // ---------------------------------------------------------------------------
 
+#[derive(SystemParam)]
+pub struct StreamTimeSource<'w, 's> {
+    telemetry: Res<'w, impeller_bevy::TelemetryCache>,
+    entity_map: Res<'w, impeller_bevy::EntityMap>,
+    component_values: Query<'w, 's, &'static impeller_wkt::ComponentValue>,
+    time: Res<'w, CurrentTimestamp>,
+}
+
+impl StreamTimeSource<'_, '_> {
+    fn query_db_time(
+        &self,
+        overlays: Option<&crate::ui::video_overlay::VideoOverlays>,
+    ) -> Timestamp {
+        let samples = SampleSource {
+            entity_map: &self.entity_map,
+            values: &self.component_values,
+            cache: &self.telemetry,
+        };
+        let raw_capture_ts = overlays.and_then(|o| o.capture_time(samples, self.time.0));
+        resolve_asset_query_db_time(self.time.0, raw_capture_ts)
+    }
+}
+
 /// Start the live-tail stream for cache population.
 ///
 /// The callback **only** inserts raw frames into the cache and records
 /// keyframe timestamps.  It never touches the decoder.
 fn send_stream_request(commands: &mut Commands, entity: Entity, msg_id: [u8; 2]) {
     let handler = move |InRef(pkt): InRef<OwnedPacket<PacketGrantR>>,
-                        mut caches: Query<&mut VideoFrameCache>,
-                        current_ts: Res<CurrentTimestamp>| {
+                        mut caches: Query<(
+        &mut VideoFrameCache,
+        Option<&crate::ui::video_overlay::VideoOverlays>,
+    )>,
+                        time_source: StreamTimeSource| {
         if let OwnedPacket::Msg(msg_buf) = pkt
             && let Some(timestamp) = msg_buf.timestamp
-            && let Ok(mut cache) = caches.get_mut(entity)
+            && let Ok((mut cache, overlays)) = caches.get_mut(entity)
         {
-            cache.insert_raw(timestamp, msg_buf.buf.to_vec(), current_ts.0);
+            let anchor = time_source.query_db_time(overlays);
+            cache.insert_raw(timestamp, msg_buf.buf.to_vec(), anchor);
             cache.last_stream_activity = Some(Instant::now());
         }
         false
@@ -1241,11 +1268,14 @@ fn send_window_request(
             limit: Some(limit),
         },
         move |In(result): In<Result<MsgBatch, ErrorResponse>>,
-              mut caches: Query<&mut VideoFrameCache>,
-              current_ts: Res<CurrentTimestamp>,
+              mut caches: Query<(
+            &mut VideoFrameCache,
+            Option<&crate::ui::video_overlay::VideoOverlays>,
+        )>,
+              time_source: StreamTimeSource,
               earliest: Res<impeller_wkt::EarliestTimestamp>,
               mut cmds: Commands| {
-            let Ok(mut cache) = caches.get_mut(entity) else {
+            let Ok((mut cache, overlays)) = caches.get_mut(entity) else {
                 return true;
             };
             cache.backfill_in_flight = false;
@@ -1253,14 +1283,15 @@ fn send_window_request(
             let Ok(batch) = result else {
                 return true;
             };
+            let anchor = time_source.query_db_time(overlays);
             let next = apply_backfill_page(
                 &mut cache,
                 batch.data,
                 range.start..range_end,
                 limit,
-                current_ts.0,
+                anchor,
             );
-            cache.consider_keyframe_extend(current_ts.0, earliest.0);
+            cache.consider_keyframe_extend(anchor, earliest.0);
             if let Some(next) = next {
                 cache.backfill_in_flight = true;
                 cache.backfill_started_at = Some(Instant::now());
@@ -1605,6 +1636,35 @@ fn drive_webcodecs(
 // Widget implementation — cache-first playback
 // ---------------------------------------------------------------------------
 
+fn resolve_asset_query_db_time(db_time: Timestamp, raw_capture_ts: Option<Timestamp>) -> Timestamp {
+    raw_capture_ts.unwrap_or(db_time)
+}
+
+fn resolve_overlay_time(
+    render_local: bool,
+    has_video: bool,
+    last_displayed_ts: Option<Timestamp>,
+    current_ts: Timestamp,
+    db_time: Timestamp,
+    has_capture_time: bool,
+    fallback_db_ts: Option<Timestamp>,
+) -> Option<Timestamp> {
+    if render_local || !has_video {
+        return Some(db_time);
+    }
+    match last_displayed_ts {
+        Some(disp_ts) if disp_ts != current_ts => {
+            if has_capture_time {
+                None
+            } else {
+                fallback_db_ts
+            }
+        }
+        Some(_) => Some(db_time),
+        None => None,
+    }
+}
+
 impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
     type Args = VideoStreamWidgetArgs;
     type Output = ();
@@ -1641,10 +1701,12 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
             values: &state.component_values,
             cache: &state.telemetry,
         };
-        let captured_ts = overlays
+        let raw_capture_ts = overlays
             .as_ref()
+            .and_then(|overlays| overlays.capture_time(samples, db_time));
+        let query_db_time = resolve_asset_query_db_time(db_time, raw_capture_ts);
+        let captured_ts = raw_capture_ts
             .filter(|_| asset.is_none())
-            .and_then(|overlays| overlays.capture_time(samples, db_time))
             .map(|captured| cache.frame_captured_at(captured));
         let current_ts = {
             #[cfg(target_family = "wasm")]
@@ -1652,7 +1714,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                 match asset.as_deref_mut() {
                     Some(asset) if asset.is_ready() => asset.playback_media(
                         &state.telemetry,
-                        db_time,
+                        query_db_time,
                         state.paused.0,
                         state.speed.0,
                     ),
@@ -1663,7 +1725,7 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
             {
                 match asset.as_ref() {
                     Some(asset) if asset.is_ready() => asset
-                        .media_timestamp(&state.telemetry, db_time)
+                        .media_timestamp(&state.telemetry, query_db_time)
                         .unwrap_or(Timestamp(i64::MIN)),
                     _ => captured_ts.unwrap_or(db_time),
                 }
@@ -1989,22 +2051,25 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
                 if let Some((overlays, src_size)) = overlays {
                     // Pin overlays to the actually displayed video frame when the decoder lags;
                     // suppress overlays while an out-of-range seek keyframe is temporarily shown.
-                    let overlay_time = if !stream.render_local && has_video {
-                        match cache.last_displayed_ts {
-                            Some(disp_ts) if disp_ts != current_ts => match asset.as_ref() {
+                    let fallback_db_ts =
+                        cache
+                            .last_displayed_ts
+                            .and_then(|disp_ts| match asset.as_ref() {
                                 Some(asset) if asset.is_ready() => {
                                     asset.db_timestamp_for_media(&state.telemetry, disp_ts, db_time)
                                 }
-                                None if captured_ts.is_some() => None,
                                 None => Some(disp_ts),
                                 _ => None,
-                            },
-                            Some(_) => Some(db_time),
-                            None => None,
-                        }
-                    } else {
-                        Some(db_time)
-                    };
+                            });
+                    let overlay_time = resolve_overlay_time(
+                        stream.render_local,
+                        has_video,
+                        cache.last_displayed_ts,
+                        current_ts,
+                        db_time,
+                        raw_capture_ts.is_some(),
+                        fallback_db_ts,
+                    );
                     if let Some(overlay_time) = overlay_time {
                         crate::ui::video_overlay::paint_video_overlays(
                             ui.painter(),
@@ -2058,12 +2123,22 @@ impl super::widgets::WidgetSystem for VideoStreamWidget<'_, '_> {
 // ---------------------------------------------------------------------------
 
 #[derive(SystemParam)]
-pub struct StreamClock<'w> {
-    telemetry: Res<'w, impeller_bevy::TelemetryCache>,
-    time: Res<'w, CurrentTimestamp>,
+pub struct StreamClock<'w, 's> {
+    time_source: StreamTimeSource<'w, 's>,
     earliest: Res<'w, impeller_wkt::EarliestTimestamp>,
     paused: Res<'w, super::Paused>,
     speed: Res<'w, super::timeline::PlaybackSpeed>,
+}
+
+#[derive(QueryData)]
+#[query_data(mutable)]
+pub struct ConnectStreamQuery {
+    entity: Entity,
+    stream: &'static mut VideoStream,
+    decoder: &'static VideoDecoderHandle,
+    cache: &'static mut VideoFrameCache,
+    asset: Option<&'static mut crate::ui::video_asset::VideoAsset>,
+    overlays: Option<&'static crate::ui::video_overlay::VideoOverlays>,
 }
 
 /// Bevy system that transitions every `VideoStream` from `WaitingToConnect`
@@ -2071,13 +2146,7 @@ pub struct StreamClock<'w> {
 /// currently visible.  This ensures the raw-frame cache starts filling
 /// immediately for all streams.
 pub fn connect_streams(
-    mut query: Query<(
-        Entity,
-        &mut VideoStream,
-        &VideoDecoderHandle,
-        &mut VideoFrameCache,
-        Option<&mut crate::ui::video_asset::VideoAsset>,
-    )>,
+    mut query: Query<ConnectStreamQuery>,
     mut commands: Commands,
     last_updated: Res<impeller_wkt::LastUpdated>,
     limits: Res<impeller_bevy::PlaybackCacheLimits>,
@@ -2085,7 +2154,15 @@ pub fn connect_streams(
     sensor_configs: Option<Res<SensorCameraConfigs>>,
 ) {
     let count = query.iter().count().max(1);
-    for (entity, mut stream, decoder, mut cache, mut asset) in &mut query {
+    for ConnectStreamQueryItem {
+        entity,
+        mut stream,
+        decoder,
+        mut cache,
+        mut asset,
+        overlays,
+    } in &mut query
+    {
         if stream.render_local
             || sensor_configs.as_ref().is_some_and(|configs| {
                 configs
@@ -2101,17 +2178,18 @@ pub fn connect_streams(
             cache.max_raw_bytes = limits.video_bytes / count;
             cache.max_decoded_bytes = limits.decoded_bytes / count;
         }
+        let query_db_time = clock.time_source.query_db_time(overlays);
         if let Some(asset) = asset.as_mut() {
             asset.drive(
                 &mut cache,
-                clock.time.0,
+                query_db_time,
                 clock.paused.0,
                 clock.speed.0,
-                &clock.telemetry,
+                &clock.time_source.telemetry,
             );
             #[cfg(target_family = "wasm")]
             {
-                let pivot = asset.eviction_pivot(clock.time.0).unwrap_or(clock.time.0);
+                let pivot = asset.eviction_pivot(query_db_time).unwrap_or(query_db_time);
                 cache.eviction_pivot = Some(pivot);
                 cache.evict_raw_if_needed(pivot);
                 cache.evict_if_needed();
@@ -2132,8 +2210,8 @@ pub fn connect_streams(
         }
         #[cfg(target_family = "wasm")]
         {
-            cache.eviction_pivot = Some(clock.time.0);
-            cache.evict_raw_if_needed(clock.time.0);
+            cache.eviction_pivot = Some(query_db_time);
+            cache.evict_raw_if_needed(query_db_time);
             cache.evict_if_needed();
         }
         match &mut stream.state {
@@ -2180,7 +2258,7 @@ pub fn connect_streams(
                         entity,
                         &stream,
                         &mut cache,
-                        (clock.time.0, clock.earliest.0, last_updated.0),
+                        (query_db_time, clock.earliest.0, last_updated.0),
                         sensor_configs.as_deref(),
                     );
                 }
@@ -2965,5 +3043,56 @@ mod tests {
                 "captured at {captured}"
             );
         }
+    }
+
+    #[test]
+    fn video_asset_query_and_overlay_time_honor_frame_time_eql() {
+        let db_time = Timestamp(1_000_000);
+        let capture_time = Timestamp(912_000);
+        assert_eq!(
+            resolve_asset_query_db_time(db_time, Some(capture_time)),
+            capture_time
+        );
+        assert_eq!(resolve_asset_query_db_time(db_time, None), db_time);
+
+        // Displayed frame matches requested media time -> render overlays at db_time.
+        assert_eq!(
+            resolve_overlay_time(
+                false,
+                true,
+                Some(Timestamp(500_000)),
+                Timestamp(500_000),
+                db_time,
+                true,
+                Some(Timestamp(800_000)),
+            ),
+            Some(db_time),
+        );
+        // Decoder lagging behind a frame_time_eql seek -> suppress stale overlays.
+        assert_eq!(
+            resolve_overlay_time(
+                false,
+                true,
+                Some(Timestamp(400_000)),
+                Timestamp(500_000),
+                db_time,
+                true,
+                Some(Timestamp(800_000)),
+            ),
+            None,
+        );
+        // Without frame_time_eql, lagging decoder pins overlays to displayed frame's db time.
+        assert_eq!(
+            resolve_overlay_time(
+                false,
+                true,
+                Some(Timestamp(400_000)),
+                Timestamp(500_000),
+                db_time,
+                false,
+                Some(Timestamp(800_000)),
+            ),
+            Some(Timestamp(800_000)),
+        );
     }
 }

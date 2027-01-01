@@ -444,8 +444,9 @@ class WorldBuilder:
         entity: EntityId,
         temperature_c: float,
         emissivity: float = 1.0,
+        node: Optional[str] = None,
     ) -> None:
-        """Assign an apparent LWIR surface temperature to an entity's visual mesh."""
+        """Assign an apparent LWIR surface temperature to an entity's visual mesh or named GLB node."""
         ...
     def run(
         self,

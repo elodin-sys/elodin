@@ -62,6 +62,8 @@ elodin terrain prepare sim.py
 - Preparation reads the script configuration without running simulation steps or starting its recipes.
 - It writes `assets/terrain/Flight/` beside the Python schematic, or uses the existing `ELODIN_ASSETS` override. Keep the schematic and simulation in the same asset root.
 - The package is selected automatically when it covers the declared regions and passes its file checks.
+- `--dry-run` reports the tile count without downloading geometry or writing the package.
+- Downloads use 16 workers. Change this with `--workers` or `ELODIN_TERRAIN_WORKERS`.
 - Repeating preparation reuses a valid package. Extending the regions reuses downloaded geometry and fetches missing resources.
 - Overlapping regions use the finer target. Where the provider has no finer tile, its best available geometry is retained and the limitation is reported.
 - The declared regions must include the operating area and terrain visible to the sensors. Camera resolution and FOV stay in the existing camera definitions.

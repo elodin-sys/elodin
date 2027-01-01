@@ -4,6 +4,7 @@ import struct
 import os
 import subprocess
 import sys
+import time
 from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -399,3 +400,60 @@ def test_provider_detail_limit_is_reported_without_fabricating_finer_tiles(tmp_p
 def test_invalid_region_rejected_before_download(bounds):
     with pytest.raises(ValueError):
         TerrainRegion(bounds)
+
+
+def test_dry_run_counts_tiles_without_downloading_glbs_or_writing_output(tmp_path):
+    source = Source()
+    spec = {**request(tmp_path), "dry_run": True}
+    report = prepare(spec, source)
+    assert report["dry_run"] is True
+    assert report["tiles"] == 2
+    assert not any(call.endswith(".glb") for call in source.calls)
+    assert not Path(spec["output"]).exists()
+
+
+def test_concurrent_workers_produce_deterministic_package(tmp_path):
+    spec_serial = {**request(tmp_path / "serial"), "workers": 1}
+    spec_parallel = {**request(tmp_path / "parallel"), "workers": 4}
+    r1 = prepare(spec_serial, Source())
+    r2 = prepare(spec_parallel, Source())
+    assert r1["tiles"] == r2["tiles"] == 2
+    assert r1["files"] == r2["files"]
+    validate_package(Path(spec_parallel["output"]), spec_parallel, exact=True)
+
+
+def test_interrupt_cancels_queued_downloads_and_releases_the_lock(tmp_path):
+    source = Source()
+    root = json.loads(source.data[ROOT])
+    root["root"]["children"] = [
+        tile((-0.01, -0.01, 0.01, 0.01), f"child{i}.glb") for i in range(50)
+    ]
+    source.data[ROOT] = json.dumps(root).encode()
+    fetched = []
+
+    def get(url):
+        if canonical(url) == ROOT:
+            return source.data[ROOT]
+        fetched.append(url)
+        if len(fetched) == 1:
+            raise KeyboardInterrupt
+        time.sleep(0.01)
+        return glb()
+
+    source.get = get
+    with pytest.raises(KeyboardInterrupt):
+        prepare({**request(tmp_path), "workers": 2}, source)
+    assert len(fetched) < 50
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_resolve_workers_honors_env_unless_explicitly_overridden(monkeypatch):
+    from elodin.terrain_prepare import DEFAULT_WORKERS, _resolve_workers
+
+    monkeypatch.delenv("ELODIN_TERRAIN_WORKERS", raising=False)
+    assert _resolve_workers({}) == DEFAULT_WORKERS
+    monkeypatch.setenv("ELODIN_TERRAIN_WORKERS", "6")
+    assert _resolve_workers({}) == 6
+    assert _resolve_workers({"workers": 3}) == 3
+    with pytest.raises(ValueError, match="at least 1"):
+        _resolve_workers({"workers": 0})

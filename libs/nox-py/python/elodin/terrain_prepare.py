@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -11,11 +12,13 @@ import shutil
 import struct
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, getproxies, urlopen
 
 import numpy as np
 
@@ -23,9 +26,11 @@ ROOT = "https://tile.googleapis.com/v1/3dtiles/root.json"
 IDENTITY = np.eye(4)
 MAX_RESOURCE_BYTES = 256 * 1024 * 1024
 MAX_PACKAGE_BYTES = 4 * 1024**3
+DEFAULT_WORKERS = 16
 # A degree is about 111 km. This slack covers a JSON round-trip of the bounds
 # without treating a genuinely smaller package as sufficient.
 COVERAGE_TOLERANCE_DEG = 1e-5
+_STDLIB_URLOPEN = urlopen
 
 
 def canonical(url):
@@ -242,6 +247,9 @@ class GoogleSource:
         self.hits = 0
         self.bytes = 0
         self.documents = {}
+        self._lock = threading.Lock()
+        self._local = threading.local()
+        self._all_conns = []
         endpoint = "https://api.cesium.com/v1/assets/2275207/endpoint"
         grant = json.loads(
             self.download(Request(endpoint, headers={"Authorization": f"Bearer {token}"}))
@@ -255,17 +263,88 @@ class GoogleSource:
         self.attributions = grant.get("attributions", [])
         self.cache.mkdir(parents=True, exist_ok=True)
 
+    def close(self):
+        lock = getattr(self, "_lock", None)
+        conns = getattr(self, "_all_conns", None)
+        if not conns:
+            return
+        if lock is not None:
+            with lock:
+                to_close = list(conns)
+                conns.clear()
+        else:
+            to_close = list(conns)
+            conns.clear()
+        for conn in to_close:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _fetch_keepalive(self, request):
+        parts = urlsplit(request.full_url)
+        proxies = getproxies()
+        if parts.scheme != "https" or "https" in proxies or "all" in proxies:
+            with urlopen(request, timeout=60) as response:
+                return response.read(MAX_RESOURCE_BYTES + 1)
+        local = getattr(self, "_local", None)
+        if local is None:
+            local = threading.local()
+            self._local = local
+        conns = getattr(local, "conns", None)
+        if conns is None:
+            conns = {}
+            local.conns = conns
+        conn = conns.get(parts.netloc)
+        if conn is None:
+            conn = http.client.HTTPSConnection(parts.netloc, timeout=60)
+            conns[parts.netloc] = conn
+            all_conns = getattr(self, "_all_conns", None)
+            lock = getattr(self, "_lock", None)
+            if all_conns is not None and lock is not None:
+                with lock:
+                    all_conns.append(conn)
+        target = parts.path + (f"?{parts.query}" if parts.query else "")
+        headers = {k: v for k, v in request.header_items()}
+        headers.setdefault("Connection", "keep-alive")
+        try:
+            conn.request("GET", target, headers=headers)
+            response = conn.getresponse()
+            if 300 <= response.status < 400:
+                conn.close()
+                conns.pop(parts.netloc, None)
+                with urlopen(request, timeout=60) as redirected:
+                    return redirected.read(MAX_RESOURCE_BYTES + 1)
+            if response.status >= 400:
+                conn.close()
+                conns.pop(parts.netloc, None)
+                raise HTTPError(
+                    request.full_url, response.status, response.reason, response.headers, None
+                )
+            data = response.read(MAX_RESOURCE_BYTES + 1)
+            if response.will_close or len(data) > MAX_RESOURCE_BYTES:
+                conn.close()
+                conns.pop(parts.netloc, None)
+            return data
+        except (http.client.HTTPException, OSError, TimeoutError):
+            conn.close()
+            conns.pop(parts.netloc, None)
+            raise
+
     def download(self, request):
         for attempt in range(3):
             try:
-                with urlopen(request, timeout=60) as response:
-                    data = response.read(MAX_RESOURCE_BYTES + 1)
+                if urlopen is not _STDLIB_URLOPEN:
+                    with urlopen(request, timeout=60) as response:
+                        data = response.read(MAX_RESOURCE_BYTES + 1)
+                else:
+                    data = self._fetch_keepalive(request)
                 break
             except HTTPError as error:
                 message = f"Terrain download failed (HTTP {error.code}); rerun preparation to retry"
                 if error.code not in {408, 429, 500, 502, 503, 504}:
                     raise ValueError(message) from None
-            except (URLError, TimeoutError, ConnectionError):
+            except (URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError):
                 message = "Terrain download failed or timed out; rerun preparation to retry"
             if attempt == 2:
                 raise ValueError(message) from None
@@ -273,16 +352,26 @@ class GoogleSource:
             time.sleep(2**attempt)
         if len(data) > MAX_RESOURCE_BYTES:
             raise ValueError("Terrain resource exceeds the preparation size limit")
-        self.bytes += len(data)
-        if self.bytes > MAX_PACKAGE_BYTES:
-            raise ValueError("Terrain preparation exceeded 4 GiB; reduce region/detail")
-        self.downloads += 1
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                self.bytes += len(data)
+                if self.bytes > MAX_PACKAGE_BYTES:
+                    raise ValueError("Terrain preparation exceeded 4 GiB; reduce region/detail")
+                self.downloads += 1
+        else:
+            self.bytes += len(data)
+            if self.bytes > MAX_PACKAGE_BYTES:
+                raise ValueError("Terrain preparation exceeded 4 GiB; reduce region/detail")
+            self.downloads += 1
         return data
 
     def get(self, url):
         key = canonical(url)
-        if key in self.documents:
-            return self.documents[key]
+        with self._lock:
+            cached_doc = self.documents.get(key)
+        if cached_doc is not None:
+            return cached_doc
         relative = self.existing_resources.get(key)
         if self.existing is not None and isinstance(relative, str) and relative.endswith(".glb"):
             path = self.existing / relative
@@ -290,15 +379,19 @@ class GoogleSource:
                 data = path.read_bytes()
                 if hashlib.sha256(data).hexdigest() == self.existing_hashes.get(relative):
                     validate_glb(data)
-                    self.hits += 1
+                    with self._lock:
+                        self.hits += 1
                     return data
         cache_path = self.cache / hashlib.sha256(key.encode()).hexdigest()
         # Refresh hierarchy documents to obtain a current session and discover changes.
         if cache_path.exists() and not urlsplit(key).path.endswith(".json"):
-            self.hits += 1
+            with self._lock:
+                self.hits += 1
             return cache_path.read_bytes()
         parts = urlsplit(url)
-        query = {**dict(parse_qsl(parts.query)), **self.credentials}
+        with self._lock:
+            creds = dict(self.credentials)
+        query = {**dict(parse_qsl(parts.query)), **creds}
         authorized = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
         data = self.download(Request(authorized))
         if not data.startswith(b"glTF"):
@@ -311,7 +404,8 @@ class GoogleSource:
                         if name in {"uri", "url"} and isinstance(child, str):
                             session = dict(parse_qsl(urlsplit(child).query)).get("session")
                             if session:
-                                self.credentials["session"] = session
+                                with self._lock:
+                                    self.credentials["session"] = session
                                 return True
                         if sessions(child):
                             return True
@@ -321,24 +415,27 @@ class GoogleSource:
 
             if key == ROOT:
                 sessions(document)
-            self.documents[key] = data
+            with self._lock:
+                self.documents[key] = data
         else:
             validate_glb(data)
-            temporary = cache_path.with_suffix(".part")
+            temporary = cache_path.with_suffix(f".part.{threading.get_ident()}")
             temporary.write_bytes(data)
             temporary.replace(cache_path)
         return data
 
 
 class RegionPackage:
-    def __init__(self, source, directory, regions):
+    def __init__(self, source, directory, regions, *, executor=None):
         self.source = source
         self.directory = directory
+        self.executor = executor
         self.regions = [
             (region_aabb(region["bounds"]), region["bounds"], region["max_error"])
             for region in regions
         ]
         self.resources = {}
+        self.pending_glbs = {}
         self.files = {}
         self.visiting = set()
         self.nodes = 0
@@ -347,13 +444,16 @@ class RegionPackage:
         self.largest_leaf_error = 0.0
         self.byte_count = 0
 
-    def write(self, name, data):
+    def _check_credentials_absent(self, data):
         if any(
             value.encode() in data
             for value in getattr(self.source, "credentials", {}).values()
             if len(value) >= 8
         ):
             raise ValueError("Provider credentials remain in a prepared resource")
+
+    def write(self, name, data):
+        self._check_credentials_absent(data)
         self.byte_count += len(data)
         if self.byte_count > MAX_PACKAGE_BYTES:
             raise ValueError("Prepared terrain exceeds 4 GiB; reduce region/detail")
@@ -372,26 +472,29 @@ class RegionPackage:
         for child in node.get("children", []):
             self.source_node(child, base)
 
+    def _is_geometry_url(self, key):
+        return not urlsplit(key).path.endswith(".json")
+
     def resource(self, url, transform, depth=0):
         key = canonical(url)
         if key in self.visiting or depth > 64:
             raise ValueError("Cyclic or excessively deep terrain hierarchy")
         if len(self.resources) >= 100000:
             raise ValueError("Terrain preparation has too many resources")
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        if self._is_geometry_url(key):
+            name = f"tiles/{digest}.glb"
+            self.pending_glbs.setdefault(key, (url, name))
+            self.resources[key] = name
+            return name, False
         # Different inherited transforms must be traversed independently, even if the URI is shared.
         data = self.source.get(url)
-        digest = hashlib.sha256(key.encode()).hexdigest()
         if data.startswith(b"glTF"):
             validate_glb(data)
             name = f"tiles/{digest}.glb"
             if name not in self.files:
                 self.write(name, data)
                 self.tiles += 1
-                if self.tiles % 100 == 0:
-                    print(
-                        f"Preparing terrain: {self.tiles} tiles, {self.byte_count / 1e6:.1f} MB",
-                        flush=True,
-                    )
             self.resources[key] = name
             return name, False
         document = json.loads(data)
@@ -411,6 +514,99 @@ class RegionPackage:
             return name, True
         finally:
             self.visiting.remove(key)
+
+    def _prefetch_child_tilesets(self, children, base, parent_transform, depth):
+        if self.executor is None or len(children) < 2 or depth >= 64:
+            return
+        cached_docs = getattr(self.source, "documents", None)
+        urls = []
+        seen = set()
+        for child in children:
+            raw_tf = child.get("transform")
+            if raw_tf is not None:
+                arr = np.asarray(raw_tf, dtype=float)
+                if arr.shape != (16,) or not np.all(np.isfinite(arr)):
+                    continue
+                tf = parent_transform @ arr.reshape((4, 4), order="F")
+            else:
+                tf = parent_transform
+            try:
+                bounds = tile_aabb(child["boundingVolume"], tf)
+            except (KeyError, ValueError):
+                continue
+            if not any(
+                intersects(bounds, region) and intersects_geographic(bounds, geographic)
+                for region, geographic, _ in self.regions
+            ):
+                continue
+            contents = [child["content"]] if "content" in child else child.get("contents", [])
+            for content in contents:
+                uri = content.get("url", content.get("uri"))
+                if not isinstance(uri, str):
+                    continue
+                full = urljoin(base, uri)
+                key = canonical(full)
+                if (
+                    key not in seen
+                    and not self._is_geometry_url(key)
+                    and (cached_docs is None or key not in cached_docs)
+                ):
+                    seen.add(key)
+                    urls.append(full)
+        if len(urls) > 1:
+            futures = [self.executor.submit(self.source.get, url) for url in urls]
+            for future in futures:
+                future.result()
+
+    def finalize_glbs(self):
+        if not self.pending_glbs:
+            return
+        items = sorted(self.pending_glbs.values(), key=lambda pair: pair[1])
+        (self.directory / "tiles").mkdir(parents=True, exist_ok=True)
+
+        def fetch_one(url, name):
+            data = self.source.get(url)
+            validate_glb(data)
+            self._check_credentials_absent(data)
+            (self.directory / name).write_bytes(data)
+            return name, len(data), hashlib.sha256(data).hexdigest()
+
+        completed = []
+        running_bytes = self.byte_count
+        if self.executor is not None and len(items) > 1:
+            futures = [self.executor.submit(fetch_one, url, name) for url, name in items]
+            for future in as_completed(futures):
+                name, size, digest = future.result()
+                running_bytes += size
+                if running_bytes > MAX_PACKAGE_BYTES:
+                    raise ValueError("Prepared terrain exceeds 4 GiB; reduce region/detail")
+                completed.append((name, size, digest))
+                if len(completed) % 500 == 0:
+                    total_mb = sum(item[1] for item in completed) / 1e6
+                    print(
+                        f"Preparing terrain: {len(completed)}/{len(items)} tiles, {total_mb:.1f} MB",
+                        flush=True,
+                    )
+        else:
+            for url, name in items:
+                name, size, digest = fetch_one(url, name)
+                running_bytes += size
+                if running_bytes > MAX_PACKAGE_BYTES:
+                    raise ValueError("Prepared terrain exceeds 4 GiB; reduce region/detail")
+                completed.append((name, size, digest))
+                if len(completed) % 100 == 0:
+                    total_mb = sum(item[1] for item in completed) / 1e6
+                    print(
+                        f"Preparing terrain: {len(completed)}/{len(items)} tiles, {total_mb:.1f} MB",
+                        flush=True,
+                    )
+
+        completed.sort(key=lambda item: item[0])
+        for name, size, digest in completed:
+            if name not in self.files:
+                self.byte_count += size
+                self.files[name] = digest
+                self.tiles += 1
 
     def node(self, node, base, parent, depth):
         self.nodes += 1
@@ -449,20 +645,25 @@ class RegionPackage:
         if has_geometry and error <= min(matching):
             node.pop("children", None)
         else:
-            if (
-                has_geometry
-                and not has_external
-                and not node.get("children")
-                and error > min(matching)
-            ):
+            children = node.get("children", [])
+            if has_geometry and not has_external and not children and error > min(matching):
                 # A provider leaf has no finer geometry to fetch, even online.
                 # Keep its best available content and report this limit explicitly.
                 self.coarser_leaf_tiles += 1
                 self.largest_leaf_error = max(self.largest_leaf_error, error)
-            node["children"] = [
-                self.node(child, base, transform, depth + 1) for child in node.get("children", [])
-            ]
+            self._prefetch_child_tilesets(children, base, transform, depth)
+            node["children"] = [self.node(child, base, transform, depth + 1) for child in children]
         return node
+
+
+def _resolve_workers(request):
+    raw = request.get("workers")
+    if raw is None:
+        raw = os.environ.get("ELODIN_TERRAIN_WORKERS", DEFAULT_WORKERS)
+    workers = int(raw)
+    if workers < 1:
+        raise ValueError("Terrain preparation workers must be at least 1")
+    return workers
 
 
 def prepare(request, source):
@@ -476,10 +677,12 @@ def prepare(request, source):
         raise ValueError("Declare Photo 3D terrain regions before preparation")
     for region in request["regions"]:
         TerrainRegion(**region)
+    workers = _resolve_workers(request)
+    dry_run = bool(request.get("dry_run", False))
     output = Path(request["output"])
     if output.is_symlink():
         raise ValueError("Terrain output must not be a symbolic link")
-    if output.exists():
+    if not dry_run and output.exists():
         try:
             result = validate_package(output, request, exact=True)
             print(
@@ -492,6 +695,33 @@ def prepare(request, source):
                 raise ValueError(
                     "Refusing to replace a directory not created by terrain prepare"
                 ) from None
+    if dry_run:
+        with tempfile.TemporaryDirectory(prefix=".terrain-dry-run-") as tmp:
+            executor = ThreadPoolExecutor(max_workers=workers)
+            try:
+                package = RegionPackage(
+                    source,
+                    Path(tmp),
+                    request["regions"],
+                    executor=executor if workers > 1 else None,
+                )
+                package.resource(ROOT, IDENTITY)
+            finally:
+                executor.shutdown(cancel_futures=True)
+        report = {
+            "version": 1,
+            "asset_id": 2275207,
+            "regions": request["regions"],
+            "tiles": len(package.pending_glbs) + package.tiles,
+            "coarser_leaf_tiles": package.coarser_leaf_tiles,
+            "largest_leaf_error": package.largest_leaf_error,
+            "dry_run": True,
+        }
+        print(
+            f"Terrain dry run: {report['tiles']} tiles across {len(request['regions'])} region(s)",
+            flush=True,
+        )
+        return report
     output.parent.mkdir(parents=True, exist_ok=True)
     lock = output.with_name(f".{output.name}.prepare.lock")
     with lock.open("x"):
@@ -499,8 +729,19 @@ def prepare(request, source):
     stage = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))
     backup = output.with_name(f".{output.name}.previous")
     try:
-        package = RegionPackage(source, stage, request["regions"])
-        package.resource(ROOT, IDENTITY)
+        executor = ThreadPoolExecutor(max_workers=workers)
+        try:
+            package = RegionPackage(
+                source,
+                stage,
+                request["regions"],
+                executor=executor if workers > 1 else None,
+            )
+            package.resource(ROOT, IDENTITY)
+            package.finalize_glbs()
+        finally:
+            # A plain `with` would finish every queued download after Ctrl-C.
+            executor.shutdown(cancel_futures=True)
         if package.tiles == 0:
             raise ValueError("No Photo 3D geometry was found for the declared regions")
         package.json(
@@ -583,25 +824,33 @@ def prepare(request, source):
             )
         return report
     finally:
-        if stage.exists():
-            shutil.rmtree(stage)
+        # A second Ctrl-C can leave workers writing here; still release the lock.
+        shutil.rmtree(stage, ignore_errors=True)
         lock.unlink(missing_ok=True)
 
 
 def main():
     request = read_json(Path(sys.argv[1]))
     # A valid package is usable without any provider connection or credentials.
+    if not request.get("dry_run"):
+        try:
+            report = validate_package(Path(request["output"]), request, exact=True)
+        except (FileNotFoundError, ValueError):
+            pass
+        else:
+            print(
+                f"Terrain ready: {report['tiles']} tiles, {report['bytes'] / 1e6:.1f} MB (reused)"
+            )
+            return
+    cache = (
+        Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
+        / "elodin/terrain-photo3d"
+    )
+    source = GoogleSource(os.environ["ELODIN_CESIUM_TOKEN"], cache, Path(request["output"]))
     try:
-        report = validate_package(Path(request["output"]), request, exact=True)
-    except (FileNotFoundError, ValueError):
-        cache = (
-            Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
-            / "elodin/terrain-photo3d"
-        )
-        source = GoogleSource(os.environ["ELODIN_CESIUM_TOKEN"], cache, Path(request["output"]))
         prepare(request, source)
-    else:
-        print(f"Terrain ready: {report['tiles']} tiles, {report['bytes'] / 1e6:.1f} MB (reused)")
+    finally:
+        source.close()
 
 
 if __name__ == "__main__":
