@@ -1,17 +1,14 @@
 # Changelog
 
 ## unreleased
-<<<<<<< Updated upstream
 - **(feat)** Add `node=` to `world.thermal_tag` to give one GLB node its own LWIR temperature, and accept a negative LWIR `sun_gain` so dark ground renders hotter than bright ground. Scene luminance is now clamped to `0..=1` before the gain applies ([#1200](https://github.com/elodin-sys/elodin/pull/1200)).
 - **(feat)** `frame_time_eql` on `video_stream` panels now also applies to imported videos ([#1200](https://github.com/elodin-sys/elodin/pull/1200)).
 - **(perf)** `elodin terrain prepare` downloads in parallel over reused connections, about 9x faster on Falcon 9. Add `--workers` (or `ELODIN_TERRAIN_WORKERS`) and `--dry-run` ([#1200](https://github.com/elodin-sys/elodin/pull/1200)).
-=======
 - **(breaking)** Flight-controller bring-up firmware moves from board revision 6 to revision 7: probe and self-test pin maps, CAN port names, the IMX-6 on UART5, and probe checks for VBUS, the Type-C lines, the hub and the option bytes. The self-test and `check.py --imx6` support boards with and without the optional IMX-6. `fsw/probe/flash.sh optbytes` is removed.
 - **(feat)** Test the flight controller's ExpressLRS link from a laptop: `fsw/elrs/nomad.sh` turns a RadioMaster Nomad into a USB bench transmitter, and `fsw/elrs/link_test.py` binds the receiver and checks stick data, link quality and RSSI.
 - **(breaking)** `fsw/bringup-stacked.sh` brings up a factory-blank flight controller in one command, alone or stacked, and now requires `--imx6 yes|no`. `--nomad PORT` adds the radio link test. `fsw/BRINGUP.md` has the full bench procedure.
 - **(fix)** The flight-controller debug probe no longer drops console bytes at high baud rates; the USART interrupt never had priority over USB.
 - **(fix)** Flight-controller self-test delays could end early when SysTick wrapped during a read.
->>>>>>> Stashed changes
 - **(perf)** Speed up headless sensor-camera rendering and Cesium terrain streaming: remove redundant 200 ms `DumpMetadata` polling and 1 kHz idle ECS updates, eliminate the duplicate thermal-mask scene depth pass by sharing `ViewDepthTexture`, split LWIR post-processing into two passes with 2× downsampled Auto-AGC readback, convert `gray8` and dispatch headless frames directly from readback workers, use metadata ETags in `assets_http`, and bump `bevy-cesium` to `v0.6.0`.
 - **(breaking)** Remove file watching. `elodin editor` no longer restarts a simulation or its recipes when a file is saved, and it now closes if the simulation fails, like `elodin run`. `s10 --watch` and the `no_watch` recipe field are gone. Starting `elodin editor` is also much faster on macOS in large directories ([#1194](https://github.com/elodin-sys/elodin/pull/1194)).
 - **(fix)** Keep derived graphs (such as `drone.world_vel.norm()`) and display-kernel graphs updating during live sessions; they stopped at the moment the editor connected ([#1194](https://github.com/elodin-sys/elodin/pull/1194)).
