@@ -1041,16 +1041,18 @@ and running the simulation. The <code>World</code> object also provides helper m
 </div>
 </li>
 <li>
-<p><code>thermal_tag(entity, temperature_c, emissivity=1.0)</code> -&gt; None</p>
+<p><code>thermal_tag(entity, temperature_c, emissivity=1.0, node=None)</code> -&gt; None</p>
 <p>Assign an apparent LWIR surface temperature to an entity's rendered mesh, allowing an object's thermal polarity to differ from its visible color. <code>lwir</code> sensor cameras blend the tagged temperature over the scene temperature by <code>emissivity</code>: at <code>1.0</code> it replaces the scene temperature, and at <code>0.0</code> the tag is invisible. Tagged meshes are occluded by ordinary scene geometry.</p>
 <ul>
 <li><code>entity</code> : <a href="https://docs.elodin.systems/reference/python-api/#class-elodin-entityid">elodin.EntityId</a>, the entity whose <code>object_3d</code> visual is tagged.</li>
 <li><code>temperature_c</code> : <code>float</code>, apparent surface temperature in degrees Celsius.</li>
 <li><code>emissivity</code> : <code>float</code>, value from <code>0.0</code> to <code>1.0</code>. Defaults to <code>1.0</code>.</li>
+<li><code>node</code> : <code>str</code>, optional GLB node name. Tags only the meshes at or below that node. The nearest tagged node wins, and meshes without one use the entity's own tag. A name that matches nothing logs a warning.</li>
 </ul>
 <pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="python"><span class="giallo-l"><span style="color: light-dark(#859900, #859900);">from</span><span> boson640p</span><span style="color: light-dark(#859900, #859900);"> import</span><span style="color: light-dark(#CB4B16, #CB4B16);"> BOSON_640P</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">  #</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> examples/rc-jet/boson640p.py</span></span>
 <span class="giallo-l"></span>
 <span class="giallo-l"><span>world</span><span>.</span><span>thermal_tag</span><span>(</span><span>target_drone</span><span>,</span><span> temperature_c</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#D33682, #D33682);">18.0</span><span>,</span><span> emissivity</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#D33682, #D33682);">0.92</span><span>)</span></span>
+<span class="giallo-l"><span>world</span><span>.</span><span>thermal_tag</span><span>(</span><span>target_drone</span><span>,</span><span> temperature_c</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#D33682, #D33682);">60.0</span><span>,</span><span> node</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);">Rotor_1</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>)</span></span>
 <span class="giallo-l"><span>world</span><span>.</span><span>sensor_camera</span><span>(</span><span>entity</span><span style="color: light-dark(#859900, #859900);">=</span><span>aircraft</span><span>,</span><span> name</span><span style="color: light-dark(#859900, #859900);">=</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span style="color: light-dark(#2AA198, #2AA198);">ir_cam</span><span style="color: light-dark(#2AA198, #2AA198);">&quot;</span><span>,</span><span style="color: light-dark(#859900, #859900);"> **</span><span style="color: light-dark(#CB4B16, #CB4B16);">BOSON_640P</span><span>)</span></span></code></pre></li>
 <li>
 <p><code>run(system, simulation_rate, generate_real_time, telemetry_rate, default_playback_speed, max_ticks, optimize, is_canceled, pre_step, post_step, db_path, interactive, start_timestamp, log_level, backend, on_receipt, workers, pre_commit, timing, synchronous_commits, determinism_trace)</code> -&gt; None</p>
@@ -1154,7 +1156,7 @@ and running the simulation. The <code>World</code> object also provides helper m
 <table><thead><tr><th>Key</th><th>Range</th><th>Meaning</th></tr></thead><tbody>
 <tr><td><code>palette</code></td><td><code>white_hot</code>, <code>black_hot</code>, <code>ironbow</code></td><td>Output palette</td></tr>
 <tr><td><code>t_air_c</code>, <code>t_sky_zenith_c</code></td><td>°C</td><td>Air and horizon-haze temperature; cold zenith sky</td></tr>
-<tr><td><code>t_base_c</code>, <code>sun_gain</code></td><td>°C, <code>0..=1000</code></td><td>Surface temperature is <code>t_base_c + sun_gain * (2 * luminance - 1)</code></td></tr>
+<tr><td><code>t_base_c</code>, <code>sun_gain</code></td><td>°C, <code>-1000..=1000</code></td><td>Surface temperature is <code>t_base_c + sun_gain * (2 * luminance - 1)</code>, with luminance clamped to <code>0..=1</code>. A negative gain makes dark surfaces hotter than bright ones</td></tr>
 <tr><td><code>transmission_km</code></td><td><code>0.001..=1000</code></td><td>Atmospheric e-folding distance toward <code>t_air_c</code></td></tr>
 <tr><td><code>clutter_sigma_c</code></td><td><code>0..=50</code></td><td>RMS of world-anchored terrain temperature detail; <code>0</code> disables it</td></tr>
 <tr><td><code>clutter_scale_m</code>, <code>clutter_gain</code>, <code>clutter_octaves</code></td><td><code>0.01..=10000</code>, <code>0..=1</code>, integer <code>1..=8</code></td><td>Coarsest clutter wavelength, amplitude ratio per halving, octave count. Octaves finer than the pixel footprint fade out</td></tr>
