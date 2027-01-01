@@ -88,17 +88,19 @@ The Elodin simulation world.
     Frames render continuously and are pushed to the DB automatically — there is no per-call render trigger. To simulate camera latency, read with a timestamp offset: `ctx.read_msg("drone.scene_cam", timestamp=ctx.timestamp - 33_000)` returns the frame as it would have appeared 33 ms ago.
     {% end %}
 
-- `thermal_tag(entity, temperature_c, emissivity=1.0)` -> None
+- `thermal_tag(entity, temperature_c, emissivity=1.0, node=None)` -> None
 
     Assign an apparent LWIR surface temperature to an entity's rendered mesh, allowing an object's thermal polarity to differ from its visible color. `lwir` sensor cameras blend the tagged temperature over the scene temperature by `emissivity`: at `1.0` it replaces the scene temperature, and at `0.0` the tag is invisible. Tagged meshes are occluded by ordinary scene geometry.
     - `entity` : [elodin.EntityId], the entity whose `object_3d` visual is tagged.
     - `temperature_c` : `float`, apparent surface temperature in degrees Celsius.
     - `emissivity` : `float`, value from `0.0` to `1.0`. Defaults to `1.0`.
+    - `node` : `str`, optional GLB node name. Tags only the meshes at or below that node. The nearest tagged node wins, and meshes without one use the entity's own tag. A name that matches nothing logs a warning.
 
     ```python
     from boson640p import BOSON_640P  # examples/rc-jet/boson640p.py
 
     world.thermal_tag(target_drone, temperature_c=18.0, emissivity=0.92)
+    world.thermal_tag(target_drone, temperature_c=60.0, node="Rotor_1")
     world.sensor_camera(entity=aircraft, name="ir_cam", **BOSON_640P)
     ```
 
@@ -201,7 +203,7 @@ The Elodin simulation world.
 |---|---|---|
 | `palette` | `white_hot`, `black_hot`, `ironbow` | Output palette |
 | `t_air_c`, `t_sky_zenith_c` | °C | Air and horizon-haze temperature; cold zenith sky |
-| `t_base_c`, `sun_gain` | °C, `0..=1000` | Surface temperature is `t_base_c + sun_gain * (2 * luminance - 1)` |
+| `t_base_c`, `sun_gain` | °C, `-1000..=1000` | Surface temperature is `t_base_c + sun_gain * (2 * luminance - 1)`, with luminance clamped to `0..=1`. A negative gain makes dark surfaces hotter than bright ones |
 | `transmission_km` | `0.001..=1000` | Atmospheric e-folding distance toward `t_air_c` |
 | `clutter_sigma_c` | `0..=50` | RMS of world-anchored terrain temperature detail; `0` disables it |
 | `clutter_scale_m`, `clutter_gain`, `clutter_octaves` | `0.01..=10000`, `0..=1`, integer `1..=8` | Coarsest clutter wavelength, amplitude ratio per halving, octave count. Octaves finer than the pixel footprint fade out |

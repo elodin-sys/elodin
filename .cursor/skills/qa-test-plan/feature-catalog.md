@@ -53,7 +53,7 @@
 - **`elodin determinism`** — `inspect`, `compare [--stop-at-first]`, `replay-hook --library --symbol [--live]`. Not available on Windows. Exit 0 match, 1 mismatch, 2 error.
 - **`elodin schematic to-python`** — Convert a KDL schematic to an `elodin.ui` Python scaffold (`-o` writes a file).
 - **`elodin ui watch`** — Watch a Python schematic (`build() -> Schematic`) and push to the DB (`--db`, `--once`, `--debounce-ms`). Not available on Windows.
-- **`elodin terrain prepare <sim.py>`** — Prepare portable terrain packages declared by the sim without starting it.
+- **`elodin terrain prepare <sim.py>`** — Prepare portable terrain packages declared by the sim without starting it. `--dry-run` counts tiles only; `--workers` (or `ELODIN_TERRAIN_WORKERS`) sets download concurrency.
 - **Repeat-launch caches** — `elodin editor` / `elodin run` reuse the previous launch plan (`ELODIN_PLAN_CACHE=0` disables), JAX XLA kernels, and Cranelift StableHLO (`ELODIN_LOWER_CACHE=0` disables; Monte Carlo defaults reuse off). A recipe change exits with code 75 and the CLI relaunches once.
 
 ## 4. Python SDK (nox-py) — World & Execution
@@ -101,7 +101,7 @@
 ## 7. Python SDK — Sensor Cameras
 
 - **`world.sensor_camera()`** — Entity-mounted virtual camera: required `width`/`height`, `fov` or `lens_hfov`, mount `pos_offset`/`rot_offset`, `fps` (default 30), `format` (`rgba`, `gray8`, or `h264`; gray8/h264 need even dimensions), `effect` (`normal`, `thermal`, `night_vision`, `depth`, `lwir`). `effect_params` must state every look key of the effect (Elodin supplies no defaults). `lwir` also requires `ev100`. Optional `cinematic`/`bloom`/`environment`, frustum overlay knobs, and `render_local` (preview in `video_stream` without recording). `camera_model` is rejected.
-- **LWIR & thermal tags** — `effect="lwir"` is a calibrated sensor model (palette, atmosphere, clutter, AGC, noise). `world.thermal_tag(entity, temperature_c, emissivity=)` sets an apparent LWIR surface temperature independent of visible color.
+- **LWIR & thermal tags** — `effect="lwir"` is a calibrated sensor model (palette, atmosphere, clutter, AGC, noise). `world.thermal_tag(entity, temperature_c, emissivity=, node=)` sets an apparent LWIR surface temperature independent of visible color, for the whole entity or one GLB node.
 - **Headless render server** — Separate GPU `elodin render-server` process (s10 sibling, skipped when every camera is `render_local`) pushes frames into the DB as messages. H.264 uses NVENC/VideoToolbox when available, else OpenH264 (`ELODIN_H264_ENCODER`). Verification env vars `ELODIN_SENSOR_CAMERA_DB`, `ELODIN_SENSOR_CAMERA_MAX_TICKS`.
 - **Latency modeling** — `ctx.read_msg(name, timestamp=ctx.timestamp - latency_us)` retrieves historical frames; `read_msg_at` / `read_video_at` return the selected timestamp with the payload. In a `pre_commit` hook, `read_at(..., "exact")` returns `None` for a skipped frame.
 - **Editor display** — `video_stream` panels (KDL and `elodin.ui`) show live frames by `"entity.camera"` name; `sensor_view` remains an alias. Combined vision + FCU SITL in a single `post_step` is a documented pattern.

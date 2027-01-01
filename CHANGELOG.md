@@ -1,6 +1,9 @@
 # Changelog
 
 ## unreleased
+- **(feat)** Add `node=` to `world.thermal_tag` to give one GLB node its own LWIR temperature, and accept a negative LWIR `sun_gain` so dark ground renders hotter than bright ground. Scene luminance is now clamped to `0..=1` before the gain applies ([#1200](https://github.com/elodin-sys/elodin/pull/1200)).
+- **(feat)** `frame_time_eql` on `video_stream` panels now also applies to imported videos ([#1200](https://github.com/elodin-sys/elodin/pull/1200)).
+- **(perf)** `elodin terrain prepare` downloads in parallel over reused connections, about 9x faster on Falcon 9. Add `--workers` (or `ELODIN_TERRAIN_WORKERS`) and `--dry-run` ([#1200](https://github.com/elodin-sys/elodin/pull/1200)).
 - **(perf)** Speed up headless sensor-camera rendering and Cesium terrain streaming: remove redundant 200 ms `DumpMetadata` polling and 1 kHz idle ECS updates, eliminate the duplicate thermal-mask scene depth pass by sharing `ViewDepthTexture`, split LWIR post-processing into two passes with 2× downsampled Auto-AGC readback, convert `gray8` and dispatch headless frames directly from readback workers, use metadata ETags in `assets_http`, and bump `bevy-cesium` to `v0.6.0`.
 - **(breaking)** Remove file watching. `elodin editor` no longer restarts a simulation or its recipes when a file is saved, and it now closes if the simulation fails, like `elodin run`. `s10 --watch` and the `no_watch` recipe field are gone. Starting `elodin editor` is also much faster on macOS in large directories ([#1194](https://github.com/elodin-sys/elodin/pull/1194)).
 - **(fix)** Keep derived graphs (such as `drone.world_vel.norm()`) and display-kernel graphs updating during live sessions; they stopped at the moment the editor connected ([#1194](https://github.com/elodin-sys/elodin/pull/1194)).

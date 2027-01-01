@@ -82,6 +82,7 @@ def lower_system_to_stablehlo(func: Any, input_arrays: list[Any]) -> str:
         "ELODIN_PLAN_CACHE",
         "ELODIN_INTERACTIVE",
         "ELODIN_TERRAIN_OFFLINE",
+        "ELODIN_TERRAIN_WORKERS",
         "ELODIN_PACING_LEAD_US",
         "ELODIN_PACING_TRACE",
         "ELODIN_SIM_ENTRY_UNIX_NS",

@@ -555,13 +555,8 @@ class RegionPackage:
                     urls.append(full)
         if len(urls) > 1:
             futures = [self.executor.submit(self.source.get, url) for url in urls]
-            try:
-                for future in futures:
-                    future.result()
-            except Exception:
-                for future in futures:
-                    future.cancel()
-                raise
+            for future in futures:
+                future.result()
 
     def finalize_glbs(self):
         if not self.pending_glbs:
@@ -580,23 +575,18 @@ class RegionPackage:
         running_bytes = self.byte_count
         if self.executor is not None and len(items) > 1:
             futures = [self.executor.submit(fetch_one, url, name) for url, name in items]
-            try:
-                for future in as_completed(futures):
-                    name, size, digest = future.result()
-                    running_bytes += size
-                    if running_bytes > MAX_PACKAGE_BYTES:
-                        raise ValueError("Prepared terrain exceeds 4 GiB; reduce region/detail")
-                    completed.append((name, size, digest))
-                    if len(completed) % 500 == 0:
-                        total_mb = sum(item[1] for item in completed) / 1e6
-                        print(
-                            f"Preparing terrain: {len(completed)}/{len(items)} tiles, {total_mb:.1f} MB",
-                            flush=True,
-                        )
-            except Exception:
-                for future in futures:
-                    future.cancel()
-                raise
+            for future in as_completed(futures):
+                name, size, digest = future.result()
+                running_bytes += size
+                if running_bytes > MAX_PACKAGE_BYTES:
+                    raise ValueError("Prepared terrain exceeds 4 GiB; reduce region/detail")
+                completed.append((name, size, digest))
+                if len(completed) % 500 == 0:
+                    total_mb = sum(item[1] for item in completed) / 1e6
+                    print(
+                        f"Preparing terrain: {len(completed)}/{len(items)} tiles, {total_mb:.1f} MB",
+                        flush=True,
+                    )
         else:
             for url, name in items:
                 name, size, digest = fetch_one(url, name)
@@ -707,7 +697,8 @@ def prepare(request, source):
                 ) from None
     if dry_run:
         with tempfile.TemporaryDirectory(prefix=".terrain-dry-run-") as tmp:
-            with ThreadPoolExecutor(max_workers=workers) as executor:
+            executor = ThreadPoolExecutor(max_workers=workers)
+            try:
                 package = RegionPackage(
                     source,
                     Path(tmp),
@@ -715,6 +706,8 @@ def prepare(request, source):
                     executor=executor if workers > 1 else None,
                 )
                 package.resource(ROOT, IDENTITY)
+            finally:
+                executor.shutdown(cancel_futures=True)
         report = {
             "version": 1,
             "asset_id": 2275207,
@@ -736,7 +729,8 @@ def prepare(request, source):
     stage = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))
     backup = output.with_name(f".{output.name}.previous")
     try:
-        with ThreadPoolExecutor(max_workers=workers) as executor:
+        executor = ThreadPoolExecutor(max_workers=workers)
+        try:
             package = RegionPackage(
                 source,
                 stage,
@@ -745,6 +739,9 @@ def prepare(request, source):
             )
             package.resource(ROOT, IDENTITY)
             package.finalize_glbs()
+        finally:
+            # A plain `with` would finish every queued download after Ctrl-C.
+            executor.shutdown(cancel_futures=True)
         if package.tiles == 0:
             raise ValueError("No Photo 3D geometry was found for the declared regions")
         package.json(
@@ -827,8 +824,8 @@ def prepare(request, source):
             )
         return report
     finally:
-        if stage.exists():
-            shutil.rmtree(stage)
+        # A second Ctrl-C can leave workers writing here; still release the lock.
+        shutil.rmtree(stage, ignore_errors=True)
         lock.unlink(missing_ok=True)
 
 

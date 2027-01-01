@@ -604,6 +604,7 @@ def test_lowering_is_reused_until_a_source_or_a_read_file_changes(monkeypatch, t
     # Self-written files and ignored output env vars do not invalidate the cache.
     generated.write_text("v = 200\n")
     monkeypatch.setenv("IGNORED_OUT_PATH", "/tmp/run2")
+    monkeypatch.setenv("ELODIN_TERRAIN_WORKERS", "8")
     assert stablehlo.lower_system_to_stablehlo(*args) == first
     assert len(lowerings) == 1
 
