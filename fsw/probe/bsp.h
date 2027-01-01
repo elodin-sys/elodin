@@ -7,12 +7,16 @@
 //   PB1  SWDIO  to STM32H747 PA13   bidirectional, direct
 //   PC14 NRST   to MCU_NRST         open drain (PC14 only sinks)
 //   PB9  BOOT0  to MCU_BOOT0        released (input) unless forced high
-//   PB8  INT    MCU_INT             input, unused
+//   PB7  INT    MCU_INT             input, status only
 //   PA0  USART4_TX -> STM32 UART3 RX    PA1 USART4_RX <- STM32 UART3 TX
 //   PD3  USART5_TX -> STM32 UART6 RX    PD2 USART5_RX <- STM32 UART6 TX
 //   PA4  IND_LED, yellow-green, active high
 //   PA5  STATUS_LED DIN (WL-ICLED), TIM2_CH1
-//   PA7  VBUS_3V3 sense (unused)
+//   PA7  VBUS / 15.7, ADC1_IN7
+//   PB8  CC_EN, powers the TPD6S300A (U31); low leaves the board a 5 V sink
+//   PB6  CC_FLT, U31 fault flag, low while U31 is off
+//   PA8/PB15 UCPD1 CC1/CC2 behind U31
+//   PD1  HUB_VBUS_DET, open drain, low detaches the hub
 //   PA11/PA12 USB D-/D+
 
 #include "core.h"
@@ -78,6 +82,8 @@ typedef struct {
 typedef enum {
     BspSignal_LedIndicator = 0,
     BspSignal_TargetBoot0,
+    BspSignal_CcEnable,
+    BspSignal_HubDetach,
     BspSignal_Count,
 } Bsp_SignalId;
 
@@ -86,6 +92,7 @@ typedef enum {
     BspSignal_Prepared = 1u << 0,
     BspSignal_Writable = 1u << 1,
     BspSignal_Output   = 1u << 2,
+    BspSignal_ActiveLow = 1u << 3,
 } Bsp_SignalFlags;
 
 typedef struct {
@@ -109,7 +116,12 @@ bool bsp_uart_prepare(Bsp_Uart *out, Bsp_UartId id, char const *owner);
 bool bsp_rgb_led_prepare(Bsp_RgbLed *out, char const *owner);
 bool bsp_signal_prepare(Bsp_Signal *out, Bsp_SignalId id, char const *owner);
 bool bsp_signal_write(Bsp_Signal *signal, bool active);
+bool bsp_signal_level(Hal_Pin pin);
+bool bsp_vbus_mv(U32 *mv);
 void bsp_fault_safe_outputs(void);
+
+#define BSP_PIN_CC_FLT  HAL_PIN(HalPort_B, 6)
+#define BSP_PIN_MCU_INT HAL_PIN(HalPort_B, 7)
 
 #define BSP__REG32(addr) (*(volatile U32 *)(addr))
 
@@ -121,12 +133,14 @@ void bsp_fault_safe_outputs(void);
 #define BSP__GPIOA_BASE  (BSP__IOPORT_BASE + 0x00000000UL)
 #define BSP__GPIOB_BASE  (BSP__IOPORT_BASE + 0x00000400UL)
 #define BSP__GPIOC_BASE  (BSP__IOPORT_BASE + 0x00000800UL)
+#define BSP__GPIOD_BASE  (BSP__IOPORT_BASE + 0x00000C00UL)
 
 #define BSP__RCC_IOPENR  BSP__REG32(BSP__RCC_BASE + 0x34)
 
 #define BSP__GPIO_MODER(base)  BSP__REG32((base) + 0x00)
 #define BSP__GPIO_OTYPER(base) BSP__REG32((base) + 0x04)
 #define BSP__GPIO_PUPDR(base)  BSP__REG32((base) + 0x0C)
+#define BSP__GPIO_IDR(base)    BSP__REG32((base) + 0x10)
 #define BSP__GPIO_BSRR(base)   BSP__REG32((base) + 0x18)
 
 #define BSP__RCC_IOPENR_GPIOAEN (1u << 0)
@@ -141,6 +155,7 @@ void bsp_fault_safe_outputs(void);
 #define BSP__SWCLK_PIN   0u   // PB0
 #define BSP__SWDIO_PIN   1u   // PB1
 #define BSP__BOOT0_PIN   9u   // PB9
+#define BSP__CC_EN_PIN   8u   // PB8
 #define BSP__NRESET_PIN  14u  // PC14
 
 #define BSP__RGB_AF_TIM2 2u
@@ -251,6 +266,33 @@ static Hal_PinConfig const bsp__boot0_pin = {
     .initial_level = HalLevel_Low,
 };
 
+// Off until something wants the CC lines: U31's own Rd then holds the source.
+static Hal_PinConfig const bsp__cc_en_pin = {
+    .pin = HAL_PIN(HalPort_B, BSP__CC_EN_PIN),
+    .owner = "bsp-cc-enable",
+    .flags = HalPinConfig_NoFlags,
+    .mode = HalPinMode_Output,
+    .output = HalOutput_PushPull,
+    .speed = HalSpeed_Low,
+    .initial_level = HalLevel_Low,
+};
+
+static Hal_PinConfig const bsp__hub_vbus_det_pin = {
+    .pin = HAL_PIN_D1,
+    .owner = "bsp-hub-vbus-det",
+    .flags = HalPinConfig_NoFlags,
+    .mode = HalPinMode_Output,
+    .output = HalOutput_OpenDrain,
+    .speed = HalSpeed_Low,
+    .initial_level = HalLevel_High,
+};
+
+static Hal_PinConfig const bsp__input_pins[] = {
+    { .pin = BSP_PIN_CC_FLT, .owner = "bsp-cc-flt", .mode = HalPinMode_Input },
+    { .pin = BSP_PIN_MCU_INT, .owner = "bsp-mcu-int", .mode = HalPinMode_Input },
+    { .pin = HAL_PIN(HalPort_A, 7), .owner = "bsp-vbus-sense", .mode = HalPinMode_Analog },
+};
+
 typedef struct {
     Hal_Peripheral peripheral;
     Hal_Pin tx;
@@ -290,6 +332,16 @@ static Bsp__SignalDesc const bsp__signal_descs[BspSignal_Count] = {
         .pin_config = &bsp__boot0_pin,
         .flags = BspSignal_Writable,
     },
+    [BspSignal_CcEnable] = {
+        .id = BspSignal_CcEnable,
+        .pin_config = &bsp__cc_en_pin,
+        .flags = BspSignal_Writable | BspSignal_Output,
+    },
+    [BspSignal_HubDetach] = {
+        .id = BspSignal_HubDetach,
+        .pin_config = &bsp__hub_vbus_det_pin,
+        .flags = BspSignal_Writable | BspSignal_Output | BspSignal_ActiveLow,
+    },
 };
 
 static UPtr bsp__gpio_base(Hal_Port port) {
@@ -297,6 +349,7 @@ static UPtr bsp__gpio_base(Hal_Port port) {
     case HalPort_A: return BSP__GPIOA_BASE;
     case HalPort_B: return BSP__GPIOB_BASE;
     case HalPort_C: return BSP__GPIOC_BASE;
+    case HalPort_D: return BSP__GPIOD_BASE;
     default:        return 0;
     }
 }
@@ -311,7 +364,7 @@ static void bsp__raw_pin_no_pull(UPtr base, U32 pin) {
     BSP__GPIO_PUPDR(base) &= ~(3u << (pin * 2u));
 }
 
-// Also the fault path: SWD and BOOT0 released, nRESET released, LEDs off.
+// Also the fault path: SWD and BOOT0 released, nRESET released, LEDs off, CC_EN low.
 void bsp_fault_safe_outputs(void) {
     BSP__RCC_IOPENR |= BSP__RCC_IOPENR_GPIOAEN |
                        BSP__RCC_IOPENR_GPIOBEN |
@@ -321,11 +374,11 @@ void bsp_fault_safe_outputs(void) {
 
     // Preload every output before changing its mode to avoid target glitches.
     BSP__GPIO_BSRR(BSP__GPIOA_BASE) = ((1u << BSP__LED_IND_PIN) | (1u << BSP__RGB_PIN)) << 16;
-    BSP__GPIO_BSRR(BSP__GPIOB_BASE) = (1u << BSP__SWCLK_PIN) << 16;
+    BSP__GPIO_BSRR(BSP__GPIOB_BASE) = ((1u << BSP__SWCLK_PIN) | (1u << BSP__CC_EN_PIN)) << 16;
     BSP__GPIO_BSRR(BSP__GPIOC_BASE) = 1u << BSP__NRESET_PIN;
 
     BSP__GPIO_OTYPER(BSP__GPIOA_BASE) &= ~((1u << BSP__LED_IND_PIN) | (1u << BSP__RGB_PIN));
-    BSP__GPIO_OTYPER(BSP__GPIOB_BASE) &= ~(1u << BSP__SWCLK_PIN);
+    BSP__GPIO_OTYPER(BSP__GPIOB_BASE) &= ~((1u << BSP__SWCLK_PIN) | (1u << BSP__CC_EN_PIN));
     BSP__GPIO_OTYPER(BSP__GPIOC_BASE) |= 1u << BSP__NRESET_PIN;
 
     bsp__raw_pin_no_pull(BSP__GPIOA_BASE, BSP__LED_IND_PIN);
@@ -338,6 +391,7 @@ void bsp_fault_safe_outputs(void) {
     bsp__raw_pin_mode(BSP__GPIOA_BASE, BSP__LED_IND_PIN, BSP__GPIO_MODE_OUTPUT);
     bsp__raw_pin_mode(BSP__GPIOA_BASE, BSP__RGB_PIN, BSP__GPIO_MODE_OUTPUT);
     bsp__raw_pin_mode(BSP__GPIOB_BASE, BSP__SWCLK_PIN, BSP__GPIO_MODE_OUTPUT);
+    bsp__raw_pin_mode(BSP__GPIOB_BASE, BSP__CC_EN_PIN, BSP__GPIO_MODE_OUTPUT);
     bsp__raw_pin_mode(BSP__GPIOB_BASE, BSP__SWDIO_PIN, BSP__GPIO_MODE_INPUT);
     bsp__raw_pin_mode(BSP__GPIOB_BASE, BSP__BOOT0_PIN, BSP__GPIO_MODE_INPUT);
     bsp__raw_pin_mode(BSP__GPIOC_BASE, BSP__NRESET_PIN, BSP__GPIO_MODE_OUTPUT);
@@ -354,6 +408,11 @@ bool bsp_init(void) {
     if (!hal_pin_configure(&bsp__boot0_pin)) return false;
     if (!hal_pin_configure(&bsp__led_ind_pin)) return false;
     if (!hal_pin_configure(&bsp__rgb_pin)) return false;
+    if (!hal_pin_configure(&bsp__cc_en_pin)) return false;
+    if (!hal_pin_configure(&bsp__hub_vbus_det_pin)) return false;
+    for (U32 i = 0u; i < ArrayCount(bsp__input_pins); i++) {
+        if (!hal_pin_configure(&bsp__input_pins[i])) return false;
+    }
 
     bsp__state.initialized = true;
     return true;
@@ -516,12 +575,26 @@ bool bsp_signal_write(Bsp_Signal *signal, bool active) {
 
     UPtr base = bsp__gpio_base(signal->pin.port);
     if (!base) return false;
-    BSP__GPIO_BSRR(base) = 1u << (signal->pin.index + (active ? 0u : 16u));
+    bool high = active != ((signal->flags & BspSignal_ActiveLow) != 0u);
+    BSP__GPIO_BSRR(base) = 1u << (signal->pin.index + (high ? 0u : 16u));
     // BOOT0 is driven only while forced; released it floats onto R3.
     if ((signal->flags & BspSignal_Output) == 0u) {
         bsp__raw_pin_mode(base, signal->pin.index, active ? BSP__GPIO_MODE_OUTPUT : BSP__GPIO_MODE_INPUT);
     }
     signal->active = active;
+    return true;
+}
+
+bool bsp_signal_level(Hal_Pin pin) {
+    UPtr base = bsp__gpio_base(pin.port);
+    return base && (BSP__GPIO_IDR(base) & (1u << pin.index)) != 0u;
+}
+
+// R76 147 kOhm over R77 10 kOhm, from a 3.3 V reference.
+bool bsp_vbus_mv(U32 *mv) {
+    U16 raw = 0u;
+    if (!hal_adc_read(7u, &raw)) return false;
+    *mv = udiv32_round(raw * (3300u * 157u / 10u), 4095u);
     return true;
 }
 

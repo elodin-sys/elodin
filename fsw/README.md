@@ -36,48 +36,22 @@ Sensors, estimation, control, and video.
 
 ## Aleph Flight Controller
 
-Bring-up for revision 6. Built images are in `fc-firmware.zip`.
+Bring-up for revision 7 (EL0002 7.0.0), with or without the optional IMX-6 (U26).
+Connect the board's FC/debug USB-C and run, from the repository root:
+
+```sh
+./fsw/bringup-stacked.sh --imx6 yes      # or --imx6 no
+```
+
+This flashes and tests a board, blank or not, alone or stacked on its carrier.
+[BRINGUP.md](BRINGUP.md) explains it, and has the full bench procedure for new
+revisions and faulty boards.
 
 | Dir | What |
 | --- | --- |
 | [probe](probe/README.md) | Debug probe: CMSIS-DAP plus the UART3 and UART6 consoles. `blinky` is first light |
 | [selftest](selftest/README.md) | H747 self-test and ExpressLRS passthrough |
-| [elrs](elrs/) | ExpressLRS 4.1.0 for the onboard ESP32-C3 (`./elrs/build.sh`, `./elrs/flash.sh`) |
-
-For factory boards that remain stacked, connect the Orin Ethernet-gadget and
-FC/debug USB-C cables, one board at a time, then run:
-
-```sh
-./bringup-stacked.sh
-```
-
-This keeps both cables attached through G0 DFU, the stack-safe H747 test, ELRS,
-and post-flash verification. It trusts factory testing for CAN,
-connector/microSD shorts, and carrier translators. Afterwards, deploy the Orin
-with the standard Aleph flow:
-
-```sh
-cd ../aleph
-./deploy.sh root@10.224.0.1
-```
-
-For development, build from this checkout rather than using the prebuilt zip.
-From this `fsw` directory:
-
-```sh
-nix shell nixpkgs#dfu-util nixpkgs#openocd nixpkgs#probe-rs-tools nixpkgs#esptool
-./probe/build.sh
-./probe/tests/run.sh
-./probe/flash.sh dfu dap
-./selftest/build.sh
-./selftest/flash.sh
-./elrs/build.sh
-./elrs/flash.sh UART3_PORT UART6_PORT [PROBE_SERIAL]
-```
-
-The last command leaves the self-test on the H747. Flash the normal flight
-firmware afterwards. Follow each linked README for hardware setup and pass
-criteria.
+| [elrs](elrs/) | ExpressLRS 4.1.0 for the onboard ESP32-C3 (`build.sh`, `flash.sh`), and a radio link test against a USB bench transmitter (`nomad.sh`, `link_test.py`) |
 
 ## Other
 

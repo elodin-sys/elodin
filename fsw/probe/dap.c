@@ -58,7 +58,21 @@ enum {
 
     // DAP_Vendor1: request[1] = 1 drives STM32H747 BOOT0 high, 0 releases it.
     DapVendor_Boot0 = CmsisDapCommand_Vendor0 + 1,
+    // DAP_Vendor2: board checks. request[1] is a BoardOp; four bytes come back,
+    // which is what OpenOCD's `cmsis-dap cmd` prints.
+    DapVendor_Board = CmsisDapCommand_Vendor0 + 2,
+
+    BoardOpDelayUs = 500000,  // lets the debugger finish before the probe resets
+    HubDetachUs = 1000000,
+    CcProbeMs = 30,           // U31 settles within 10 ms of CC_EN
 };
+
+typedef enum {
+    BoardOp_Status = 0,  // VBUS mV (LE16), flags, OPTR bits 31:24
+    BoardOp_TypeC,       // CC_FLT with U31 on, CC1 level, CC2 level, CC_FLT with U31 off
+    BoardOp_HubDetach,   // accepted; the hub drops off USB for 1 s, then the probe resets
+    BoardOp_OptionBytes, // 0 already set, 1 programming then reset, 0xFF refused
+} BoardOp;
 
 static_assert((U32)DapEndpointPacketSize == (U32)CmsisDapPacketSize);
 
@@ -311,6 +325,10 @@ static Usbd_DescriptorSet const usb_descriptors = {
 
 static Bsp_Signal led_ind;
 static Bsp_Signal target_boot0;
+static Bsp_Signal cc_enable;
+static Bsp_Signal hub_detach;
+static BoardOp board_op_pending;  // BoardOp_Status: none
+static U32 board_op_deadline_us;
 static RgbLed rgb;
 static Bsp_SwdPort swd_bsp;
 static Bsp_UsbDevice usb_bsp;
@@ -434,8 +452,18 @@ static void log_hex_field(char const *name, U32 value) {
     rtt_write_hex_u32(value);
 }
 
+// The main loop shares USB state only with the USB interrupt. Masking every
+// interrupt instead drops console bytes: the USARTs have no FIFO.
+static void usb_lock(void) {
+    arch_irq_disable(usb_bsp.irq);
+}
+
+static void usb_unlock(void) {
+    arch_irq_enable(usb_bsp.irq);
+}
+
 static void usb_reconcile(void) {
-    U32 lock = arch_irq_save();
+    usb_lock();
     Usbd_State state = usbd_state(&usb_device);
     U32 lifecycle = usbd_lifecycle(&usb_device);
     bool reopen = state == UsbdState_Configured &&
@@ -454,7 +482,7 @@ static void usb_reconcile(void) {
     if (reopen) usb_open_dap_endpoints();
     usb_state_seen = state;
     usb_lifecycle_seen = lifecycle;
-    arch_irq_restore(lock);
+    usb_unlock();
 
     if (changed) cmsis_dap_disconnect(&cmsis_dap);
 }
@@ -464,17 +492,84 @@ static void note_activity(void) {
     activity = true;
 }
 
+static bool deadline_reached(U32 deadline_us) {
+    return (S32)(hal_now_us() - deadline_us) >= 0;
+}
+
+static void board_op_later(BoardOp op) {
+    board_op_pending = op;
+    board_op_deadline_us = hal_now_us() + BoardOpDelayUs;
+}
+
+static bool board_typec(U8 *reply) {
+    static bool sink_on;
+    // Our Rd goes on before U31 drops its own, so the source never sees CC open.
+    if (!sink_on) sink_on = hal_ucpd1_sink_enable("board-typec");
+    if (!sink_on) return false;
+    if (!bsp_signal_write(&cc_enable, true)) return false;
+    hal_delay_us(CcProbeMs * 1000u);
+    reply[0] = bsp_signal_level(BSP_PIN_CC_FLT);
+    hal_ucpd1_cc_levels(&reply[1], &reply[2]);
+    bsp_signal_write(&cc_enable, false);
+    hal_delay_us(10000u);
+    reply[3] = bsp_signal_level(BSP_PIN_CC_FLT);
+    return true;
+}
+
+static void board_command(U8 op, U8 *reply) {
+    for (U32 i = 0u; i < 4u; i++) reply[i] = 0xFFu;
+    U32 optr = boot_option_bytes();
+    U32 mv = 0u;
+    switch (op) {
+    case BoardOp_Status:
+        if (!bsp_vbus_mv(&mv)) return;
+        write_le16(reply, (U16)mv);
+        reply[2] = (U8)((bsp_signal_level(BSP_PIN_MCU_INT) ? 1u : 0u) |
+                        (bsp_signal_level(BSP_PIN_CC_FLT) ? 2u : 0u) |
+                        (bsp_signal_level(HAL_PIN_D1) ? 4u : 0u));
+        reply[3] = (U8)(optr >> 24);
+        return;
+    case BoardOp_TypeC:
+        (void)board_typec(reply);
+        return;
+    case BoardOp_HubDetach:
+        reply[0] = 0u;
+        board_op_later(BoardOp_HubDetach);
+        return;
+    case BoardOp_OptionBytes:
+        if ((optr & BOOT__OPTR_RDP_MASK) != BOOT__OPTR_RDP_LEVEL0) return;
+        reply[0] = optr != boot_option_bytes_wanted(optr);
+        if (reply[0]) board_op_later(BoardOp_OptionBytes);
+        return;
+    default:
+        return;
+    }
+}
+
+static void board_service(void) {
+    if (board_op_pending == BoardOp_Status || !deadline_reached(board_op_deadline_us)) return;
+    if (board_op_pending == BoardOp_HubDetach) {
+        bsp_signal_write(&hub_detach, true);
+        hal_delay_us(HubDetachUs);
+        bsp_signal_write(&hub_detach, false);
+        hal_system_reset();
+    }
+    arch_irq_save();
+    (void)boot_option_bytes_provision();
+    hal_system_reset();
+}
+
 static void dap_service(void) {
     U16 request_size = 0u;
     U8 const *request = 0;
     U8 *response = 0;
-    U32 lock = arch_irq_save();
+    usb_lock();
     if (usbd_lifecycle(&usb_device) == usb_lifecycle_seen &&
         usbd_state(&usb_device) == UsbdState_Configured) {
         request = usbd_ep_packet(&usb_device, DapEndpointOut, &request_size);
         response = usbd_ep_slot(&usb_device, DapEndpointIn);
     }
-    arch_irq_restore(lock);
+    usb_unlock();
     if (!request || !response) return;
 
     U16 response_size;
@@ -483,6 +578,10 @@ static void dap_service(void) {
         response[0] = DapVendor_Boot0;
         response[1] = bsp_signal_write(&target_boot0, force) ? 0x00u : 0xFFu;
         response_size = 2u;
+    } else if (request[0] == DapVendor_Board) {
+        response[0] = DapVendor_Board;
+        board_command(request_size >= 2u ? request[1] : 0xFFu, response + 1);
+        response_size = 5u;
     } else if (request[0] == CmsisDapCommand_Vendor0) {
         // Last reset cause, consecutive crashes, and the faulting PC/LR.
         response[0] = CmsisDapCommand_Vendor0;
@@ -496,13 +595,13 @@ static void dap_service(void) {
                                           response, DapEndpointPacketSize);
         boot_mark_stable();
     }
-    lock = arch_irq_save();
+    usb_lock();
     if (usbd_lifecycle(&usb_device) == usb_lifecycle_seen &&
         usbd_state(&usb_device) == UsbdState_Configured) {
         usbd_ep_release(&usb_device, DapEndpointOut);
         if (response_size != 0u) board_check(usbd_ep_commit(&usb_device, DapEndpointIn, response_size));
     }
-    arch_irq_restore(lock);
+    usb_unlock();
     note_activity();
 }
 
@@ -518,10 +617,6 @@ static void console_service(void) {
         console_activity_seen = moved;
         note_activity();
     }
-}
-
-static bool deadline_reached(U32 deadline_us) {
-    return (S32)(hal_now_us() - deadline_us) >= 0;
 }
 
 // Indicator LED: heartbeat until configured, then steady on, blinking off
@@ -638,6 +733,8 @@ int main(void) {
     board_check(bsp_signal_prepare(&target_boot0, BspSignal_TargetBoot0, "probe-target-boot0"));
     board_check(bsp_signal_write(&led_ind, false));
     board_check(bsp_signal_write(&target_boot0, false));
+    board_check(bsp_signal_prepare(&cc_enable, BspSignal_CcEnable, "probe-cc-enable"));
+    board_check(bsp_signal_prepare(&hub_detach, BspSignal_HubDetach, "probe-hub-detach"));
     Bsp_RgbLed rgb_bsp = {0};
     board_check(bsp_rgb_led_prepare(&rgb_bsp, "probe-rgb-led"));
     board_check(rgb_led_init(&rgb, &rgb_bsp));
@@ -688,6 +785,7 @@ int main(void) {
         dap_service();
         console_service();
         dfu_service();
+        board_service();
         led_service();
     }
 }

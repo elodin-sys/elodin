@@ -1,61 +1,61 @@
 #!/usr/bin/env bash
-# One physical setup for a factory rev-6 FC stacked on its Orin carrier:
-# keep the Orin Ethernet-gadget and FC/debug USB-C cables connected throughout.
+# One-shot bring-up of a rev 7 flight controller, stacked on its Orin carrier or
+# on its own. BRINGUP.md has the full procedure this condenses.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
   cat <<'EOF'
-usage: ./bringup-stacked.sh
+usage: ./bringup-stacked.sh --imx6 yes|no [--nomad PORT]
 
-Connect one stacked rev-6 board's FC/debug USB-C. This command updates and
-tests the G0 probe, H747, and onboard ExpressLRS without driving external pins.
+Connect one board's FC/debug USB-C. A blank board is fine. This flashes and tests
+the G0 probe, H747 and onboard ExpressLRS without driving external pins, and
+leaves the self-test on the H747.
+
+  --imx6 yes|no   whether the board has an IMX-6 (U26). Required: a dead module
+                  looks like a missing one.
+  --nomad PORT    also bind the receiver to a bench Nomad and test the radio link.
+                  Needs an antenna on J16. See elrs/nomad.sh.
+
 Deploy the Orin separately with the standard script under ../aleph.
 
-The stack-safe test skips CAN drive, connector/microSD drive, and carrier
-translator checks. It does not qualify RF binding or magnetometer calibration.
+Not tested here: CAN, connector pins, microSD, carrier translators, Ethernet and
+the battery input. BRINGUP.md covers all but the carrier.
 EOF
 }
 
-case "${1:-}" in
-  -h | --help) usage; exit 0 ;;
-  "") ;;
-  *) usage >&2; exit 2 ;;
-esac
+imx6=""
+nomad=""
+args=("$@")
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h | --help) usage; exit 0 ;;
+    --imx6) imx6="${2:-}"; shift 2 || break ;;
+    --nomad) nomad="${2:-}"; [ -e "$nomad" ] || { echo "no such port: $nomad" >&2; exit 2; }; shift 2 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+case "$imx6" in yes | no) ;; *) usage >&2; exit 2 ;; esac
 
 if [ -z "${ALEPH_BRINGUP_TOOLS:-}" ]; then
   exec nix shell \
     nixpkgs#curl nixpkgs#dfu-util nixpkgs#esptool nixpkgs#gcc-arm-embedded \
-    nixpkgs#openocd nixpkgs#probe-rs-tools nixpkgs#unzip \
-    --command env ALEPH_BRINGUP_TOOLS=1 "$root/bringup-stacked.sh"
+    nixpkgs#openocd nixpkgs#probe-rs-tools nixpkgs#python3 nixpkgs#unzip nixpkgs#uv \
+    --command env ALEPH_BRINGUP_TOOLS=1 "$root/bringup-stacked.sh" "${args[@]}"
 fi
 
-shopt -s nullglob
-uart3_candidates=(/dev/serial/by-id/usb-Elodin_Aleph_FC_CMSIS-DAP_*-if02)
-if [ "${#uart3_candidates[@]}" -ne 1 ]; then
-  echo "expected exactly one rev-6 Aleph G0 UART3, found ${#uart3_candidates[@]}" >&2
-  printf '  %s\n' "${uart3_candidates[@]}" >&2
-  exit 1
-fi
-uart3="${uart3_candidates[0]}"
-name="${uart3##*/}"
-serial="${name#usb-Elodin_Aleph_FC_CMSIS-DAP_}"
-serial="${serial%-if02}"
-uart6="/dev/serial/by-id/usb-Elodin_Aleph_FC_CMSIS-DAP_${serial}-if04"
-[ -e "$uart6" ] || { echo "missing matching UART6: $uart6" >&2; exit 1; }
-
-stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 report_dir="${TMPDIR:-/tmp}/aleph-bringup"
 mkdir -p "$report_dir"
-report="$report_dir/${stamp}-${serial}.log"
+report="$report_dir/$(date -u +%Y%m%dT%H%M%SZ).log"
 exec > >(tee "$report") 2>&1
 
 step="initialization"
+serial="unknown"
 finish() {
   status=$?
   if [ "$status" -eq 0 ]; then
-    echo "BRINGUP_HEALTH=pass probe=$serial report=$report"
+    echo "BRINGUP_HEALTH=pass probe=$serial imx6=$imx6 radio=$([ -n "$nomad" ] && echo tested || echo not-tested) seconds=$SECONDS report=$report"
     echo "NEXT=cd $root/../aleph && ./deploy.sh root@ALEPH"
   else
     echo "BRINGUP_HEALTH=fail status=$status step=$step probe=$serial report=$report" >&2
@@ -63,37 +63,49 @@ finish() {
 }
 trap finish EXIT
 
-echo "G0_SERIAL=$serial"
-echo "UART3=$uart3"
-echo "UART6=$uart6"
+begin() {
+  step="$1"
+  echo "=== $step (${SECONDS} s) ==="
+}
 
-step="build"
+find_probe() {
+  local found
+  found="$(uv run -q "$root/probe/ports.py")"
+  read -r serial uart3 uart6 <<<"$found"
+}
+
+begin build
 "$root/probe/build.sh"
-"$root/probe/tests/run.sh"
 "$root/selftest/build.sh"
 "$root/elrs/build.sh"
 
-step="g0-dfu"
-DAP_SERIAL="$serial" "$root/probe/flash.sh" dfu dap
-for _ in $(seq 1 50); do
-  [ -e "$uart3" ] && [ -e "$uart6" ] && break
-  sleep 0.2
-done
-[ -e "$uart3" ] && [ -e "$uart6" ] || {
-  echo "G0 consoles did not return after DFU" >&2
-  exit 1
-}
+# Before looking for consoles: a blank probe has none.
+begin g0-dfu
+"$root/probe/flash.sh" dfu dap
+find_probe
+echo "G0_SERIAL=$serial UART3=$uart3 UART6=$uart6"
 
-step="stacked-selftest"
-"$root/selftest/flash.sh" --stacked
-python3 "$root/selftest/check.py" "$uart3" "$uart6" --stacked --runs 2
+begin probe-check
+DAP_SERIAL="$serial" "$root/probe/check.sh"
+find_probe
 
-step="elrs"
+begin selftest
+"$root/selftest/flash.sh" --stacked || "$root/selftest/flash.sh" --stacked --connect-under-reset
+python3 "$root/selftest/check.py" "$uart3" "$uart6" --stacked --imx6 "$imx6" --runs 2
+
+begin elrs
 SELFTEST_ELF="$root/selftest/build/selftest-stacked.elf" \
   "$root/elrs/flash.sh" "$uart3" "$uart6" "$serial"
-python3 "$root/selftest/check.py" "$uart3" "$uart6" --stacked
 
-step="artifact-hashes"
+if [ -n "$nomad" ]; then
+  begin radio-link
+  uv run -q "$root/elrs/link_test.py" "$nomad" "$uart3" "$uart6"
+fi
+
+begin final-selftest
+python3 "$root/selftest/check.py" "$uart3" "$uart6" --stacked --imx6 "$imx6"
+
+begin artifact-hashes
 sha256sum \
   "$root/probe/build/dap.bin" \
   "$root/selftest/build/selftest-stacked.elf" \

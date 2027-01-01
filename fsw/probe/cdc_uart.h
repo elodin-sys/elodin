@@ -305,7 +305,9 @@ static void cdc_uart_irq(CdcUart *c) {
     }
 }
 
-// Main-loop half; `configured` gates the bulk endpoints.
+// Main-loop half; `configured` gates the bulk endpoints. Only the USB interrupt
+// is held off: copying a packet outlasts a byte at 921600 baud, and the USART
+// has no FIFO to cover for a masked receive interrupt.
 static void cdc_uart_service(CdcUart *c, bool configured) {
     Usbd_Device *usb = c->usb;
     UPtr u = c->uart;
@@ -315,7 +317,7 @@ static void cdc_uart_service(CdcUart *c, bool configured) {
     if (!configured) {
         if (available > CdcUartRxRingBytes / 2u) c->rx_tail = c->rx_head - CdcUartRxRingBytes / 2u;
     } else if (available != 0u) {
-        U32 lock = arch_irq_save();
+        arch_irq_disable(usb->hw.irq);
         U8 *slot = usbd_ep_slot(usb, c->in_ep);
         if (slot) {
             U16 n = (U16)Min(available, (U32)CdcUartPacketSize);
@@ -327,12 +329,12 @@ static void cdc_uart_service(CdcUart *c, bool configured) {
                 c->activity += n;
             }
         }
-        arch_irq_restore(lock);
+        arch_irq_enable(usb->hw.irq);
     }
 
     // Bulk OUT -> USART TX, as far as TXE allows without waiting.
     if (!configured) return;
-    U32 lock = arch_irq_save();
+    arch_irq_disable(usb->hw.irq);
     U16 size = 0u;
     U8 const *packet = usbd_ep_packet(usb, c->out_ep, &size);
     if (packet) {
@@ -345,7 +347,7 @@ static void cdc_uart_service(CdcUart *c, bool configured) {
             c->tx_at = 0u;
         }
     }
-    arch_irq_restore(lock);
+    arch_irq_enable(usb->hw.irq);
 }
 
 #endif

@@ -50,6 +50,7 @@ typedef enum {
     HalPeripheral_I2c1,
     HalPeripheral_Ucpd1,
     HalPeripheral_Ucpd2,
+    HalPeripheral_Adc1,
     HalPeripheral_Count,
 } Hal_Peripheral;
 
@@ -238,6 +239,12 @@ void hal_wait_for_interrupt(void);
 bool hal_peripheral_prepare(Hal_PeripheralConfig const *config, Hal_PeripheralInfo *out);
 bool hal_pin_configure(Hal_PinConfig const *config);
 bool hal_ucpd_dead_battery_release(Hal_UcpdDeadBatteryConfig const *config);
+// UCPD1 as a sink: Rd on both CC pins, levels read as 0 open, 1 USB default,
+// 2 1.5 A, 3 3.0 A. No PD messaging and no interrupts.
+bool hal_ucpd1_sink_enable(char const *owner);
+void hal_ucpd1_cc_levels(U8 *cc1, U8 *cc2);
+// One 12-bit conversion of an ADC1 channel, calibrating on first use.
+bool hal_adc_read(U8 channel, U16 *value);
 bool hal_usb_clock_prepare(Hal_UsbClockConfig const *config, Hal_UsbClockInfo *out);
 void SysTick_Handler(void);
 
@@ -271,7 +278,7 @@ void SysTick_Handler(void);
 #define HAL__RCC_IOPENR_ADDR   (HAL__RCC_BASE + 0x34)
 #define HAL__RCC_APBENR1_ADDR  (HAL__RCC_BASE + 0x3C)
 #define HAL__RCC_APBENR2_ADDR  (HAL__RCC_BASE + 0x40)
-#define HAL__RCC_CCIPR_ADDR    (HAL__RCC_BASE + 0x54)
+#define HAL__RCC_CCIPR2_ADDR   (HAL__RCC_BASE + 0x58)
 
 #define HAL__RCC_CR       HAL__REG32(HAL__RCC_CR_ADDR)
 #define HAL__RCC_CFGR     HAL__REG32(HAL__RCC_CFGR_ADDR)
@@ -282,7 +289,7 @@ void SysTick_Handler(void);
 #define HAL__RCC_IOPENR   HAL__REG32(HAL__RCC_IOPENR_ADDR)
 #define HAL__RCC_APBENR1  HAL__REG32(HAL__RCC_APBENR1_ADDR)
 #define HAL__RCC_APBENR2  HAL__REG32(HAL__RCC_APBENR2_ADDR)
-#define HAL__RCC_CCIPR    HAL__REG32(HAL__RCC_CCIPR_ADDR)
+#define HAL__RCC_CCIPR2   HAL__REG32(HAL__RCC_CCIPR2_ADDR)
 
 #define HAL__FLASH_ACR   HAL__REG32(HAL__FLASH_BASE + 0x00)
 
@@ -356,9 +363,10 @@ void SysTick_Handler(void);
 #define HAL__RCC_APBENR1_I2C1EN        (1u << 21)
 #define HAL__RCC_APBENR1_UCPD1EN       (1u << 25)
 #define HAL__RCC_APBENR1_UCPD2EN       (1u << 26)
+#define HAL__RCC_APBENR2_ADCEN         (1u << 20)
 
-#define HAL__RCC_CCIPR_USBSEL_MASK  (3u << 12)
-#define HAL__RCC_CCIPR_USBSEL_HSI48 (0u << 12)
+#define HAL__RCC_CCIPR2_USBSEL_MASK  (3u << 12)
+#define HAL__RCC_CCIPR2_USBSEL_HSI48 (0u << 12)
 
 #define HAL__SYSCFG_CFGR1_UCPD1_STROBE (1u << 9)
 #define HAL__SYSCFG_CFGR1_UCPD2_STROBE (1u << 10)
@@ -434,6 +442,7 @@ static Hal__PeripheralDesc const hal__peripheral_descs[] = {
     HAL__APB1_DESC(HalPeripheral_I2c1,   HAL__APB_BASE + 0x00005400UL, HAL__RCC_APBENR1_I2C1EN, HalIrq_I2c1),
     HAL__APB1_DESC(HalPeripheral_Ucpd1,  HAL__APB_BASE + 0x0000A000UL, HAL__RCC_APBENR1_UCPD1EN, HalIrq_UsbUcpd1_2),
     HAL__APB1_DESC(HalPeripheral_Ucpd2,  HAL__APB_BASE + 0x0000A400UL, HAL__RCC_APBENR1_UCPD2EN, HalIrq_UsbUcpd1_2),
+    HAL__APB2_DESC(HalPeripheral_Adc1,   HAL__APB_BASE + 0x00012400UL, HAL__RCC_APBENR2_ADCEN, HalIrq_None),
 };
 
 static bool hal__valid_peripheral(Hal_Peripheral peripheral) {
@@ -794,6 +803,90 @@ bool hal_ucpd_dead_battery_release(Hal_UcpdDeadBatteryConfig const *config) {
     return true;
 }
 
+#define HAL__UCPD1_REG(off_) HAL__REG32(HAL__APB_BASE + 0x0000A000UL + (off_))
+#define HAL__UCPD_CFG1 0x00u
+#define HAL__UCPD_CR   0x0Cu
+#define HAL__UCPD_SR   0x14u
+#define HAL__UCPD_CFG1_UCPDEN (1u << 31)
+// HSI16 / 2, and ST LL's default half-bit, interframe and transition timings.
+#define HAL__UCPD_CFG1_TIMING ((1u << 17) | (7u << 11) | (16u << 6) | 13u)
+#define HAL__UCPD_CR_SINK_BOTH_CC ((1u << 9) | (3u << 10))  // ANAMODE, CCENABLE
+
+bool hal_ucpd1_sink_enable(char const *owner) {
+    if (!hal_peripheral_prepare(&(Hal_PeripheralConfig){
+            .peripheral = HalPeripheral_Ucpd1,
+            .owner = owner,
+            .flags = HalPeripheralConfig_Default | HalPeripheralConfig_ResetPulse,
+        }, 0)) return false;
+    HAL__UCPD1_REG(HAL__UCPD_CFG1) = HAL__UCPD_CFG1_TIMING;
+    HAL__UCPD1_REG(HAL__UCPD_CFG1) |= HAL__UCPD_CFG1_UCPDEN;
+    HAL__UCPD1_REG(HAL__UCPD_CR) = HAL__UCPD_CR_SINK_BOTH_CC;
+    // Our Rd is on, so the dead-battery one can go.
+    return hal_ucpd_dead_battery_release(&(Hal_UcpdDeadBatteryConfig){
+        .peripheral = HalPeripheral_Ucpd1,
+        .owner = owner,
+        .flags = HalUcpdDeadBattery_Default,
+    });
+}
+
+void hal_ucpd1_cc_levels(U8 *cc1, U8 *cc2) {
+    U32 sr = HAL__UCPD1_REG(HAL__UCPD_SR);
+    *cc1 = (U8)((sr >> 16) & 3u);
+    *cc2 = (U8)((sr >> 18) & 3u);
+}
+
+#define HAL__ADC_REG(off_) HAL__REG32(HAL__APB_BASE + 0x00012400UL + (off_))
+#define HAL__ADC_ISR    0x00u
+#define HAL__ADC_CR     0x08u
+#define HAL__ADC_CFGR2  0x10u
+#define HAL__ADC_SMPR   0x14u
+#define HAL__ADC_CHSELR 0x28u
+#define HAL__ADC_DR     0x40u
+#define HAL__ADC_ISR_ADRDY    (1u << 0)
+#define HAL__ADC_ISR_EOC      (1u << 2)
+#define HAL__ADC_ISR_CCRDY    (1u << 13)
+#define HAL__ADC_CR_ADEN      (1u << 0)
+#define HAL__ADC_CR_ADSTART   (1u << 2)
+#define HAL__ADC_CR_ADVREGEN  (1u << 28)
+#define HAL__ADC_CR_ADCAL     (1u << 31)
+#define HAL__ADC_CFGR2_PCLK_DIV4 (2u << 30)
+
+static bool hal__adc_wait(U32 reg, U32 mask, bool set) {
+    U32 start = hal_now_us();
+    while (((HAL__ADC_REG(reg) & mask) != 0u) != set) {
+        if (hal_time_expired_us(start, 2000u)) return false;
+    }
+    return true;
+}
+
+bool hal_adc_read(U8 channel, U16 *value) {
+    if (!value || channel > 18u) return false;
+    if ((HAL__RCC_APBENR2 & HAL__RCC_APBENR2_ADCEN) == 0u) {
+        if (!hal_peripheral_prepare(&(Hal_PeripheralConfig){
+                .peripheral = HalPeripheral_Adc1,
+                .owner = "hal-adc",
+                .flags = HalPeripheralConfig_Default | HalPeripheralConfig_ResetPulse,
+            }, 0)) return false;
+        HAL__ADC_REG(HAL__ADC_CFGR2) = HAL__ADC_CFGR2_PCLK_DIV4;  // 16 MHz
+        HAL__ADC_REG(HAL__ADC_CR) = HAL__ADC_CR_ADVREGEN;
+        hal_delay_us(20u);
+        HAL__ADC_REG(HAL__ADC_CR) |= HAL__ADC_CR_ADCAL;
+        if (!hal__adc_wait(HAL__ADC_CR, HAL__ADC_CR_ADCAL, false)) return false;
+        HAL__ADC_REG(HAL__ADC_CR) |= HAL__ADC_CR_ADEN;
+        HAL__ADC_REG(HAL__ADC_SMPR) = 7u;  // 160.5 cycles
+    }
+    if (!hal__adc_wait(HAL__ADC_ISR, HAL__ADC_ISR_ADRDY, true)) return false;
+    if (HAL__ADC_REG(HAL__ADC_CHSELR) != 1u << channel) {
+        HAL__ADC_REG(HAL__ADC_ISR) = HAL__ADC_ISR_CCRDY;
+        HAL__ADC_REG(HAL__ADC_CHSELR) = 1u << channel;
+        if (!hal__adc_wait(HAL__ADC_ISR, HAL__ADC_ISR_CCRDY, true)) return false;
+    }
+    HAL__ADC_REG(HAL__ADC_CR) |= HAL__ADC_CR_ADSTART;
+    if (!hal__adc_wait(HAL__ADC_ISR, HAL__ADC_ISR_EOC, true)) return false;
+    *value = (U16)HAL__ADC_REG(HAL__ADC_DR);  // clears EOC
+    return true;
+}
+
 bool hal_usb_clock_prepare(Hal_UsbClockConfig const *config, Hal_UsbClockInfo *out) {
     if (!config) return false;
     if (config->source != HalUsbClock_Hsi48CrsUsbSof) return false;
@@ -816,8 +909,8 @@ bool hal_usb_clock_prepare(Hal_UsbClockConfig const *config, Hal_UsbClockInfo *o
     }
     info_flags |= HalUsbClockInfo_Hsi48Ready;
 
-    HAL__RCC_CCIPR = (HAL__RCC_CCIPR & ~HAL__RCC_CCIPR_USBSEL_MASK) |
-                     HAL__RCC_CCIPR_USBSEL_HSI48;
+    HAL__RCC_CCIPR2 = (HAL__RCC_CCIPR2 & ~HAL__RCC_CCIPR2_USBSEL_MASK) |
+                      HAL__RCC_CCIPR2_USBSEL_HSI48;
 
     if ((config->flags & HalUsbClock_EnableCrs) != 0) {
         if (!hal__peripheral_clock_enable(HalPeripheral_Crs)) return false;

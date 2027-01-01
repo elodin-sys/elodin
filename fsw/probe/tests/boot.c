@@ -9,6 +9,11 @@ static void arch_barrier(void);
 enum {
     FlashAcr = 0x40022000u,
     RccCsr = 0x40021060u,
+    FlashKeyr = 0x40022008u,
+    FlashOptkeyr = 0x4002200Cu,
+    FlashSr = 0x40022010u,
+    FlashCr = 0x40022014u,
+    FlashOptr = 0x40022020u,
     SystemMemory = 0x1FFF0000u,
 };
 
@@ -17,6 +22,12 @@ typedef struct {
     U32 csr;
     U32 acr;
     U32 acr_writes;
+    U32 optr;
+    U32 optr_writes;
+    U32 key;      // last key written
+    U32 cr;       // lock bits
+    U32 programmed;
+    U32 reloads;
     U32 resets;
     U32 jumps;
     U32 jump_stack;
@@ -26,13 +37,16 @@ typedef struct {
 static Model model;
 
 static void model_reset(void) {
-    model = (Model){ .system_memory = { 0x20001000u, 0x1FFF3421u } };
+    model = (Model){ .system_memory = { 0x20001000u, 0x1FFF3421u }, .cr = 3u << 30 };
 }
 
 static U32 model_read(UPtr address) {
     switch ((U32)address) {
     case RccCsr:            return model.csr;
     case FlashAcr:          return model.acr;
+    case FlashSr:           return 0u;
+    case FlashCr:           return model.cr;
+    case FlashOptr:         return model.optr;
     case SystemMemory:      return model.system_memory[0];
     case SystemMemory + 4u: return model.system_memory[1];
     default:
@@ -46,6 +60,30 @@ static void model_write(UPtr address, U32 value) {
         model.acr = value;
         model.acr_writes++;
         return;
+    }
+    switch ((U32)address) {
+    case FlashSr: return;
+    case FlashKeyr:
+        CHECK((model.cr & (1u << 31)) != 0u);  // hardware faults here
+        if (model.key == 0x45670123u && value == 0xCDEF89ABu) model.cr &= ~(1u << 31);
+        model.key = value;
+        return;
+    case FlashOptkeyr:
+        CHECK(model.cr == 1u << 30);
+        if (model.key == 0x08192A3Bu && value == 0x4C5D6E7Fu) model.cr = 0u;
+        model.key = value;
+        return;
+    case FlashOptr:
+        CHECK(model.cr == 0u);
+        model.optr = value;
+        model.optr_writes++;
+        return;
+    case FlashCr:
+        if (value == (1u << 17)) model.programmed = model.optr_writes;
+        else if (value == (1u << 27)) model.reloads += model.programmed;
+        else CHECK(false);
+        return;
+    default: break;
     }
     CHECK((U32)address == RccCsr);
     if (value & (1u << 23)) model.csr &= 0x007FFFFFu; // RMVF
@@ -166,12 +204,39 @@ static void test_flash_marked_programmed(void) {
     CHECK(model.acr_writes == 1u);
 }
 
+static void test_option_bytes(void) {
+    // ST's factory value: nBOOT_SEL = 1, NRST_MODE = bidirectional.
+    model_reset();
+    model.optr = 0xFFFFFEAAu;
+    CHECK(boot_option_bytes_provision());
+    CHECK(model.optr == 0xF6FFFEAAu);
+    CHECK(model.reloads == 1u);
+
+    // Already provisioned: nothing is written.
+    CHECK(!boot_option_bytes_provision());
+    CHECK(model.optr_writes == 1u && model.reloads == 1u);
+
+    // Left unlocked by the ROM: no keys, same result.
+    model_reset();
+    model.optr = 0xFFFFFEAAu;
+    model.cr = 0u;
+    CHECK(boot_option_bytes_provision());
+    CHECK(model.optr == 0xF6FFFEAAu && model.reloads == 1u);
+
+    // Never touch a part with readout protection.
+    model_reset();
+    model.optr = 0xFFFFFEBBu;
+    CHECK(!boot_option_bytes_provision());
+    CHECK(model.optr_writes == 0u && model.cr == 3u << 30);
+}
+
 int main(void) {
+    test_option_bytes();
     test_flash_marked_programmed();
     test_request_survives_reset_and_jumps_once();
     test_uninitialized_ram_does_not_divert();
     test_implausible_vector_is_refused();
     test_crash_accounting();
-    puts("PASS boot: bootloader handover, reset accounting, flash empty flag");
+    puts("PASS boot: bootloader handover, reset accounting, flash empty flag, option bytes");
     return 0;
 }

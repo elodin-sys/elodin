@@ -276,10 +276,11 @@
 - **video-streamer** — Re-encodes a video file to H.264 (`--encoder`, default `libopenh264`) and streams it into Elodin-DB.
 - **rtsp-streamer** — Pulls an RTSP H.264 camera and writes Annex-B frames into Elodin-DB.
 - **tegrastats-bridge** — 1 Hz Orin CPU, GPU, and thermal telemetry into Elodin-DB.
-- **Rev 6 FC probe** — Bare-metal STM32G0 debug probe (`fsw/probe`): CMSIS-DAP v2 SWD to the H747 plus CDC UART3/UART6 consoles; `blinky` first-light image; DFU or SWD flash.
-- **Rev 6 H747 self-test** — `fsw/selftest` checks MCU, clocks, sensors, F-RAM, power, CAN, and connectors; `--stacked` safe mode skips CAN/connector/microSD/carrier-translator drives; UART3 console at 115200.
+- **Rev 7 FC probe** — Bare-metal STM32G0 debug probe (`fsw/probe`): CMSIS-DAP v2 SWD to the H747 plus CDC UART3/UART6 consoles, lossless at 921600 baud; `DAP_Vendor2` board checks (VBUS, Type-C, hub, option bytes); `blinky` first-light image; DFU or SWD flash.
+- **Rev 7 H747 self-test** — `fsw/selftest` checks MCU, clocks, sensors, F-RAM, power, CAN, and connectors, and the optional IMX-6 over SPI2 and UART5 (`check.py --imx6 yes|no|auto`); `--stacked` safe mode skips CAN/connector/microSD/carrier-translator drives; UART3 console at 115200.
 - **ExpressLRS 4.1** — `fsw/elrs/build.sh` / `flash.sh` flash ExpressLRS 4.1.0 onto the onboard ESP32-C3 through the probe UART6 passthrough.
-- **Stacked bring-up** — `fsw/bringup-stacked.sh` keeps Ethernet-gadget and FC/debug USB-C attached through G0 DFU, stack-safe H747 test, ELRS, and post-flash verification; then standard `aleph/deploy.sh`.
+- **ExpressLRS link test** — `fsw/elrs/link_test.py` binds the onboard receiver to a USB bench Nomad (`fsw/elrs/nomad.sh`) and checks stick data, link quality and RSSI over the air.
+- **One-shot bring-up** — `fsw/bringup-stacked.sh --imx6 yes|no [--nomad PORT]` takes a blank or flashed board, alone or stacked, through G0 DFU, probe checks, the stack-safe H747 test, ELRS and an optional radio link test, and ends in `BRINGUP_HEALTH=pass|fail`. `fsw/BRINGUP.md` has the full bench procedure.
 
 ## 19. Example Simulations & Reference Use Cases
 
