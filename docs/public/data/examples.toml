@@ -198,3 +198,9 @@ description = "Plain Python client streaming a synthetic Crazyflie figure-8 with
 video = "assets/examples/db-client.av1.mp4"
 poster = "assets/examples/db-client.webp"
 url = "https://github.com/elodin-sys/elodin/blob/main/examples/db-client/README.md"
+
+[[examples]]
+title = "New Horizons at Pluto"
+description = "Replay eight LORRI exposures in Elodin, then test autonomous pointing and navigation corrections against the archived scan."
+image = "https://raw.githubusercontent.com/elodin-sys/new-horizons/pluto-gallery/media/pluto-approach.png"
+url = "https://github.com/elodin-sys/new-horizons/blob/pluto-gallery/README.md"
