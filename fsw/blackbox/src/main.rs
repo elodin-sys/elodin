@@ -12,17 +12,20 @@ fn main() {
     input_file.read_to_end(&mut input).unwrap();
     let mut input = input.as_slice();
 
-    println!("baro,baro_temp,vin,vbat,aux_current,rtc_vbat,cpu_temp");
+    println!("baro,baro_temp,vin,vbat,aux_current,rtc_vbat,cpu_temp,soc_temp,soc_cpu,soc_gpu");
     while let Ok((record, remaining)) = Record::read_from_prefix(input) {
         println!(
-            "{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{}",
             record.baro,
             record.baro_temp,
             record.vin,
             record.vbat,
             record.aux_current,
             record.rtc_vbat,
-            record.cpu_temp
+            record.cpu_temp,
+            record.soc.temp,
+            record.soc.cpu_usage,
+            record.soc.gpu_usage
         );
         input = remaining;
     }

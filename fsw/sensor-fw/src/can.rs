@@ -134,19 +134,19 @@ pub fn setup_can(
 ) -> fdcan::FdCan<Can<pac::FDCAN1>, fdcan::NormalOperationMode> {
     let mut can = Can::fdcan1(rb, rcc);
 
-    // HSE is 16MHz
-    // Total bit time = 1 + seg1 + seg2 = 16 time quanta
-    // Sample point at (1 + seg1) / (1 + seg1 + seg2) = 14/16 = 87.5%
+    // HSE is 24 MHz, so 1 Mbit/s is 24 time quanta
+    // Total bit time = 1 + seg1 + seg2 = 24 time quanta
+    // Sample point at (1 + seg1) / (1 + seg1 + seg2) = 21/24 = 87.5%
     let nominal_bit_timing = fdcan::config::NominalBitTiming {
         prescaler: 1.try_into().unwrap(),
-        seg1: 13.try_into().unwrap(),
-        seg2: 2.try_into().unwrap(),
+        seg1: 20.try_into().unwrap(),
+        seg2: 3.try_into().unwrap(),
         sync_jump_width: 1.try_into().unwrap(),
     };
     let data_bit_timing = fdcan::config::DataBitTiming {
         prescaler: 1.try_into().unwrap(),
-        seg1: 13.try_into().unwrap(),
-        seg2: 2.try_into().unwrap(),
+        seg1: 20.try_into().unwrap(),
+        seg2: 3.try_into().unwrap(),
         sync_jump_width: 1.try_into().unwrap(),
         transceiver_delay_compensation: true,
     };

@@ -44,12 +44,50 @@ sudo systemctl restart nix-daemon.service
 
 </details>
 
+## Ports
+
+Blue is the Orin carrier (EL0001 v4), orange the flight controller below it (EL0002 rev 7). Shaded labels are the ones setup and bring-up need.
+
+![Aleph ports, front and right side](../docs/public/static/assets/aleph-ports-front.jpg)
+
+![Aleph ports, back and left side](../docs/public/static/assets/aleph-ports-rear.jpg)
+
+The pinouts are in the [setup guide](https://docs.elodin.systems/home/aleph/setup#connector-pinouts).
+
+There are four USB-C ports. Two of them sit right above each other at the front: USB-C3 on the carrier, and the flight controller's own. USB-C0 takes USB devices, up to USB 3 speed. A device that is already plugged in when the Orin boots runs at USB 2 speed, until you plug it in again. USB-C0 has no DisplayPort: the lanes are routed, but its USB power controller (TPS25751, U25) cannot negotiate DisplayPort.
+
+### USB-C3: serial console
+
+USB-C3 shows the Orin from the first boot loader to the login prompt, at 115200 baud. **Connect it to a USB-A port, or through a USB-A adapter.** On a computer's USB-C port the console does not appear: the carrier's USB power controller (TPS25751, U27) is configured to take the USB host role, and the console chip behind it can only be a device.
+
+<details>
+
+<summary>Use it on a USB-C port, and how to fix it for good</summary>
+
+Until the next power-off, run this on the Orin:
+
+```bash
+i2ctransfer -f -y 1 w6@0x21 0x29 0x04 0x72 0x30 0x81 0x00   # prefer the device role
+i2ctransfer -f -y 1 w6@0x21 0x08 0x04 0x53 0x57 0x55 0x46   # swap now
+```
+
+The lasting fix is a new configuration in U27's EEPROM (U28). Nobody has done this on an Aleph yet, so try it on one stack first:
+
+1. In [TI's configuration tool](https://dev.ti.com/gallery/view/USBPD/USBCPD_Application_Customization_Tool/), choose TPS25751 and answer: source and sink (DRP) without battery charger, 15 W source, 100 W sink, prefers to sink power, USB 2, **preferred data role Device**, no BC1.2, no liquid detection, TI's vendor and product ID. Export the full flash binary.
+2. On the Orin, connect the EEPROM to the I2C bus with `i2ctransfer -f -y 1 w1@0x71 0x01`. It answers at address 0x50, with two address bytes and 128-byte pages. Save its 64 KB first.
+3. Compare the two. Apart from TI's firmware, only the data role should differ. The role is register 0x29: `72 c0 81 00` now, `72 30 81 00` afterwards.
+4. Write the binary, read it back and compare. Disconnect the EEPROM with `i2ctransfer -f -y 1 w1@0x71 0x00`, then power-cycle the stack.
+
+USB-C0 has the same configuration on mux channel 1 (`0x02`). Leave it alone: that port is meant to be a host.
+
+</details>
+
 ## Initial Setup
 
 When you receive Aleph, it comes with NixOS pre-installed. On first login you will be prompted to connect the device to WiFi and create a new user account.
 
 ### Connect Aleph to WiFi
-First connect to Aleph with right-most USB-C port. This port has an Ethernet gadget enabled that will allow you to SSH into Aleph.
+First connect to [USB-C1](#ports), on the right edge of the carrier. This port has an Ethernet gadget enabled that will allow you to SSH into Aleph.
 
 Run `ssh root@fde1:2240:a1ef::1`. The default password is `root`. Once logged in you will be guided through the setup. If the setup does not start, you can manually start it by running `aleph-setup`.
 
@@ -58,6 +96,8 @@ Run `ssh root@fde1:2240:a1ef::1`. The default password is `root`. Once logged in
    ssh root@fde1:2240:a1ef::1
    ```
    This IPv6 address is configured in the [modules/usb-eth.nix](modules/usb-eth.nix) file.
+
+   To log in without a password from now on, copy your key over first: `ssh-copy-id root@fde1:2240:a1ef::1`. Every Aleph has the same address here, so SSH refuses to connect to a second one (`REMOTE HOST IDENTIFICATION HAS CHANGED`). Forget the first with `ssh-keygen -R fde1:2240:a1ef::1`.
 
 2. **Connect to WiFi**: Use [`iwctl`](https://wiki.archlinux.org/title/Iwd#Connect_to_a_network) to connect to your wireless network. The following command will prompt you for your WiFi password:
    ```bash
@@ -74,7 +114,7 @@ Once connected to WiFi, you can SSH directly to Aleph over your wireless network
 
 This is the recommended development workflow for iterating on the NixOS configuration. It's significantly faster than the fresh install method (described below) and easier to revert in case of mistakes.
 
-1. Ensure you can SSH into Aleph over WiFi (recommended) or via the USB-C port with the Ethernet gadget enabled (right-most USB-C port).
+1. Ensure you can SSH into Aleph over WiFi (recommended) or via [USB-C1](#ports), which has the Ethernet gadget.
 
 2. Modify the NixOS configuration in `flake.nix`, `kernel/`, or `modules/`.
 
@@ -89,8 +129,9 @@ This is the recommended development workflow for iterating on the NixOS configur
    # The deploy script also accepts ssh options via the NIX_SSHOPTS environment variable
    NIX_SSHOPTS="-i $HOME/.ssh/key_file -o StrictHostKeyChecking=no" ./deploy.sh root@aleph-99a2.local
    # Flash a custom configuration with the --config option (defaults to `sensor-fw` STM firmware):
-   ./deploy.sh root@aleph-99a2.local -c "base"        # base config; no STM firmware
-   ./deploy.sh root@aleph-99a2.local -c "c-blinky"    # base + c-blinky STM FW
+   # Options go before the target.
+   ./deploy.sh -c base root@aleph-99a2.local        # base config; no STM firmware
+   ./deploy.sh -c c-blinky root@aleph-99a2.local    # base + c-blinky STM FW
 
    # Show all available options
    ./deploy.sh --help
@@ -111,15 +152,22 @@ The deploy script will:
 - Create a new bootloader entry
 
 The default system configuration for Aleph flashes `sensor-fw` STM32 firmware and ensures 
-`serial-bridge` starts afterward so expansion-board sensor data can be streamed into Elodin-DB.
-To switch to a more "blink sketch", set `aleph.stm.firmware = "c-blinky"` in your configuration.
+`serial-bridge` starts afterward so the flight controller's sensor data can be streamed into Elodin-DB.
+To switch to a "blink sketch", set `aleph.stm.firmware = "c-blinky"` in your configuration.
 All STM configurations start a `[firmware-name]-flash` one-shot service.
-The service flashes the packaged STM32 firmware from the deployed closure by driving `BOOT0` on 
-carrier GPIO9, pulsing `NRST` on carrier GPIO11, and running `stm32flash` against `/dev/ttyTHS1` 
-before `serial-bridge` starts.
-Once the STM32 boots back into the application, `serial-bridge` forwards the MCU log lines into 
-Elodin-DB on the `aleph.stm32.log` message stream. The older custom expansion board reference 
-used an I2C expander for reset; the open-source board uses the direct GPIO11 reset path instead.
+The service runs `flash-mcu`, which resets the STM32 into its ROM bootloader with `BOOT0` and `NRST`
+(carrier GPIO9 and GPIO11), and writes and verifies the firmware over `/dev/ttyTHS1` in a few seconds.
+It works whatever the STM32 is running.
+
+`sensor-fw` then sends its data over the USB link between the STM32 and the Orin, and `serial-bridge`
+writes it into Elodin-DB. STM32 log lines appear on the `aleph.stm32.log` message stream. Connect the
+Editor to `[fde1:2240:a1ef::1]:2240` to see attitude, sensors and power.
+
+To check that a whole stack is healthy, let it lie still and run:
+
+```bash
+aleph-status --check
+```
 
 Useful verification commands on Aleph:
 
@@ -128,11 +176,9 @@ journalctl -u c-blinky-flash -n 50 --no-pager
 journalctl -u serial-bridge -n 50 --no-pager
 ```
 
-In the Editor, add a `log_stream "aleph.stm32.log" name="STM32 c-blinky"` pane to watch the bridged MCU logs live.
-
 To revert to the previous configuration, reboot and select the previous bootloader entry from the boot menu.
 
-NOTE: The bootloader can only be accessed via the serial console. So, you'll need to switch the USB-C cable to the debugger port (left-most USB-C port).
+NOTE: The bootloader can only be accessed via the serial console. So, you'll need to connect [USB-C3](#usb-c3-serial-console).
 
 ## Fresh Install / Recovery (initrd flash over USB-C)
 
@@ -140,19 +186,20 @@ This is the recommended way to bring up a bare Aleph or recover an unbootable un
 
 **Host requirements:** x86_64 Linux, Nix with flakes, access to a native aarch64-linux builder, and a good USB-C cable to the recovery port.
 
-1. Put Aleph into Force Recovery mode:
+1. Connect the carrier's [USB-C1](#ports) (J10, on the right edge) to the host. It is the recovery port, and later the SSH port. Attaching a serial console on USB-C3 (J8, 115200) is strongly recommended. It is the only place device-side flash errors are reported:
+   ```bash
+   screen -L -Logfile /tmp/aleph-serial.log /dev/ttyACM0 115200
+   ```
+   Use a USB-A port or adapter on the host. On a USB-C port the console [does not appear](#usb-c3-serial-console).
+
+2. Put Aleph into Force Recovery mode:
    - Power off the module.
-   - Hold the recovery button while powering on (or use the recovery jumper).
+   - Hold the recovery button (SW2, on the left edge) while powering on through the flight controller's battery input: a 4S pack, or 12-16.8 V. The Orin does not start from a 5 V USB-C source.
    - Confirm the device appears as NVIDIA APX:
      ```bash
      lsusb | grep -i nvidia
      # expected: 0955:7xxx NVIDIA Corp. APX
      ```
-
-2. Connect the recovery USB-C port to the host (same port used for `flash-uefi`). Attaching a serial console on the debug port (leftmost USB-C, 115200) is strongly recommended — it is the only place device-side flash errors are reported:
-   ```bash
-   screen -L -Logfile /tmp/aleph-serial.log /dev/ttyUSB0 115200
-   ```
 
 3. From `aleph/`, build then flash as root (prefer a direct USB port; docks often break RCM uploads):
    ```bash
@@ -161,9 +208,9 @@ This is the recommended way to bring up a bare Aleph or recover an unbootable un
    ```
    Each run also self-logs to `/tmp/flash-initrd-<timestamp>.log`.
 
-4. Wait for the script to report success. The device RCM-boots a small flashing initrd (~10 s upload), writes QSPI firmware, then fetches the ESP/root images from the host over the USB ethernet gadget (`192.168.7.0/24`, ~1–2 min) and writes them to NVMe before rebooting into NixOS.
+4. Wait for the script to report success. The device RCM-boots a small flashing initrd (~10 s upload), writes QSPI firmware, then fetches the ESP/root images from the host over the USB ethernet gadget (`192.168.7.0/24`, 9.5 GB compressed, so allow several minutes) and writes them to NVMe before rebooting into NixOS. The image is the default system with all flight software; its first boot also flashes `sensor-fw` onto the STM32.
 
-5. After reboot, SSH in and continue with [Initial Setup](#initial-setup):
+5. After reboot, SSH in and continue with [Initial Setup](#initial-setup). New stacks go to the [bring-up](../fsw/BRINGUP.md) instead:
    ```bash
    ssh root@fde1:2240:a1ef::1   # password: root
    ```
@@ -197,12 +244,12 @@ This method installs a minimal base NixOS image on Aleph, returning the device t
     - Safely umount and remove the USB drive.
 
 3. Boot Aleph from the USB drive.
-    - Insert the USB drive into the middle USB-C port on Aleph.
-    - Power Aleph using the debug USB-C port (leftmost port) or using the DC power connector.
+    - Insert the USB drive into [USB-C0](#ports) on Aleph.
+    - Power Aleph through the battery input.
     - The UEFI firmware should automatically boot from USB. If not, access the boot menu by connecting via serial console and pressing ESC during boot.
 
 4. Connect to Aleph and run the installer.
-    - Connect to Aleph using the rightmost USB-C port (Ethernet gadget).
+    - Connect to Aleph using [USB-C1](#ports) (Ethernet gadget).
     - SSH into Aleph (password: `root`).
       ```bash
       ssh root@fde1:2240:a1ef::1
@@ -222,7 +269,7 @@ After rebooting, you can re-establish SSH connectivity and proceed with the init
 
 ## Manual WiFi Setup
 
-1. **Establish Connection**: Connect to Aleph via the right-most USB-C port (which has the Ethernet gadget enabled). This sets up a local network connection between your computer and Aleph over USB.
+1. **Establish Connection**: Connect to Aleph via [USB-C1](#ports), which has the Ethernet gadget. This sets up a local network connection between your computer and Aleph over USB.
 
 2. **SSH to Aleph**: Log in to Aleph using SSH. The default root password is `root`.
    ```bash

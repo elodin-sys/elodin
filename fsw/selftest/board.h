@@ -1,4 +1,4 @@
-// board.h — Aleph Flight Controller (rev 6) STM32H747 pin map used by the self-test.
+// board.h — Aleph Flight Controller (rev 7) STM32H747 pin map used by the self-test.
 // Source: modules/MCU/MCU.zen, modules/Sensors/Sensors.zen, spec.md.
 // Alternate functions: ST STM32_open_pin_data, GPIO-STM32H747_gpio_v1_0.
 #ifndef BOARD_H
@@ -34,6 +34,8 @@ static const SpiBus SPI_FRAM = { { GPIOE, 2 }, { GPIOE, 6 }, { GPIOE, 5 }, { GPI
 static const SpiBus SPI_IMU = { { GPIOK, 0 }, { GPIOJ, 10 }, { GPIOJ, 11 }, { GPIOK, 1 } };
 // SPI2 to the IMX-6 (U26), bit-banged in mode 3 by the INS test.
 static const SpiBus SPI_INS = { { GPIOB, 10 }, { GPIOC, 3 }, { GPIOC, 2 }, { GPIOH, 3 } };
+// microSD in SPI mode: CLK, CMD = DI, D0 = DO, D3 = CS.
+static const SpiBus SPI_SD = { { GPIOC, 12 }, { GPIOD, 2 }, { GPIOC, 8 }, { GPIOC, 11 } };
 
 // Switched rails (high = on, pulled up on the board) and other control lines.
 static const Pin SENS1_EN = { GPIOA, 4 };     // IMX-6 and I2C2/I2C3 sensors
@@ -45,6 +47,11 @@ static const Pin IMU_INT = { GPIOG, 7 };      // SPI5 BMI270 INT1
 static const Pin INS_DRDY = { GPIOA, 6 };     // IMX-6 G9: SPI strap at boot, then data ready
 static const Pin INS_CS = { GPIOH, 3 };       // IMX-6 SPI2 CS, 10 kOhm pull-up
 
+// UART5 to the IMX-6's UART0 (AF14). Float or hold low while P3V3_SENS1 is off.
+static const Pin INS_UART_TX = { GPIOB, 13 };
+static const Pin INS_UART_RX = { GPIOB, 12 };
+#define INS_UART_AF 14u
+
 // USART6 to the debug probe's second console (AF7, ST open pin data).
 static const Pin UART6_TX = { GPIOC, 6 };
 static const Pin UART6_RX = { GPIOC, 7 };
@@ -52,10 +59,15 @@ static const Pin UART6_RX = { GPIOC, 7 };
 
 // CAN transceivers (TJA1051, S tied low, VCC = P5V): TXD has an internal
 // pull-up, RXD is a push-pull output.
-static const Pin CAN1_TX = { GPIOH, 13 };  // U13, J10
+static const Pin CAN1_TX = { GPIOH, 13 };  // U12, J2 (shared with the carrier's U11)
 static const Pin CAN1_RX = { GPIOH, 14 };
-static const Pin CAN2_TX = { GPIOB, 6 };   // U12, J2 (shared with the carrier's U11)
+static const Pin CAN2_TX = { GPIOB, 6 };   // U13, J10
 static const Pin CAN2_RX = { GPIOB, 5 };
+
+// UART1 TX to the Orin. Floating, it floods the Orin's UART with break characters
+// until its watchdog bites, so every firmware has to drive it.
+static const Pin ORIN_TX = { GPIOA, 9 };
+static const Pin ORIN_RX = { GPIOA, 10 };  // idles high when an Orin is up, low without a carrier
 
 // Carrier SPI1/UART1 lines that a TXU0204 (U8, U10) drives toward the STM32.
 static const Pin CARRIER_IN[] = { { GPIOG, 11 }, { GPIOD, 7 }, { GPIOA, 10 }, { GPIOG, 10 } };
@@ -95,6 +107,7 @@ static const ExtPin EXT_PINS[] = {
 #define ADC_CH_VBAT 0u   // PA0_C = ADC12_INP0, 147k/10k from VBAT_IN
 #define ADC_CH_VIN 0u    // PC2_C = ADC3_INP0, 147k/10k from VIN
 #define ADC_CH_IMON 1u   // PC3_C = ADC3_INP1, TPS25210 IMON, 0.200 V/A
+#define ADC_CH_INS_CS 14u  // PH3 = ADC3_INP14, 10 kOhm pull-up to P3V3_SENS1
 #define ADC_CH_VREFINT 19u  // ADC3 internal (ADC_VER_V5_X)
 #define ADC_CH_VBAT_INT 17u // ADC3 internal: RTC backup cell (BT1) through a 1/4 ladder
 #define ADC_CH_TEMP 18u     // ADC3 internal temperature sensor

@@ -24,6 +24,7 @@
 
 - `.cursor/commands/optimize-glb.md` — Cursor command workflow: inspect a GLB, run `scripts/optimize-glb.sh`, verify Bevy-safe output, visually QA.
 - `.cursor/skills/bevy/SKILL.md` — Bevy ECS performance patterns for editor code: `Local<T>`, query filters, `run_if`, Events vs Messages, `bevy_defer`.
+- `.cursor/skills/aleph-stack-bringup/SKILL.md` — One-command bring-up and verification of Aleph stacks, failures and batches.
 - `.cursor/skills/elodin-aleph/SKILL.md` — Aleph Jetson Orin workflows: `deploy.sh`, SD image, FSW service modules, STM32 flash/reset, on-vehicle elodin-db, SITL/HITL.
 - `.cursor/skills/elodin-cranelift/SKILL.md` — Cranelift-MLIR JIT backend development: `ELODIN_BACKEND`, adding ops, checkpoint tests, regression baselines, debug env vars.
 - `.cursor/skills/elodin-db/SKILL.md` — Elodin-DB usage: run/lua/merge/trim/follow, Impeller clients (C/C++/Rust/Python), replication, editor connection.
@@ -50,17 +51,15 @@
 - `docs/public/README.md` — Public docs site stack (Zola, Tera, AdiDoks theme) and local `zola serve` development workflow.
 - `docs/public/DEPLOYMENT.md` — Docs deployment: GitHub Pages auto-deploy, PR preview URLs, manual workflow dispatch, content/asset editing guide.
 - `docs/public/content/_index.md` — Docs site root redirect to `/home` with top-level menu entries.
-- `docs/public/content/ES01/_index.md` — Redirect to the ES01 Aleph flight-computer hardware datasheet PDF.
 - `docs/public/content/home/_index.md` — Home section overview redirecting to the Quick Start tutorial.
 - `docs/public/content/home/quickstart.md` — Install Elodin CLI/SDK, run the three-body example, Windows/WSL networking, ball plot analysis.
 - `docs/public/content/home/3-body.md` — Tutorial: stable three-body orbits with gravity edges, `six_dof`, gizmos, Broucke configurations.
 - `docs/public/content/home/bouncing-ball.md` — Tutorial: bouncing ball with gravity, `jax.lax.cond` bounce, wind drag, system pipelining, multi-file layout.
 - `docs/public/content/home/apollo-lander.md` — Tutorial: Apollo 11 SITL Monte Carlo campaign with `post_step` bridge, hooks, scoring, calibration.
 - `docs/public/content/home/aleph/_index.md` — Aleph docs section redirect to the setup guide.
-- `docs/public/content/home/aleph/setup.md` — Aleph unboxing: power, serial/SSH access, sensor curl streams, Editor connection.
-- `docs/public/content/home/aleph/reset.md` — Factory reset: carrier board via NixOS SD image; expansion-board RP2040 debugprobe flashing.
-- `docs/public/content/home/aleph/betaflight.md` — Flash patched Betaflight firmware with probe-rs, configure via app.betaflight.com; reference quad BOM.
-- `docs/public/content/home/aleph/fc_board_flash.md` — Flash STM32 expansion firmware three ways: probe-rs, `deploy.sh` service, or onboard `flash-mcu`.
+- `docs/public/content/home/aleph/setup.md` — Aleph setup: assembly, port pictures and pinouts, power, SSH/serial access, health check, Editor connection, bring-up script, code and agent skills.
+- `docs/public/content/home/aleph/reset.md` — Factory reset: carrier board via NixOS SD image; flight controller debug probe recovery.
+- `docs/public/content/home/aleph/fc_board_flash.md` — Flash the flight controller three ways: probe-rs, `deploy.sh` service, or onboard `flash-mcu`.
 - `docs/public/content/home/db/_index.md` — Elodin DB docs section redirect to overview.
 - `docs/public/content/home/db/overview.md` — Elodin DB quick start: Lua REPL, SQL, replay, follow, export, trim, merge, offline tools.
 - `docs/public/content/home/db/architecture.md` — DB internals: ECS/tensor data model, VTables, postcard messages, nanosecond timestamps, on-disk layout.

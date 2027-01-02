@@ -25,6 +25,12 @@ U32 boot_fault_pc(void);
 U32 boot_fault_lr(void);
 void boot_mark_flash_programmed(void);
 
+// Option bytes the rev 7 board wants: nBOOT_SEL = 0, so holding PA14-BOOT0 high
+// at power-up enters the ROM, and NRST_MODE = GPIO. Everything else is kept.
+U32 boot_option_bytes(void);
+U32 boot_option_bytes_wanted(U32 optr);
+bool boot_option_bytes_provision(void);  // reloads, so resets, when it returns true
+
 #ifndef BOOT__READ32
 #define BOOT__READ32(addr_) (*(volatile U32 *)(addr_))
 #endif
@@ -73,6 +79,23 @@ void boot_mark_flash_programmed(void);
 // a blank part's first programming every other reset would still enter the ROM.
 #define BOOT__FLASH_ACR_ADDR 0x40022000UL
 #define BOOT__ACR_EMPTY      (1u << 16)
+
+#define BOOT__FLASH_KEYR_ADDR    0x40022008UL
+#define BOOT__FLASH_OPTKEYR_ADDR 0x4002200CUL
+#define BOOT__FLASH_SR_ADDR      0x40022010UL
+#define BOOT__FLASH_CR_ADDR      0x40022014UL
+#define BOOT__FLASH_OPTR_ADDR    0x40022020UL
+#define BOOT__SR_BUSY            (7u << 16)  // BSY1, BSY2, CFGBSY
+#define BOOT__SR_ERRORS          0xC3FAu
+#define BOOT__CR_OPTSTRT         (1u << 17)
+#define BOOT__CR_OBL_LAUNCH      (1u << 27)
+#define BOOT__CR_OPTLOCK         (1u << 30)
+#define BOOT__CR_LOCK            (1u << 31)
+#define BOOT__OPTR_RDP_MASK      0xFFu
+#define BOOT__OPTR_RDP_LEVEL0    0xAAu
+#define BOOT__OPTR_NBOOT_SEL     (1u << 24)
+#define BOOT__OPTR_NRST_MODE     (3u << 27)
+#define BOOT__OPTR_NRST_GPIO     (2u << 27)
 
 // Volatile: only observed after a reset, so not a dead store.
 static volatile U32 boot__request BOOT__NOINIT;
@@ -135,6 +158,44 @@ U32 boot_fault_lr(void) {
 void boot_mark_flash_programmed(void) {
     U32 acr = BOOT__READ32(BOOT__FLASH_ACR_ADDR);
     if ((acr & BOOT__ACR_EMPTY) != 0u) BOOT__WRITE32(BOOT__FLASH_ACR_ADDR, acr & ~BOOT__ACR_EMPTY);
+}
+
+U32 boot_option_bytes(void) {
+    return BOOT__READ32(BOOT__FLASH_OPTR_ADDR);
+}
+
+U32 boot_option_bytes_wanted(U32 optr) {
+    return (optr & ~(BOOT__OPTR_NBOOT_SEL | BOOT__OPTR_NRST_MODE)) | BOOT__OPTR_NRST_GPIO;
+}
+
+static void boot__flash_idle(void) {
+    while ((BOOT__READ32(BOOT__FLASH_SR_ADDR) & BOOT__SR_BUSY) != 0u) {
+    }
+}
+
+// Call with interrupts masked. Refuses a part that is not at RDP level 0.
+bool boot_option_bytes_provision(void) {
+    U32 optr = boot_option_bytes();
+    if ((optr & BOOT__OPTR_RDP_MASK) != BOOT__OPTR_RDP_LEVEL0) return false;
+    if (optr == boot_option_bytes_wanted(optr)) return false;
+
+    boot__flash_idle();
+    BOOT__WRITE32(BOOT__FLASH_SR_ADDR, BOOT__SR_ERRORS);
+    // The ROM leaves DFU without a reset and with flash unlocked; a key written
+    // to an unlocked register faults.
+    if ((BOOT__READ32(BOOT__FLASH_CR_ADDR) & BOOT__CR_LOCK) != 0u) {
+        BOOT__WRITE32(BOOT__FLASH_KEYR_ADDR, 0x45670123u);
+        BOOT__WRITE32(BOOT__FLASH_KEYR_ADDR, 0xCDEF89ABu);
+    }
+    if ((BOOT__READ32(BOOT__FLASH_CR_ADDR) & BOOT__CR_OPTLOCK) != 0u) {
+        BOOT__WRITE32(BOOT__FLASH_OPTKEYR_ADDR, 0x08192A3Bu);
+        BOOT__WRITE32(BOOT__FLASH_OPTKEYR_ADDR, 0x4C5D6E7Fu);
+    }
+    BOOT__WRITE32(BOOT__FLASH_OPTR_ADDR, boot_option_bytes_wanted(optr));
+    BOOT__WRITE32(BOOT__FLASH_CR_ADDR, BOOT__CR_OPTSTRT);
+    boot__flash_idle();
+    BOOT__WRITE32(BOOT__FLASH_CR_ADDR, BOOT__CR_OBL_LAUNCH);
+    return true;
 }
 
 void boot_bootloader_jump_if_pending(void) {

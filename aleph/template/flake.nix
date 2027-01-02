@@ -36,7 +36,7 @@
         # elodin-db and integrations
         elodin # elodin simulation CLI and packaged examples
         elodin-db # brings in elodin-db as a default service
-        aleph-serial-bridge # pushes sensor data into elodin-db from the default expansion board firmware
+        aleph-serial-bridge # pushes sensor data into elodin-db from the default flight controller firmware
         tegrastats-bridge # pushes telemetry form the Orin SoC into elodin-db (i.e cpu usage, temps, etc)
 
         # default tooling
@@ -47,7 +47,7 @@
 
         # STM firmware selector (defaults to sensor-fw)
         stm # set aleph.stm.firmware = "c-blinky" below for bring-up firmware
-        mekf # a basic attitude mekf that runs on the sensor data from the expansion board
+        mekf # a basic attitude mekf that runs on the sensor data from the flight controller
         msp-osd # MSP DisplayPort OSD for FPV goggles, displays attitude from MEKF
 
         # udp component broadcast (for sharing component data between flight computers)
@@ -101,7 +101,7 @@
       #   services.elodin.examples = false;
       #   services.elodin-db.assetsDir = "/var/lib/my-sim/assets";
 
-      # GPS module (optional, connected on J7)
+      # GPS module (optional, connected on J4)
       # Uncomment ONE line to enable GPS-disciplined timestamping:
       # services.sensor-fw.gps.model = "m10q";   # SAM-M10Q (9600 baud)
       # services.sensor-fw.gps.model = "m9n";    # NEO-M9N / M9N-5883 (38400 baud)

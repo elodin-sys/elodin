@@ -49,6 +49,9 @@ in
       # Submodule contents differ between a checkout and a `git+file?rev=` export.
       if under "/examples/betaflight-sitl/betaflight"
       then false
+      # No crate reads these. Their edits would rebuild everything.
+      else if lib.any under ["/fsw/BRINGUP.md" "/fsw/c-blinky" "/fsw/elrs" "/fsw/probe" "/fsw/selftest" "/fsw/usb_c3.py"]
+      then false
       # `elodin terrain prepare` embeds this basemap at compile time. Keep only
       # that root asset; unrelated simulation assets must not enter the source.
       else if under "/assets"

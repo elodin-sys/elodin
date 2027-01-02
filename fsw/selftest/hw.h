@@ -79,11 +79,15 @@ static inline uint32_t now_ms(void) {
 }
 
 static inline uint32_t now_us(void) {
+    // A wrap whose interrupt has not run yet would read as 1 ms in the past, and
+    // end any delay_us() in progress.
     uint32_t ms, val;
+    bool pending;
     do {
         ms = tick_ms;
         val = SysTick->VAL;
-    } while (ms != tick_ms);
+        pending = (SCB->ICSR & SCB_ICSR_PENDSTSET_Msk) != 0u;
+    } while (pending || ms != tick_ms);
     return ms * 1000u + (SysTick->LOAD - val) / (CORE_HZ / 1000000u);
 }
 

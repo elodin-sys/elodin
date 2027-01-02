@@ -176,6 +176,13 @@ static void test_static_levels(void) {
     expect_high(ELRS_BOOT, "ELRS BOOT PG5", "receiver pull-up, SPI boot");
     expect_high(ELRS_EN, "ELRS EN PG6", "receiver pull-up, running");
     expect_high(INS_CS, "INS CS PH3", "10 kOhm pull-up");
+    // R52 holds the G9 strap low against the module's pull-up and ours. SPI mode
+    // proves the module's end of the net, this proves PA6.
+    pin_input(INS_DRDY, PullUp);
+    delay_us(50);
+    bool strap = !pin_read(INS_DRDY);
+    pin_input(INS_DRDY, PullNone);
+    check(strap, "INS DRDY PA6", "%s against the MCU pull-up (R52 pull-down)", strap ? "low" : "HIGH");
     expect_high(SPI_FRAM.cs, "F-RAM CS PE4", "R95 pull-up");
     pin_input(MCU_INT, PullNone);
     delay_us(50);
@@ -296,6 +303,35 @@ static void ins_release(void) {
     pin_input(SPI_INS.mosi, PullNone);
     pin_input(SPI_INS.miso, PullNone);
     pin_input(SPI_INS.cs, PullNone);
+    pin_input(INS_UART_TX, PullNone);
+    pin_input(INS_UART_RX, PullNone);
+}
+
+// Floats every line to the parts on P3V3_SENS1, so none back-powers them.
+static void sens1_release(void) {
+    ins_release();
+    pin_input(I2C_IMU.scl, PullNone);
+    pin_input(I2C_IMU.sda, PullNone);
+    pin_input(I2C_ENV.scl, PullNone);
+    pin_input(I2C_ENV.sda, PullNone);
+}
+
+static void sens1_off(void) {
+    pin_output(SENS1_EN, false, false);
+    delay_ms(200);
+}
+
+// Driving PA4 high first skips the R60/C115 enable delay.
+static void sens1_on(void) {
+    pin_write(SENS1_EN, true);
+    delay_ms(1);
+    pin_input(SENS1_EN, PullNone);  // back to the R60 pull-up
+}
+
+static void sens1_cycle(void) {
+    sens1_release();
+    sens1_off();
+    sens1_on();
 }
 
 // Cycle the rail with PA4 and watch that line for 50 ms: a rail that rises and
@@ -478,8 +514,20 @@ static void test_spi_imu(void) {
     check(before == 0x03u && back && after == 0x02u, "SENS2 rail (PJ5)",
           "ACC_RANGE 0x%02x before, 0x%02x after a 100 ms off cycle (expect 0x03, 0x02)", before, after);
 
+    // INT1_IO_CTRL (0x53): output enable with no interrupt mapped idles at the
+    // inactive level, so the polarity bit moves PG7 both ways.
+    bmi_write(0x53, 0x08);  // push-pull, active low
+    pin_input(IMU_INT, PullDown);
+    delay_us(50);
+    bool int_high = pin_read(IMU_INT);
+    bmi_write(0x53, 0x0A);  // push-pull, active high
+    pin_input(IMU_INT, PullUp);
+    delay_us(50);
+    bool int_low = !pin_read(IMU_INT);
+    bmi_write(0x53, 0x00);
     pin_input(IMU_INT, PullNone);
-    info("BMI270 INT1 (PG7)", "%s at idle (high impedance until configured)", pin_read(IMU_INT) ? "high" : "low");
+    if (int_high && int_low) pass("BMI270 INT1 (PG7)", "follows INT1_IO_CTRL high and low");
+    else warn("BMI270 INT1 (PG7)", "%s when driven high, %s when driven low", int_high ? "high" : "LOW", int_low ? "low" : "HIGH");
 }
 
 // ---- IMX-6 INS (SPI2, Inertial Sense binary protocol) ----
@@ -500,6 +548,7 @@ static void test_spi_imu(void) {
 #define ISB_SET_DATA 5u
 #define ISB_STOP_DID 7u          // stops one data set's broadcast, id in the header, no reply
 #define ISB_FLAG_OFFSET 0x20u
+#define ISB_MAX_PAYLOAD 2048u     // SDK PKT_BUF_SIZE
 #define DID_DEV_INFO 1u          // dev_info_t, 84 bytes
 #define DID_SYS_FAULT 2u         // system_fault_t: upTime, status, fileNum, lineNum, haltReason, lr, pc, psr, ...
 #define DID_PIMU 3u              // pimu_t, 40 bytes
@@ -511,6 +560,7 @@ static void test_spi_imu(void) {
 #define DID_MAGNETOMETER 52u     // magnetometer_t: time (double), mag[3] uT
 #define DID_BAROMETER 53u        // barometer_t: time, bar kPa, mslBar, barTemp C, humidity
 #define FLASH_CFG_CHECKSUM 4u    // XOR of the 32-bit words after size and checksum
+#define FLASH_CFG_SER0_BAUD 20u
 #define FLASH_CFG_IOCONFIG 132u
 #define IO_CONFIG_G9_MASK 0x30u
 #define IO_CONFIG_G9_SPI_DRDY 0x30u
@@ -581,7 +631,7 @@ static float fsqrt(float x) {
 
 typedef struct {
     uint8_t buf[160];  // header + payload + checksum of the packets we keep
-    uint16_t n, need, skip;
+    uint16_t n, need, skip;  // need and skip fit: payloads stop at ISB_MAX_PAYLOAD
     uint32_t bad;  // packets that failed the checksum
 } IsbRx;
 
@@ -598,6 +648,11 @@ static bool isb_feed(IsbRx *r, uint8_t b) {
     if (r->n == 0 && b != 0xEFu) return false;
     r->buf[r->n++] = b;
     if (r->n == 6u) {
+        if (le16(&r->buf[4]) > ISB_MAX_PAYLOAD) {  // corrupt header
+            r->n = 0;
+            r->bad++;
+            return false;
+        }
         r->need = (uint16_t)(6u + le16(&r->buf[4]) + 2u);
         if (r->need > sizeof r->buf) {
             r->skip = (uint16_t)(r->need - 6u);
@@ -641,9 +696,11 @@ static uint32_t isb_packet(uint8_t *p, uint8_t type, uint8_t id, uint16_t offset
     return len;
 }
 
-// ---- Transport: bit-banged at about 200 kHz, or the SPI2 peripheral ----
+// ---- Transport: SPI2 bit-banged at about 200 kHz, the SPI2 peripheral, or UART5 ----
 
-static bool ins_hw;
+static bool ins_hw, ins_uart;
+static bool ins_fitted;             // any sign of a module in the last run
+static uint32_t ins_baud = 921600;  // module UART0 rate, once known
 static bool ins_dr_seen, ins_dr_last;
 static uint32_t ins_dr_rises;
 
@@ -695,7 +752,22 @@ static uint8_t ins_byte(uint8_t out) {
     return ins_hw ? ins_hw_byte(out) : ins_bb_byte(out);
 }
 
+static void uart_fifo_on(USART_TypeDef *u) {
+    u->CR1 &= ~USART_CR1_UE;  // FIFOEN is writable only while UE = 0
+    u->CR1 |= USART_CR1_FIFOEN | USART_CR1_UE;
+}
+
+// Sends tx (nothing, or an idle zero on SPI, when negative) and parses what
+// arrived. True when that completed a packet.
+static bool ins_step(int tx) {
+    if (!ins_uart) return isb_feed(&ins_rx, ins_byte(tx < 0 ? 0u : (uint8_t)tx));
+    if (tx >= 0) uart_putc(UART5, (char)tx);
+    int c = uart_getc(UART5);
+    return c >= 0 && isb_feed(&ins_rx, (uint8_t)c);
+}
+
 static void ins_select(bool on) {
+    if (ins_uart) return;
     delay_us(2);
     pin_write(SPI_INS.cs, !on);
     delay_us(2);
@@ -706,9 +778,20 @@ static void ins_rx_reset(void) {
     ins_rx.bad = 0;
 }
 
+static void ins_open_uart(uint32_t baud) {
+    ins_release();
+    ins_hw = false;
+    ins_uart = true;
+    RCC->APB1LENR |= RCC_APB1LENR_UART5EN;
+    (void)RCC->APB1LENR;
+    uart_init(UART5, INS_UART_TX, INS_UART_RX, INS_UART_AF, baud);
+    uart_fifo_on(UART5);
+    ins_rx_reset();
+}
+
 static void ins_open_bitbang(void) {
     ins_hw_stop();
-    ins_hw = false;
+    ins_hw = ins_uart = false;
     pin_input(INS_DRDY, PullNone);  // never drive: G9 is the module's SPI strap
     pin_output(SPI_INS.cs, true, false);
     pin_output(SPI_INS.sck, true, false);
@@ -721,6 +804,7 @@ static void ins_open_bitbang(void) {
 // clock per_ck = HSI 64 MHz, SCK = 64 MHz / 2^(mbr + 1).
 static void ins_open_hw(uint32_t mbr) {
     ins_hw_stop();
+    ins_uart = false;
     pin_input(INS_DRDY, PullNone);
     pin_output(SPI_INS.cs, true, false);
     RCC->D2CCIP1R = (RCC->D2CCIP1R & ~RCC_D2CCIP1R_SPI123SEL_Msk) | (4u << RCC_D2CCIP1R_SPI123SEL_Pos);
@@ -773,14 +857,14 @@ static int32_t ins_txn(const uint8_t *req, uint32_t req_len, uint32_t resend_ms,
         if (req && isb_idle(&ins_rx) && (first || (resend_ms && (uint32_t)(now_ms() - sent) >= resend_ms))) {
             // Full duplex: what arrives while the request goes out is parsed too.
             for (uint32_t i = 0; i < req_len && status == -1; i++) {
-                if (isb_feed(&ins_rx, ins_byte(req[i]))) (void)ins_reply(want, did, offset, &status);
+                if (ins_step(req[i])) (void)ins_reply(want, did, offset, &status);
             }
             sent = now_ms();
             first = false;
             continue;
         }
         ins_sample_dr();
-        if (isb_feed(&ins_rx, ins_byte(0))) (void)ins_reply(want, did, offset, &status);
+        if (ins_step(-1)) (void)ins_reply(want, did, offset, &status);
     }
     if (status == 1 && want == ISB_DATA) {
         uint32_t off = (ins_rx.buf[2] & ISB_FLAG_OFFSET) ? 2u : 0u;
@@ -791,7 +875,7 @@ static int32_t ins_txn(const uint8_t *req, uint32_t req_len, uint32_t resend_ms,
     }
     // Drain a few bytes so the packet tail (DR drops 1-2 bytes early) is out
     // before CS rises.
-    for (int i = 0; i < 8; i++) (void)isb_feed(&ins_rx, ins_byte(0));
+    for (int i = 0; i < 8; i++) (void)ins_step(-1);
     ins_select(false);
     return status;
 }
@@ -868,6 +952,75 @@ static bool ins_g9_drdy(void) {
 
 // ---- Basic check (part of every run) ----
 
+// A powered module idles its TX0 high; with U26 unfitted the pull-down wins.
+static bool ins_tx0_driven(void) {
+    pin_input(INS_UART_RX, PullDown);
+    delay_us(50);
+    bool high = false;
+    for (int i = 0; i < 100 && !high; i++) {
+        high = pin_read(INS_UART_RX);
+        delay_us(20);
+    }
+    pin_input(INS_UART_RX, PullNone);
+    return high;
+}
+
+// SPI2 stayed silent: a module on other firmware or with a bad strap still
+// answers on UART5, and a dead one may still drive TX0. Neither means unfitted.
+static void ins_no_spi(void) {
+    static const uint32_t bauds[] = { 921600, 460800, 230400, 115200 };
+    bool driven = ins_tx0_driven();
+    uint8_t d[84];
+    for (unsigned i = 0; i < sizeof bauds / sizeof bauds[0]; i++) {
+        ins_open_uart(bauds[i]);
+        if (ins_get(DID_DEV_INFO, 0, 0, d, sizeof d, 600u) != sizeof d) continue;
+        ins_fitted = true;
+        ins_baud = bauds[i];
+        bool old = d[12] < 3u || (d[12] == 3u && d[13] < 1u);
+        fail("IMX-6 (SPI2, U26)", "silent on SPI2, but SN %u with firmware %u.%u.%u.%u answers on UART5 at %u baud: %s", le32(&d[4]),
+             d[12], d[13], d[14], d[15], ins_baud,
+             old ? "SPI needs firmware 3.1.0, update it through 'u'" : "check the G9 strap (R52) and the SPI2 lines");
+        return;
+    }
+    ins_fitted = driven;
+    if (driven) fail("IMX-6 (SPI2, U26)", "fitted (TX0 drives PB12 high) but silent on SPI2 and UART5");
+    else info("IMX-6 (U26)", "not fitted: no reply on SPI2 or UART5, TX0 and data ready undriven");
+}
+
+static void ins_check_uart(uint32_t serial) {
+    const char *name = "IMX-6 UART5 (PB13/PB12)";
+    uint32_t baud;
+    if (!ins_read_u32(DID_FLASH_CONFIG, FLASH_CFG_SER0_BAUD, &baud) || baud < 9600u || baud > CORE_HZ / 16u) {
+        fail(name, "no usable ser0BaudRate in the flash configuration");
+        return;
+    }
+    ins_baud = baud;
+    uint8_t d[84];
+    ins_open_uart(baud);
+    uint32_t n = ins_get(DID_DEV_INFO, 0, 0, d, sizeof d, 1000u), bad = ins_rx.bad;
+    ins_open_bitbang();
+    bool ok = n == sizeof d && le32(&d[4]) == serial;
+    check(ok, name, "%u baud, %u bytes of dev_info, SN %u (expect %u), %u bad packets", baud, n, n == sizeof d ? le32(&d[4]) : 0u,
+          serial, bad);
+}
+
+static double ins_uptime(void) {
+    uint8_t p[40];
+    return ins_get(DID_PIMU, 0, 0, p, sizeof p, 2000u) == sizeof p ? led(p) : -1.0;
+}
+
+// Runs one of the module's built-in tests (eBitCommand), leaving bit_t in bt.
+// Until about 10 s after boot they can report false faults, so wait for 12 s.
+static bool ins_run_bit(uint8_t cmd, uint8_t bt[56]) {
+    for (uint32_t t = now_ms(); ins_uptime() < 12.0 && (uint32_t)(now_ms() - t) < 15000u;) delay_ms(200);
+    if (ins_set(DID_BIT, 0, &cmd, 1) != 1) return false;
+    for (uint32_t t = now_ms(); (uint32_t)(now_ms() - t) < 30000u;) {
+        delay_ms(500);
+        if (ins_get(DID_BIT, 0, 0, bt, 56, 1000u) == 56u && bt[2] == 1u && bt[1] == cmd) return true;
+    }
+    return false;
+}
+
 static void ins_checks(void) {
     // PC2/PC3 carry SPI2 MISO/MOSI only while their analog switches to
     // PC2_C/PC3_C (VMON_VIN, IMON_P5V_AUX) stay open, as they are at reset.
@@ -881,14 +1034,19 @@ static void ins_checks(void) {
     ins_dr_seen = false;
     bool dr_idle = !pin_read(INS_DRDY);
 
-    // The module boots on its own from P3V3_SENS1, so allow it boot time.
+    // Firmware 3.1.1 answers 3.0 s after P3V3_SENS1 comes up. Wait twice that
+    // before calling the module absent, in short tries: a module that boots with
+    // CS low and SCK running loses bit sync until CS next rises.
     uint8_t d[84];
-    uint32_t n = ins_get(DID_DEV_INFO, 0, 0, d, sizeof d, 3000u);
+    uint32_t n = 0;
+    for (uint32_t t = now_ms(); n == 0u && (uint32_t)(now_ms() - t) < 6000u;) {
+        n = ins_get(DID_DEV_INFO, 0, 0, d, sizeof d, 100u);
+    }
     if (n == 0u && ins_rx.bad == 0u && !ins_dr_seen) {
-        // Indistinguishable from an unfitted U26, which most boards are.
-        warn("IMX-6 (SPI2, U26)", "no reply in 3 s and DR never high (unfitted, not booted in SPI mode, or no power)");
+        ins_no_spi();
         return;
     }
+    ins_fitted = true;
     if (n < sizeof d) {
         fail("IMX-6 (SPI2, U26)", "%s: %u bytes of dev_info, %u bad packets, DR %s", n ? "short reply" : "no valid reply", n,
              ins_rx.bad, ins_dr_seen ? "seen high" : "never high");
@@ -909,26 +1067,40 @@ static void ins_checks(void) {
     info("IMX-6 firmware", "%u.%u.%u.%u build %u, protocol %u.%u.%u.%u, %s %u-%02u-%02u, %s", d[12], d[13], d[14], d[15],
          le32(&d[16]), d[20], d[21], d[22], d[23], mfr, 2000u + d[53], d[54], d[55], add);
     if (state != IS_RUN_APP) return;
+    ins_check_uart(le32(&d[4]));
 
     // sys_params_t: insStatus 4, hdwStatus 8, imuTemp 12, baroTemp 16, mcuTemp 20,
     // imuSamplePeriodMs 28, navOutputPeriodMs 32, genFaultCode 52.
-    uint8_t s[64];
-    if (ins_get(DID_SYS_PARAMS, 0, 0, s, sizeof s, 1000u) == sizeof s) {
+    // hdwStatus reads zero for a while after boot.
+    uint8_t s[64] = { 0 };
+    bool got = false;
+    for (uint32_t t = now_ms(); !(got && le32(&s[8])) && (uint32_t)(now_ms() - t) < 5000u; delay_ms(50)) {
+        got = ins_get(DID_SYS_PARAMS, 0, 0, s, sizeof s, 1000u) == sizeof s;
+    }
+    if (got) {
         uint32_t hdw = le32(&s[8]);
         // The BASIC BIT run at boot fails on "EKF not initialized" (0x02000000)
         // without GNSS; only other AHRS-relevant BIT faults count here.
         uint8_t bt[56];
-        bool bit_hw_fault = (hdw & HDW_STATUS_BIT_MASK) == HDW_STATUS_BIT_FAILED &&
-                            (ins_get(DID_BIT, 0, 0, bt, sizeof bt, 1000u) != sizeof bt || (le32(&bt[4]) & 0xFDFF0F00u) != 0u);
+        uint32_t bit = ins_get(DID_BIT, 0, 0, bt, sizeof bt, 1000u) == sizeof bt ? le32(&bt[4]) : 0xFFFFFFFFu;
+        bool bit_hw_fault = (hdw & HDW_STATUS_BIT_MASK) == HDW_STATUS_BIT_FAILED && (bit & 0xFDFF0F00u) != 0u;
+        if (bit_hw_fault) {
+            // About one boot in 40 flags 0x01000000, incorrect hardware type,
+            // before every sensor reports. A real fault survives a rerun.
+            bool done = ins_run_bit(3, bt);  // BIT_CMD_BASIC_MOVING
+            uint32_t again = le32(&bt[4]);
+            bit_hw_fault = !done || (again & 0xFDFF0F00u) != 0u;
+            info("IMX-6 BIT rerun", "boot result 0x%08x, %s 0x%08x", bit, done ? "warm rerun" : "RERUN NOT DONE", again);
+        }
         bool ok = (hdw & HDW_STATUS_SPI_ENABLED) && (hdw & HDW_STATUS_CRITICAL) == 0u && !bit_hw_fault &&
                   (hdw & HDW_STATUS_SATURATION) == 0u;
-        check(ok, "IMX-6 status", "hdwStatus 0x%08x (SPI %s, BIT %s, %s, %s), insStatus 0x%08x, fault code 0x%x", hdw,
+        check(ok, "IMX-6 status", "hdwStatus 0x%08x (SPI %s, BIT %s, %s, %s), boot BIT 0x%08x, insStatus 0x%08x, fault code 0x%x", hdw,
               (hdw & HDW_STATUS_SPI_ENABLED) ? "on" : "OFF",
               (hdw & HDW_STATUS_BIT_MASK) == HDW_STATUS_BIT_PASSED ? "passed"
               : (hdw & HDW_STATUS_BIT_MASK) != HDW_STATUS_BIT_FAILED ? "not run"
               : bit_hw_fault ? "FAILED" : "failed only on EKF not initialized (no GNSS)",
               (hdw & HDW_STATUS_CRITICAL) ? "CRITICAL FAULT" : "no critical fault",
-              (hdw & HDW_STATUS_SATURATION) ? "SATURATED" : "no saturation", le32(&s[4]), le32(&s[52]));
+              (hdw & HDW_STATUS_SATURATION) ? "SATURATED" : "no saturation", bit, le32(&s[4]), le32(&s[52]));
         if (hdw & HDW_STATUS_CRITICAL) {
             uint8_t f[60];
             if (ins_get(DID_SYS_FAULT, 0, 0, f, sizeof f, 1000u) >= 32u) {
@@ -936,9 +1108,9 @@ static void ins_checks(void) {
                      le32(&f[4]), le32(&f[0]), le32(&f[8]), le32(&f[12]), le32(&f[16]), le32(&f[24]), le32(&f[20]), le32(&f[28]));
             }
         }
-        info("IMX-6 temperatures", "IMU %d C, baro %d C, MCU %d C; IMU period %u ms, nav period %u ms",
+        info("IMX-6 temperatures", "IMU %d C, baro %d C, MCU %d C; IMU period %u ms, nav period %u ms, up %u ms",
              to_int(lef(&s[12]), 999.0f), to_int(lef(&s[16]), 999.0f), to_int(lef(&s[20]), 999.0f), le32(&s[28]),
-             le32(&s[32]));
+             le32(&s[32]), (uint32_t)to_int((float)(led(&s[56]) * 1000.0), 2e9f));
     } else {
         fail("IMX-6 status", "no DID_SYS_PARAMS reply");
     }
@@ -992,7 +1164,7 @@ static void ins_checks(void) {
         return;
     }
     if ((io_cfg & IO_CONFIG_G9_MASK) != IO_CONFIG_G9_SPI_DRDY) {
-        warn("IMX-6 data ready (PA6)", "G9 data ready not enabled: ioConfig 0x%08x, bits 5:4 = %u (needs 3; set it over UART0 with EvalTool: writing it over SPI crashes firmware 3.1.1.0)",
+        warn("IMX-6 data ready (PA6)", "G9 data ready not enabled: ioConfig 0x%08x, bits 5:4 = %u (needs 3). SPI2 works polled without it. 'g' sets it, but firmware 3.1.1.0 faults on the write and keeps the old value",
              io_cfg, (io_cfg & IO_CONFIG_G9_MASK) >> 4);
         return;
     }
@@ -1014,22 +1186,19 @@ static void test_ins(void) {
 
 // ---- 'g': enable G9 data ready in the module's flash configuration ----
 //
+// Module firmware 3.1.1.0 takes a bus fault on this write over SPI2 and UART5,
+// with the SDK's own sequence too, then restarts with the old value.
 // Mirrors the SDK's ISDevice::SetImxFlashConfig: send the new checksum, then the
 // changed field, and wait for sys_params.flashCfgChecksum to match once the
 // module has saved. The checksum is an XOR of 32-bit words, so changing one
 // word changes it by old ^ new.
-
-static double ins_uptime(void) {
-    uint8_t p[40];
-    return ins_get(DID_PIMU, 0, 0, p, sizeof p, 2000u) == sizeof p ? led(p) : -1.0;
-}
 
 // Writes ioConfig (with the checksum, in one SET_DATA) and waits for the save.
 // Returns true once the module reports the new checksum and reads it back.
 static bool ins_write_word(uint16_t word, uint32_t (*change)(uint32_t), const char *name) {
     uint32_t ck, io;
     if (!ins_read_u32(DID_FLASH_CONFIG, FLASH_CFG_CHECKSUM, &ck) || !ins_read_u32(DID_FLASH_CONFIG, word, &io)) {
-        fail(name, "no flash config reply over SPI2");
+        fail(name, "no flash config reply");
         return false;
     }
     uint32_t io_new = change(io), ck_new = ck ^ io ^ io_new;
@@ -1073,11 +1242,17 @@ static uint32_t io_strobe_flip(uint32_t io) {
     return io ^ 0x1u;  // IO_CONFIG_STROBE_TRIGGER_HIGH: strobe edge polarity, nothing here uses it
 }
 
+static uint32_t ins_boot_time(uint32_t t0, uint32_t timeout_ms);
+
 static void ins_enable_drdy(void) {
     passes = fails = warnings = 0;
     con_puts("\n=== IMX-6: enable G9 data ready ===\n");
-    ins_open_bitbang();
-    (void)ins_write_word(FLASH_CFG_IOCONFIG, io_g9_drdy, "IMX-6 ioConfig G9 data ready");
+    ins_open_uart(ins_baud);
+    if (ins_write_word(FLASH_CFG_IOCONFIG, io_g9_drdy, "IMX-6 ioConfig G9 data ready")) {
+        sens1_cycle();
+        uint32_t boot = ins_boot_time(now_ms(), 10000u);
+        check(boot && ins_g9_drdy(), "IMX-6 G9 data ready after a power cycle", "answered on SPI2 after %u ms", boot);
+    }
     ins_release();
     con_printf("=== %u passed, %u failed, %u warnings ===\n", passes, fails, warnings);
 }
@@ -1311,7 +1486,7 @@ static void ins_deep(void) {
     if (ins_get(DID_DEV_INFO, 0, 0, d0, sizeof d0, 1000u) != sizeof d0) {
         ins_release();
         con_printf("=== %u passed, %u failed, %u warnings ===\n", passes, fails, warnings);
-        leds(true, false, false);
+        leds(fails != 0u, fails == 0u, false);
         return;
     }
 
@@ -1321,19 +1496,12 @@ static void ins_deep(void) {
     if (ins_get(DID_BIT, 0, 0, bt, sizeof bt, 1000u) == sizeof bt) {
         info("IMX-6 BIT at boot", "state %u, hdwBitStatus 0x%08x, calBitStatus 0x%08x", bt[2], le32(&bt[4]), le32(&bt[8]));
     }
-    uint8_t bit_cmd = 2;  // BIT_CMD_FULL_STATIONARY
-    int32_t r = ins_set(DID_BIT, 0, &bit_cmd, 1);
-    uint32_t t_bit = now_ms();
-    bool done = false;
-    while (!done && (uint32_t)(now_ms() - t_bit) < 30000u) {
-        delay_ms(500);
-        done = ins_get(DID_BIT, 0, 0, bt, sizeof bt, 1000u) == sizeof bt && bt[2] == 1u && bt[1] == bit_cmd;
-    }
+    bool done = ins_run_bit(2, bt);  // BIT_CMD_FULL_STATIONARY
     uint32_t hb = le32(&bt[4]), cb = le32(&bt[8]);
     check(done && (hb & 0x0Fu) != 0u && (hb & 0xFFFF0F00u) == 0u && (cb & 0x0Fu) != 0u && (cb & 0x00FFFF00u) == 0u,
           "IMX-6 BIT (full, stationary)",
-          "%s after %u ms: hdwBitStatus 0x%08x, calBitStatus 0x%08x, gyro error %d mdeg/s (sd %d), accel error %d mg (sd %d)",
-          r != 1 ? "command not ACKed" : done ? "done" : "NOT DONE", (uint32_t)(now_ms() - t_bit), hb, cb,
+          "%s: hdwBitStatus 0x%08x, calBitStatus 0x%08x, gyro error %d mdeg/s (sd %d), accel error %d mg (sd %d)",
+          done ? "done" : "NOT DONE", hb, cb,
           to_int(lef(&bt[36]) * 57295.78f, 1e7f), to_int(lef(&bt[44]) * 57295.78f, 1e7f),
           to_int(lef(&bt[40]) * (1000.0f / 9.80665f), 1e7f), to_int(lef(&bt[48]) * (1000.0f / 9.80665f), 1e7f));
 
@@ -1367,6 +1535,9 @@ static void ins_deep(void) {
     info("SPI2 8 MHz requests (beyond spec)", "%u of 50 DEV_INFO replies, %u bad packets", good, ins_rx.bad);
     ins_drain();
 
+    ins_open_uart(ins_baud);
+    ins_request_test("UART5 requests", 50);
+
     // Software reset (DID_SYS_CMD), then three power cycles of P3V3_SENS1 with
     // the SPI2 lines floating, each timed to the first DEV_INFO reply.
     ins_open_bitbang();
@@ -1380,10 +1551,7 @@ static void ins_deep(void) {
 
     uint32_t worst = 0;
     for (int i = 0; i < 3; i++) {
-        ins_release();
-        pin_output(SENS1_EN, false, false);
-        delay_ms(200);
-        pin_input(SENS1_EN, PullNone);  // back to the R60 pull-up
+        sens1_cycle();
         t0 = now_ms();
         uint32_t boot = ins_boot_time(t0, 10000u);
         if (boot > worst) worst = boot;
@@ -1441,7 +1609,7 @@ static void test_adc(void) {
     RCC->AHB4ENR |= RCC_AHB4ENR_ADC3EN;
     (void)RCC->AHB4ENR;
     bool adc1 = adc_up(ADC1, ADC12_COMMON, 0, rev_v);
-    bool adc3 = adc_up(ADC3, ADC3_COMMON, ADC_CCR_VREFEN | ADC_CCR_TSEN | ADC_CCR_VBATEN, rev_v);
+    bool adc3 = adc_up(ADC3, ADC3_COMMON, ADC_CCR_VREFEN | ADC_CCR_TSEN, rev_v);
     check(adc1 && adc3, "ADC1/ADC3", "calibrated and ready");
     if (!adc1 || !adc3) return;
 
@@ -1458,7 +1626,7 @@ static void test_adc(void) {
     uint32_t vbat_raw = adc_read(ADC1, ADC_CH_VBAT);
     uint32_t vbat_mv = (uint32_t)(((uint64_t)vbat_raw * vdda_mv * DIVIDER_NUM) / (65535u * DIVIDER_DEN));
     if (vbat_mv < 1000u) info("VBAT (PA0_C)", "%u mV (no battery on J12)", vbat_mv);
-    else check(vbat_mv > 11000u && vbat_mv < 17500u, "VBAT (PA0_C)", "%u mV (4S: 12.0-16.8 V)", vbat_mv);
+    else check(vbat_mv > 11760u && vbat_mv < 17140u, "VBAT (PA0_C)", "%u mV (4S: 12.0-16.8 V, 2 %% divider tolerance)", vbat_mv);
 
     uint32_t imon_raw = adc_read(ADC3, ADC_CH_IMON);
     uint32_t imon_mv = (uint32_t)(((uint64_t)imon_raw * vdda_mv) / 65535u);
@@ -1471,9 +1639,56 @@ static void test_adc(void) {
     check(temp_c > 0 && temp_c < 85, "Die temperature", "%d C (raw %d, TS_CAL1 %d at 30 C, TS_CAL2 %d at 130 C)", temp_c,
           ts_raw, cal1, cal2);
 
+    // The VBAT/4 ladder drains the cell, so it is on only for this reading.
+    ADC3_COMMON->CCR |= ADC_CCR_VBATEN;
+    delay_us(100);
     uint32_t cell_mv = (uint32_t)(((uint64_t)adc_read(ADC3, ADC_CH_VBAT_INT) * vdda_mv * 4u) / 65535u);
+    ADC3_COMMON->CCR &= ~ADC_CCR_VBATEN;
     if (cell_mv < 2000u) warn("RTC backup cell (BT1)", "%u mV: flat or missing (MS421R works from 2.0 V)", cell_mv);
     else check(cell_mv < 3400u, "RTC backup cell (BT1)", "%u mV (MS421R: 2.0-3.3 V)", cell_mv);
+}
+
+// ---- P3V3_SENS1 switch (PA4), with or without an IMX-6 ----
+
+// The INS CS pull-up returns to the rail, so PH3 as an analog input reads it.
+static uint32_t sens1_mv(void) {
+    return adc_read(ADC3, ADC_CH_INS_CS) * 3300u / 65535u;
+}
+
+static uint8_t bmi_i2c_read(uint8_t reg) {
+    uint8_t v = 0xFF;
+    (void)i2c_read_reg(&I2C_IMU, BMI270_ADDR, reg, &v, 1, 0);
+    delay_ms(1);  // > 450 us between accesses in advanced power save
+    return v;
+}
+
+// The rail must reach 0 V and come back, and the I2C2 BMI270 must report a
+// power-on reset (EVENT 0x1B bit 0, cleared by reading).
+static void test_sens1_rail(void) {
+    if (!i2c_init(&I2C_IMU)) return;  // already reported by test_i2c
+    (void)bmi_i2c_read(0x1B);
+    uint8_t ev_before = bmi_i2c_read(0x1B);
+    i2c_start(&I2C_IMU);
+    (void)(i2c_write_byte(&I2C_IMU, BMI270_ADDR << 1) && i2c_write_byte(&I2C_IMU, 0x41) &&
+           i2c_write_byte(&I2C_IMU, 0x03));
+    i2c_stop(&I2C_IMU);
+    delay_ms(1);
+    sens1_release();
+    pin_config(INS_CS, ModeAnalog, false, PullNone, 0);
+    uint32_t on = sens1_mv();
+    sens1_off();
+    uint32_t off = sens1_mv();
+    sens1_on();
+    delay_ms(50);
+    uint32_t back = sens1_mv();
+    pin_input(INS_CS, PullNone);
+    bool up = i2c_init(&I2C_IMU);
+    for (int i = 0; up && i < 3 && bmi_i2c_read(0x00) != BMI270_CHIP_ID; i++) {  // U16 may NACK its first access
+    }
+    uint8_t ev = bmi_i2c_read(0x1B), range = bmi_i2c_read(0x41);
+    check(up && on > 3135u && off < 100u && back > 3135u && (ev_before & 1u) == 0u && (ev & 1u) != 0u, "SENS1 rail (PA4)",
+          "%u mV on, %u mV after 200 ms off, %u mV back; U16 power-on reset flag %u then %u, ACC_RANGE 0x%02x", on, off, back,
+          ev_before & 1u, ev & 1u, range);
 }
 
 // ---- CAN transceivers: TXD dominant must come back on RXD ----
@@ -1500,8 +1715,33 @@ static void can_echo(const char *name, Pin tx, Pin rx, Pin other_rx, const char 
 }
 
 static void test_can(void) {
-    can_echo("CAN1 (U13, PH13/PH14)", CAN1_TX, CAN1_RX, CAN2_RX, "CAN2");
-    can_echo("CAN2 (U12, PB6/PB5)", CAN2_TX, CAN2_RX, CAN1_RX, "CAN1");
+    can_echo("CAN1 (U12, J2, PH13/PH14)", CAN1_TX, CAN1_RX, CAN2_RX, "CAN2");
+    can_echo("CAN2 (U13, J10, PB6/PB5)", CAN2_TX, CAN2_RX, CAN1_RX, "CAN1");
+}
+
+// 'k': with a cable from J2 to J10, each transceiver must pull both buses dominant.
+static void can_link(const char *name, Pin tx) {
+    pin_output(tx, true, false);
+    delay_us(50);
+    bool idle = pin_read(CAN1_RX) && pin_read(CAN2_RX);
+    pin_write(tx, false);
+    delay_us(10);
+    bool low1 = !pin_read(CAN1_RX), low2 = !pin_read(CAN2_RX);
+    pin_write(tx, true);
+    delay_us(20);
+    pin_input(tx, PullNone);
+    check(idle && low1 && low2, name, "idle %s, CAN1 RXD %s, CAN2 RXD %s while dominant", idle ? "recessive" : "DOMINANT",
+          low1 ? "low" : "HIGH", low2 ? "low" : "HIGH");
+}
+
+static void can_cable_test(void) {
+    passes = fails = warnings = 0;
+    con_puts("\n=== CAN cable J2-J10 ===\n");
+    pin_input(CAN1_RX, PullNone);
+    pin_input(CAN2_RX, PullNone);
+    can_link("CAN1 drives CAN2", CAN1_TX);
+    can_link("CAN2 drives CAN1", CAN2_TX);
+    con_printf("=== %u passed, %u failed, %u warnings ===\n", passes, fails, warnings);
 }
 #endif
 
@@ -1586,6 +1826,152 @@ static void test_eeprom_rw(void) {
           restored);
 }
 
+// ---- microSD card in SPI mode ----
+
+// Returns the R1 response, or 0xFF when the card stays silent. CS stays low.
+static uint8_t sd_cmd(uint8_t cmd, uint32_t arg, uint8_t crc) {
+    spi_select(&SPI_SD, false);
+    (void)spi_byte(&SPI_SD, 0xFF);
+    spi_select(&SPI_SD, true);
+    (void)spi_byte(&SPI_SD, 0xFF);
+    (void)spi_byte(&SPI_SD, 0x40u | cmd);
+    for (int s = 24; s >= 0; s -= 8) (void)spi_byte(&SPI_SD, (uint8_t)(arg >> s));
+    (void)spi_byte(&SPI_SD, crc);
+    uint8_t r = 0xFF;
+    for (int i = 0; i < 16 && (r & 0x80u); i++) r = spi_byte(&SPI_SD, 0xFF);
+    return r;
+}
+
+static void sd_open(void) {
+    spi_init(&SPI_SD);
+    pin_input(SPI_SD.miso, PullUp);  // the board has no pull-ups on the card lines
+    for (int i = 0; i < 10; i++) (void)spi_byte(&SPI_SD, 0xFF);
+}
+
+static void sd_close(void) {
+    spi_select(&SPI_SD, false);
+    pin_input(SPI_SD.sck, PullNone);
+    pin_input(SPI_SD.mosi, PullNone);
+    pin_input(SPI_SD.miso, PullNone);
+    pin_input(SPI_SD.cs, PullNone);
+}
+
+// The only way back from SPI mode. The lines are low meanwhile, or they would feed the card.
+static void sd_power_cycle(void) {
+    pin_output(SPI_SD.cs, false, false);
+    pin_output(SPI_SD.sck, false, false);
+    pin_output(SPI_SD.mosi, false, false);
+    pin_input(SPI_SD.miso, PullNone);
+    pin_output(SD_EN, false, false);
+    delay_ms(200);
+    pin_write(SD_EN, true);
+    delay_ms(1);
+    pin_input(SD_EN, PullNone);  // back to the R54 pull-up
+    delay_ms(10);
+}
+
+static void sd_init(void) {
+    uint8_t r = 0xFF;
+    uint32_t start = now_ms();
+    while (r != 0u && (uint32_t)(now_ms() - start) < 1000u) {
+        (void)sd_cmd(55, 0, 0x65);
+        r = sd_cmd(41, 0x40000000u, 0x77);
+    }
+    check(r == 0u, "microSD init", "ACMD41 0x%02x after %u ms", r, (uint32_t)(now_ms() - start));
+}
+
+static bool sd_data(uint8_t cmd, uint32_t arg, uint8_t *data, unsigned len) {
+    uint8_t token = 0xFF;
+    if (sd_cmd(cmd, arg, 0x01) != 0u) return false;
+    for (int i = 0; i < 10000 && token == 0xFFu; i++) token = spi_byte(&SPI_SD, 0xFF);
+    for (unsigned i = 0; i < len; i++) data[i] = spi_byte(&SPI_SD, 0xFF);
+    for (int i = 0; i < 2; i++) (void)spi_byte(&SPI_SD, 0xFF);  // CRC, or it reads as the next response
+    return token == 0xFEu;
+}
+
+// ---- 'f': format a microSD card that sensor-fw could not use ----
+
+static uint8_t sector[512];
+
+static bool sd_read(uint32_t lba) {
+    return sd_data(17, lba, sector, sizeof sector);
+}
+
+static bool sd_ready(void) {
+    uint32_t start = now_ms();
+    while (spi_byte(&SPI_SD, 0xFF) != 0xFFu) {
+        if ((uint32_t)(now_ms() - start) > 1000u) return false;
+    }
+    return true;
+}
+
+// spi_byte() without its delays: formatting writes some 16 MB
+static void sd_send(uint8_t out) {
+    for (int i = 7; i >= 0; i--) {
+        pin_write(SPI_SD.mosi, (out >> i) & 1u);
+        pin_write(SPI_SD.sck, true);
+        pin_write(SPI_SD.sck, false);
+    }
+}
+
+// Writes `sector` `count` times.
+static bool sd_write(uint32_t lba, uint32_t count) {
+    bool ok = sd_cmd(25, lba, 0x01) == 0u;
+    for (; ok && count; count--) {
+        sd_send(0xFF);
+        sd_send(0xFC);
+        for (unsigned i = 0; i < sizeof sector; i++) sd_send(sector[i]);
+        sd_send(0xFF);  // CRC, not checked in SPI mode
+        sd_send(0xFF);
+        ok = (spi_byte(&SPI_SD, 0xFF) & 0x1Fu) == 0x05u && sd_ready();
+    }
+    sd_send(0xFD);
+    sd_send(0xFF);
+    return sd_ready() && ok;
+}
+
+#include "fat32.h"
+
+static void sd_format_card(void) {
+    uint8_t csd[16];
+    bool found;
+    sd_init();
+    if (fails) return;
+    if (!sd_data(9, 0, csd, sizeof csd) || csd[0] >> 6 != 1u) {
+        fail("microSD card", "no size, or a card of 2 GB or less");
+        return;
+    }
+    uint32_t sectors = (((csd[7] & 0x3Fu) << 16 | (uint32_t)csd[8] << 8 | csd[9]) + 1u) * 1024u;
+    if (!fat32_find(&found)) {  // never erase what may only be a bad contact
+        fail("microSD card", "does not read");
+        return;
+    }
+    if (found) {
+        pass("microSD card", "%u MB, already FAT32: left as it is", sectors / 2048u);
+        return;
+    }
+    con_printf("[INFO] microSD card: formatting %u MB as FAT32\n", sectors / 2048u);
+    uint32_t start = now_ms();
+    bool ok = fat32_format(sectors) && fat32_find(&found) && found;
+    check(ok, "microSD card", "%u MB, formatted in %u ms", sectors / 2048u, (uint32_t)(now_ms() - start));
+}
+
+static void sd_format(void) {
+    passes = fails = warnings = 0;
+    sd_power_cycle();  // sensor-fw leaves it in SD mode
+    sd_open();
+    uint8_t idle = sd_cmd(0, 0, 0x95);
+    if (idle == 0xFFu) {
+        info("microSD card", "none");
+    } else {
+        check(idle == 0x01u && sd_cmd(8, 0x1AAu, 0x87) == 0x01u, "microSD answer", "CMD0 0x%02x", idle);
+        if (!fails) sd_format_card();
+    }
+    sd_power_cycle();
+    sd_close();
+    con_printf("=== %u passed, %u failed, %u warnings ===\n", passes, fails, warnings);
+}
+
 // ---- Connector and microSD pins: shorts to rails, ground or each other ----
 
 #ifndef STACKED_SAFE
@@ -1611,6 +1997,11 @@ static void test_ext_pins(void) {
             bad++;
         }
     }
+    if (bad) {  // never drive a pin that may be shorted
+        ext_all(PullNone);
+        info("Pin short sweep", "skipped because of the faults above");
+        return;
+    }
     // Drive one pin against the others' pulls; any that follows is shorted to it.
     for (int phase = 0; phase < 2; phase++) {
         bool drive_high = phase == 0;
@@ -1632,6 +2023,64 @@ static void test_ext_pins(void) {
     }
     ext_all(PullNone);
     if (!bad) pass("Connector and microSD pins", "%u pins: no shorts to a rail, ground or each other", (uint32_t)EXT_PIN_COUNT);
+}
+
+// ---- 'w': connector pins one at a time, for a meter ----
+
+static void walk_wait(void) {
+    while (uart_getc(CONSOLE) < 0) {
+    }
+}
+
+static void connector_walk(void) {
+    con_puts("\n=== Connector walk: one pin high at a time, any key for the next ===\n");
+    for (unsigned i = 0; i < EXT_PIN_COUNT; i++) {
+        const ExtPin *e = &EXT_PINS[i];
+        if (e->name[0] != 'J') continue;  // the microSD socket has no probe points
+        pin_output(e->pin, true, false);
+        con_printf("%s high\n", e->name);
+        walk_wait();
+        pin_input(e->pin, PullNone);
+    }
+    pin_output(P5V_AUX_EN, false, false);
+    con_puts("P5V_AUX off: TP8 and pin 1 of every connector read 0 V\n");
+    walk_wait();
+    pin_output(P5V_AUX_EN, true, false);
+    delay_ms(1);
+    pin_input(P5V_AUX_EN, PullNone);
+    con_puts("=== walk done ===\n");
+}
+
+// ---- 'd': microSD card check ----
+
+static void sd_test(void) {
+    passes = fails = warnings = 0;
+    con_puts("\n=== microSD card (SPI mode: CLK, CMD, D0, D3) ===\n");
+    sd_open();
+    uint8_t idle = sd_cmd(0, 0, 0x95), v2 = 0xFF, echo[4] = { 0 };
+    if (idle == 0x01u) {
+        v2 = sd_cmd(8, 0x1AAu, 0x87);
+        for (int i = 0; i < 4; i++) echo[i] = spi_byte(&SPI_SD, 0xFF);
+    }
+    check(idle == 0x01u && v2 == 0x01u && echo[3] == 0xAAu, "microSD card", "CMD0 0x%02x, CMD8 0x%02x echo 0x%02x (expect 0x01, 0x01, 0xaa)",
+          idle, v2, echo[3]);
+    if (!fails) {
+        sd_init();
+        uint8_t cid[16] = { 0 };
+        bool read = sd_data(10, 0, cid, sizeof cid);
+        check(read, "microSD CID", "manufacturer 0x%02x, product %c%c%c%c%c", cid[0], cid[3], cid[4], cid[5], cid[6], cid[7]);
+
+        // A card that really lost power is back in SD mode and ignores SPI
+        // commands until CMD0. Its lines are low while the rail is off.
+        uint8_t ready = sd_cmd(58, 0, 0xFD);
+        sd_power_cycle();
+        sd_open();
+        uint8_t silent = sd_cmd(58, 0, 0xFD), again = sd_cmd(0, 0, 0x95);
+        check(ready == 0u && silent == 0xFFu && again == 0x01u, "SD rail (PB7)",
+              "CMD58 0x%02x before, 0x%02x after a 200 ms off cycle, CMD0 0x%02x (expect 0x00, 0xff, 0x01)", ready, silent, again);
+    }
+    sd_close();
+    con_printf("=== %u passed, %u failed, %u warnings ===\n", passes, fails, warnings);
 }
 
 // ---- Carrier translators: with no carrier, U8/U10 still drive their STM32-side outputs ----
@@ -1746,28 +2195,18 @@ static void test_elrs(void) {
 // esptool (--before no_reset --after no_reset); 'c' resets it into its
 // firmware and bridges at the 420000 baud CRSF rate. Either runs until reset.
 
-static void elrs_bridge(bool download) {
-    uint32_t baud = download ? 115200u : 420000u;
-    con_printf("[INFO] ELRS passthrough: %s, UART6 <-> UART4 at %u baud until reset\n",
-               download ? "ROM download mode" : "normal boot", baud);
+static void uart6_open(uint32_t baud) {
     RCC->APB2ENR |= RCC_APB2ENR_USART6EN;
     (void)RCC->APB2ENR;
     uart_init(USART6, UART6_TX, UART6_RX, UART6_AF, baud);
-    uart_init(ELRS_UART, ELRS_TX, ELRS_RX, ELRS_AF, baud);
-    pin_output(ELRS_BOOT, !download, true);
-    pin_output(ELRS_EN, false, true);
-    delay_ms(ELRS_RESET_LOW_MS);
-    pin_write(ELRS_EN, true);
-    // BOOT stays low in download mode: a blank part resets itself (RTC watchdog
-    // after "invalid header") and must land back in the loader every time.
-    delay_ms(100);  // EN releases about 10 ms later; the ROM samples BOOT then
-    // 16-byte hardware FIFOs (FIFOEN only while UE = 0) and a ring buffer per
-    // direction, so neither side ever waits on the other.
-    USART_TypeDef *const ports[2] = { USART6, ELRS_UART };
-    for (int i = 0; i < 2; i++) {
-        ports[i]->CR1 &= ~USART_CR1_UE;
-        ports[i]->CR1 |= USART_CR1_FIFOEN | USART_CR1_UE;
-    }
+}
+
+// Copies bytes between UART6 and u until reset.
+static void uart6_bridge(USART_TypeDef *u) {
+    // 16-byte hardware FIFOs and a ring buffer per direction, so neither side
+    // ever waits on the other.
+    USART_TypeDef *const ports[2] = { USART6, u };
+    for (int i = 0; i < 2; i++) uart_fifo_on(ports[i]);
     static uint8_t ring[2][1024];
     uint32_t head[2] = { 0, 0 }, tail[2] = { 0, 0 };  // ring[i] carries ports[i] -> ports[1 - i]
     leds(false, false, true);
@@ -1786,6 +2225,30 @@ static void elrs_bridge(bool download) {
             }
         }
     }
+}
+
+// 'u': Inertial Sense tools on UART6 reach the module's UART0, until reset.
+static void ins_bridge(void) {
+    con_printf("[INFO] IMX-6 passthrough: UART6 <-> UART5 at %u baud until reset\n", ins_baud);
+    ins_open_uart(ins_baud);
+    uart6_open(ins_baud);
+    uart6_bridge(UART5);
+}
+
+static void elrs_bridge(bool download) {
+    uint32_t baud = download ? 115200u : 420000u;
+    con_printf("[INFO] ELRS passthrough: %s, UART6 <-> UART4 at %u baud until reset\n",
+               download ? "ROM download mode" : "normal boot", baud);
+    uart6_open(baud);
+    uart_init(ELRS_UART, ELRS_TX, ELRS_RX, ELRS_AF, baud);
+    pin_output(ELRS_BOOT, !download, true);
+    pin_output(ELRS_EN, false, true);
+    delay_ms(ELRS_RESET_LOW_MS);
+    pin_write(ELRS_EN, true);
+    // BOOT stays low in download mode: a blank part resets itself (RTC watchdog
+    // after "invalid header") and must land back in the loader every time.
+    delay_ms(100);  // EN releases about 10 ms later; the ROM samples BOOT then
+    uart6_bridge(ELRS_UART);
 }
 
 // ---- Run ----
@@ -1808,6 +2271,7 @@ static void run(void) {
     test_spi_imu();
     test_ins();
     test_adc();
+    test_sens1_rail();
     test_elrs();
 #ifndef STACKED_SAFE
     test_can();
@@ -1818,6 +2282,9 @@ static void run(void) {
     test_ext_pins();
     test_carrier_translators();
 #else
+    pin_input(ORIN_RX, PullNone);
+    delay_us(50);
+    info("Carrier", pin_read(ORIN_RX) ? "attached, Orin running" : "none, or its Orin is off");
     con_puts("[INFO] Stack-safe exclusions: CAN drive, connector/microSD drive, carrier-translator checks\n");
 #endif
     test_leds();
@@ -1828,7 +2295,13 @@ static void run(void) {
     con_puts("Not covered: USB, CAN bus traffic, microSD cards, P5V_AUX voltage, connector opens.\n");
 #endif
     con_puts("Press 'r' to run again, 'p' for ELRS flashing passthrough, 'c' for ELRS CRSF passthrough,\n");
-    con_puts("'i' for the IMX-6 deep test, 's' for live IMX-6 data, 'x' for IMX-6 SET_DATA checks. ('g' tries to enable G9 data ready: crashes firmware 3.1.1.0)\n");
+    con_puts("'f' to format a microSD card that is not FAT32, which erases it.\n");
+#ifndef STACKED_SAFE
+    con_puts("'k' for the J2-J10 CAN cable test, 'd' for a microSD card, 'w' for the connector walk.\n");
+#endif
+    if (ins_fitted) {
+        con_puts("IMX-6: 'i' deep test, 's' live data, 'g' enable G9 data ready, 'u' UART passthrough, 'x' SET_DATA over SPI checks.\n");
+    }
     leds(fails != 0u, fails == 0u, false);
 }
 
@@ -1844,6 +2317,7 @@ int main(void) {
     (void)RCC->APB1LENR;
 
     time_init();
+    pin_output(ORIN_TX, true, false);
     pin_output(LED_RED, false, false);
     pin_output(LED_GREEN, false, false);
     pin_output(LED_BLUE, false, false);
@@ -1856,12 +2330,24 @@ int main(void) {
     uint32_t blink = now_ms();
     while (1) {
         int key = uart_getc(CONSOLE);
+        if (key >= 'a' && key <= 'z') con_printf("[CMD] %c\n", key);  // check.py waits for this
         if (key == 'r') run();
         if (key == 'p' || key == 'c') elrs_bridge(key == 'p');
-        if (key == 'i') ins_deep();
-        if (key == 'g') ins_enable_drdy();
-        if (key == 'x') ins_set_tests();
-        if (key == 's') ins_live();
+        if (key == 'f') sd_format();
+#ifndef STACKED_SAFE
+        if (key == 'k') can_cable_test();
+        if (key == 'd') sd_test();
+        if (key == 'w') connector_walk();
+#endif
+        if (ins_fitted) {
+            if (key == 'i') ins_deep();
+            if (key == 'g') ins_enable_drdy();
+            if (key == 'x') ins_set_tests();
+            if (key == 's') ins_live();
+            if (key == 'u') ins_bridge();
+        } else if (key == 'i' || key == 'g' || key == 'x' || key == 's' || key == 'u') {
+            con_puts("[INFO] no IMX-6 on this board\n");
+        }
         if ((uint32_t)(now_ms() - blink) >= 500u) {  // heartbeat on the result LED
             blink = now_ms();
             if (fails) GPIOE->ODR ^= 1u << LED_RED.pin;

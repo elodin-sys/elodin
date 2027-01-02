@@ -1,4 +1,8 @@
-{lib, ...}: {
+{
+  config,
+  lib,
+  ...
+}: {
   # Add double-dtb-buffer-size patch to systemd-boot to provide
   # space for the addition of larger device tree blobs during boot
   # as of 2026-01 this is required for booting over usb
@@ -57,6 +61,9 @@
     "sd_mod"
   ];
 
+  # Loaded by flash-mcu while it enters the STM32 bootloader.
+  boot.extraModulePackages = [(config.boot.kernelPackages.callPackage ../kernel/mcu-boot {})];
+
   # Avoids a bunch of extra modules we don't have in the tegra_defconfig, like "ata_piix",
   disabledModules = ["profiles/all-hardware.nix"];
 
@@ -70,4 +77,41 @@
 
   # Configure device tree for Orin NX devkit (p3767-0000)
   hardware.deviceTree.name = "tegra234-p3767-0000-aleph.dtb";
+
+  # The kernel's Aleph device tree describes an older carrier, with a PCAL6408 at
+  # 0x20. EL0001 v4 has a TCAL9539 at 0x74, and a USB PD controller at 0x20.
+  hardware.deviceTree.overlays = [
+    {
+      name = "el0001-v4-gpio-expander";
+      dtsText = ''
+        /dts-v1/;
+        /plugin/;
+        / { compatible = "elodin,job+p3767-0000"; };
+
+        &job_gpio_expander { status = "disabled"; };
+
+        &gen2_i2c {
+          el0001_expander: gpio@74 {
+            compatible = "nxp,pcal9535";
+            reg = <0x74>;
+            gpio-controller;
+            #gpio-cells = <2>;
+            gpio-line-names = "FAN_EN", "FAN_FLG", "CAM0_EN", "CAM0_FLG",
+              "CAM1_EN", "CAM1_FLG", "USBC1_EN", "USBC1_FLG",
+              "USBC3_PG", "PG_5V", "PG_3V3", "PG_3V3_STBY";
+
+            /* The open-drain fault flags have no pull-ups on the board. */
+            fault-flags-hog {
+              gpio-hog;
+              gpios = <1 0x10>, <3 0x10>, <5 0x10>, <7 0x10>;
+              input;
+            };
+          };
+        };
+
+        &job_reg_csia_5v { gpio = <&el0001_expander 2 0>; };
+        &job_reg_csib_5v { gpio = <&el0001_expander 4 0>; };
+      '';
+    }
+  ];
 }

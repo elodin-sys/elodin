@@ -1,3 +1,5 @@
+mod check;
+
 use std::{fmt::Display, net::SocketAddr, sync::OnceLock};
 
 use db_macros::AsVTable;
@@ -11,6 +13,10 @@ static LOGO_PNG: &[u8] = include_bytes!("./logo.png");
 
 #[stellarator::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--check") {
+        std::process::exit(i32::from(!check::run()));
+    }
+
     print_padding();
     print_logo();
     print_padding();

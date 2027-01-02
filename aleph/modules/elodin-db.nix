@@ -6,7 +6,10 @@
 }: let
   elodin-db = pkgs.elodin-db;
   cfg = config.services.elodin-db;
-  assetsFlag = lib.optionalString (cfg.assetsDir != null) " --assets ${cfg.assetsDir}";
+  assetsFlag = lib.concatMapStrings (dir: " --assets ${dir}") (
+    lib.optional cfg.alephSchematic ../assets
+    ++ lib.optional (cfg.assetsDir != null) cfg.assetsDir
+  );
 
   # The shared asset root is normally created (tmpfiles) and populated
   # (elodin-assets-seed.service) by the `elodin` module. Those only exist when
@@ -56,6 +59,14 @@ in {
       default = "/db";
       description = ''
         The parent path for the elodin-db output directory.
+      '';
+    };
+    alephSchematic = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Whether new databases open in the Editor with the Aleph view: attitude,
+        sensors, power and the STM32 log (aleph/assets/schematics/main.kdl).
       '';
     };
     assetsDir = lib.mkOption {

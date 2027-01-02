@@ -32,6 +32,8 @@ in {
     wantedBy = ["network-pre.target"];
   };
   networking.dhcpcd.enable = true;
+  # It sometimes ignores the stop request, and held up reboots for 90 s.
+  systemd.services.dhcpcd.serviceConfig.TimeoutStopSec = 5;
   networking.wireless.iwd = {
     enable = true;
     settings = {
@@ -43,7 +45,10 @@ in {
       };
     };
   };
-  # Disable all the power saving features. They all negatively impact reliability.
+  # Two drivers claim the RTL8822CE. Keep the kernel's own, rtw88.
+  boot.blacklistedKernelModules = ["rtl8822ce"];
+  # Disable all the power saving features of Intel cards. They all negatively impact
+  # reliability. Not for rtw88: without them its latency is 4 times higher.
   boot.extraModprobeConfig = ''
     options iwlwifi power_save=0 uapsd_disable=1 d0i3_disable=1
     options iwlmvm power_scheme=1

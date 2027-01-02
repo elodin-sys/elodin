@@ -4,14 +4,8 @@
 
 #include <deque>
 
+// No arch_irq_save: the bridge must never mask the USART interrupt.
 #define ARCH_H
-static U32 arch_irq_save(void) {
-    return 0u;
-}
-
-static void arch_irq_restore(U32 state) {
-    (void)state;
-}
 
 struct UartModel {
     U32 cr1 = 0u;

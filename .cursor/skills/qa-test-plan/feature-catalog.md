@@ -251,13 +251,12 @@
 ## 18. Aleph Flight Computer & Flight Software
 
 ### 18.1 AlephOS (NixOS on Jetson Orin)
-- **Access** — Serial console over left USB-C (115200, `root:root`); SSH over USB-C Ethernet gadget (`fde1:2240:a1ef::1`); WiFi via first-boot `aleph-setup` wizard (`iwctl`), then `aleph-XXXX.local` mDNS SSH; sensor HTTP streams (`curl localhost:2248/component/stream/accel/1`); ES01 hardware datasheet.
+- **Access** — Serial console over USB-C3, from a USB-A port (115200, `root:root`); SSH over USB-C1, the Ethernet gadget (`fde1:2240:a1ef::1`); WiFi via first-boot `aleph-setup` wizard (`iwctl`), then `aleph-XXXX.local` mDNS SSH; sensor values and stack check with `aleph-status`; port pictures and pinouts in the setup guide.
 - **Deployment** — `./deploy.sh` (build, copy store paths, activate, bootloader entry) with custom `user@host`, SSH options, and `-c` named configurations (`base`, `c-blinky`, `sensor-fw`, `m10q`, `m9n`); `nix run .#deploy`; bootloader rollback via boot menu; user template flake (`aleph/template/`).
-- **Recovery** — `nix build .#packages.aarch64-linux.sdimage`, USB boot (F11) + `aleph-installer` to internal SSD; **Inscriber** cross-platform flasher (zstd on-the-fly decompression, interactive drive selection or `--disk`, progress/ETA, macOS `diskutil` / Linux `lsblk`); RP2040 debugprobe flashing (drag `debugprobe.uf2`).
+- **Recovery** — `nix build .#packages.aarch64-linux.sdimage`, USB boot (F11) + `aleph-installer` to internal SSD; **Inscriber** cross-platform flasher (zstd on-the-fly decompression, interactive drive selection or `--disk`, progress/ETA, macOS `diskutil` / Linux `lsblk`); flight controller debug probe recovery (`fsw/probe/README.md`).
 - **Initrd flash over USB-C** — Recommended bare-board / unbootable recovery: `nix build .#packages.x86_64-linux.flash-initrd` then `sudo ./result/flash-initrd` writes QSPI UEFI and installs NixOS to NVMe from Force Recovery (NVIDIA APX); serial console on the leftmost USB-C is the device-side error log.
 - **NixOS service modules** — `elodin-db` (port 2240; `dbUniqueOnBoot` timestamped-vs-persistent DBs; `--assets /var/lib/elodin/assets` for portable recordings), `serial-bridge`, `mekf`, `msp-osd` (with `autoRecord`), `elodinsink`/GStreamer video, `tegrastats-bridge` (1 Hz SoC telemetry), `udp-component-broadcast`/receive, `sensor-fw` (GPS model option), `c-blinky`, alternate kernel option.
-- **MCU operations** — `[firmware]-flash` one-shot services (BOOT0/NRST GPIO + `stm32flash` on `/dev/ttyTHS1`, then start serial-bridge); onboard `reset-mcu` (app/bootloader/NRST/BOOT0) and `flash-mcu --bin/--elf`; STM32H747 UART bootloader timing and Tegra `ttyTHS*` `stty` quirks documented; probe-rs flashing from a host (`cargo rrb fw`, `probe-rs erase/reset`).
-- **Betaflight on Aleph FC** — Flash patched Betaflight ELF via probe-rs (`--chip STM32H747IITx`), configure at app.betaflight.com; reference 7-inch quad BOM.
+- **MCU operations** — `[firmware]-flash` one-shot services (BOOT0/NRST GPIO, `aleph_mcu_boot` module, `stm32flash` on `/dev/ttyTHS1`, then start serial-bridge); onboard `reset-mcu` (app/bootloader/NRST/BOOT0) and `flash-mcu --bin/--elf`; STM32H747 UART bootloader timing and Tegra `ttyTHS*` `stty` quirks documented; probe-rs flashing from a host (`cargo rrb fw`, `probe-rs erase/reset`).
 
 ### 18.2 Flight Software Components (`fsw/`)
 - **sensor-fw (STM32H747 firmware)** — Dual BMI270 IMUs (1600 Hz I2C/SPI), BMM350 mag (~400 Hz), BMP581 baro (~50 Hz), optional u-blox GPS (M10Q/M9N, 5 Hz NAV-PVT), optional QMC5883L compass; FRD body frame; coning/sculling pre-integration (2-sample Bortz); decimation to ~770 Hz; COBS + EL-frame UART at 1 Mbaud (Log/GpsRecord/CompassRecord/ImuRecord kinds + legacy kindless baro/voltage records); SD-card blackbox (`DATA.BIN`, converted to CSV by `fsw/blackbox`).
@@ -276,10 +275,13 @@
 - **video-streamer** — Re-encodes a video file to H.264 (`--encoder`, default `libopenh264`) and streams it into Elodin-DB.
 - **rtsp-streamer** — Pulls an RTSP H.264 camera and writes Annex-B frames into Elodin-DB.
 - **tegrastats-bridge** — 1 Hz Orin CPU, GPU, and thermal telemetry into Elodin-DB.
-- **Rev 6 FC probe** — Bare-metal STM32G0 debug probe (`fsw/probe`): CMSIS-DAP v2 SWD to the H747 plus CDC UART3/UART6 consoles; `blinky` first-light image; DFU or SWD flash.
-- **Rev 6 H747 self-test** — `fsw/selftest` checks MCU, clocks, sensors, F-RAM, power, CAN, and connectors; `--stacked` safe mode skips CAN/connector/microSD/carrier-translator drives; UART3 console at 115200.
+- **Rev 7 FC probe** — Bare-metal STM32G0 debug probe (`fsw/probe`): CMSIS-DAP v2 SWD to the H747 plus CDC UART3/UART6 consoles, lossless at 921600 baud; `DAP_Vendor2` board checks (VBUS, Type-C, hub, option bytes); `blinky` first-light image; DFU or SWD flash.
+- **Rev 7 H747 self-test** — `fsw/selftest` checks MCU, clocks, sensors, F-RAM, power, CAN, and connectors, and the optional IMX-6 over SPI2 and UART5 (`check.py --imx6 yes|no|auto`); `--stacked` safe mode skips CAN/connector/microSD/carrier-translator drives; UART3 console at 115200.
 - **ExpressLRS 4.1** — `fsw/elrs/build.sh` / `flash.sh` flash ExpressLRS 4.1.0 onto the onboard ESP32-C3 through the probe UART6 passthrough.
-- **Stacked bring-up** — `fsw/bringup-stacked.sh` keeps Ethernet-gadget and FC/debug USB-C attached through G0 DFU, stack-safe H747 test, ELRS, and post-flash verification; then standard `aleph/deploy.sh`.
+- **ExpressLRS link test** — `fsw/elrs/link_test.py` binds the onboard receiver to a USB bench Nomad (`fsw/elrs/nomad.sh`) and checks stick data, link quality and RSSI over the air.
+- **One-shot bring-up** — `fsw/bringup-stacked.sh`, without options, finds and brings up a flight controller, alone or stacked: G0 DFU, probe checks, stack-safe H747 test, ELRS, radio link test with a bench Nomad, AlephOS deploy, `sensor-fw` flashing by the Orin, reboot, `aleph-status --check`. Ends in `BRINGUP_HEALTH=pass|fail`. `fsw/BRINGUP.md` has the connections and the bench procedure.
+- **Stack health check** — `aleph-status --check` on Aleph judges live Elodin-DB data (IMUs, IMX-6, barometers, attitude filter, power), the USB, SPI, CAN and interrupt links to the STM32, the carrier rails and PD controllers, NVMe, Wi-Fi, fan and services. Ends in `STACK_CHECK=pass|fail`.
+- **Aleph Editor view** — new flight databases open with attitude, sensors, power and the STM32 log.
 
 ## 19. Example Simulations & Reference Use Cases
 
@@ -357,7 +359,7 @@
 - **Agentic QA plans** — `.cursor/skills/qa-test-plan/` skill + template: markdown test cases with exact shell steps and objective pass criteria; ID areas (SDK, SIM, DB, EDITOR, RUST, LINT, ALEPH), priorities P0–P2, modes `agent`/`agent+visual`/`manual`. Ready-to-run suites live under the skill folder (`examples/`, `elodin-db/`, `elodin-editor/`; examples cases use `EX-*`). Instantiated plans and run reports are dated copies under gitignored `ai-context/qa-test-plan/<yyyy-mm-dd>-<release>/`; execution rules are embedded in each plan. Live `elodin run` cases still group-kill because some sims keep serving after `max_ticks`.
 - **Release workflow** — `release/v$VERSION` branch + PR, `just version`, `just tag`, `just wait-for-release`, `just promote` (manual PyPI wheel publish via `uv publish`), `just public-changelog` (generates docs changelog + version check), post-release alpha bump (`semver-cli`); pre-release tagging variant. Tag pushes also run cargo-dist on self-hosted runners and publish wheels to PyPI from GitHub Actions; main pushes dry-run the release build.
 - **Docs site** — Zola static site (`docs/public/`, AdiDoks theme): local `zola serve`, GitHub Pages auto-deploy on main, PR preview URLs with auto-comment/cleanup, manual workflow dispatch, `just encode` H.264+AV1 video assets and `just encode-tile` example-gallery clips (from `docs/public/`).
-- **Learning resources** — VIDEOS.md YouTube index (dev intro, headless capture, Tracy walkthrough); docs.elodin.systems; ES01 datasheet redirect.
+- **Learning resources** — VIDEOS.md YouTube index (dev intro, headless capture, Tracy walkthrough); docs.elodin.systems.
 - **Branch regression skill** — `.cursor/skills/branch-regression/` A/B-runs examples on two branches in the native and wasm editors (exit codes, logs, screenshots).
 - **Deep PR review skill** — `.cursor/skills/deep-pr-review/` maps a pull request's effects across the stack, then builds base and head in scratch worktrees and A/B tests them, performance first (`ab.py`).
 

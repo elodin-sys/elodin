@@ -13,7 +13,9 @@
 #define ARCH__NVIC_ISER    ARCH__REG32(0xE000E100UL)
 #define ARCH__NVIC_ICER    ARCH__REG32(0xE000E180UL)
 #define ARCH__NVIC_ICPR    ARCH__REG32(0xE000E280UL)
-#define ARCH__NVIC_IPR(irq_) (*(volatile U8 *)(0xE000E400UL + (irq_)))
+#define ARCH__NVIC_ISPR    ARCH__REG32(0xE000E200UL)
+// ARMv6-M takes only word accesses here; a byte write is lost.
+#define ARCH__NVIC_IPR(irq_) ARCH__REG32(0xE000E400UL + ((irq_) & ~3u))
 
 #define ARCH__SCB_ICSR     ARCH__REG32(0xE000ED04UL)
 #define ARCH__SCB_VTOR     ARCH__REG32(0xE000ED08UL)
@@ -101,13 +103,20 @@ static inline void arch_irq_enable(Arch_Irq irq) {
 static inline void arch_irq_disable(Arch_Irq irq) {
     if (!arch_irq_valid(irq)) return;
     ARCH__NVIC_ICER = 1u << (U32)irq;
+    __asm volatile ("dsb\nisb" ::: "memory");  // not taken past this point
+}
+
+static inline void arch_irq_pend(Arch_Irq irq) {
+    if (!arch_irq_valid(irq)) return;
+    ARCH__NVIC_ISPR = 1u << (U32)irq;
 }
 
 static inline void arch_irq_set_priority(Arch_Irq irq, U8 priority) {
     if (!arch_irq_valid(irq)) return;
 
-    U8 mask = (1u << ARCH__NVIC_PRIO_BITS) - 1u;
-    ARCH__NVIC_IPR((U32)irq) = (priority & mask) << (8u - ARCH__NVIC_PRIO_BITS);
+    U32 mask = (1u << ARCH__NVIC_PRIO_BITS) - 1u;
+    U32 shift = ((U32)irq & 3u) * 8u + (8u - ARCH__NVIC_PRIO_BITS);
+    ARCH__NVIC_IPR((U32)irq) = (ARCH__NVIC_IPR((U32)irq) & ~(mask << shift)) | ((priority & mask) << shift);
 }
 
 static inline void arch_irq_disable_all(void) {

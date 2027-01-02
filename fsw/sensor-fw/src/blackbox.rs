@@ -18,7 +18,7 @@ type File<'a> =
 const RESET_PERIOD: fugit::MicrosDuration<u32> = fugit::MicrosDuration::<u32>::millis(100);
 const MIN_CLUSTER_SIZE: usize = 512 * 8;
 
-pub use ::blackbox::{CompassRecord, GpsRecord, ImuRecord, Record};
+pub use ::blackbox::*;
 
 pub struct SdmmcFs {
     sdmmc: sdmmc::Sdmmc,
@@ -230,6 +230,10 @@ impl Blackbox<'_> {
                 defmt::warn!("Failed to write record: {}", err);
             }
         }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.files.is_some()
     }
 
     pub fn needs_reset(&self, now: Instant) -> bool {

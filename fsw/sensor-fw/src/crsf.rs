@@ -41,6 +41,7 @@ pub enum FrameType {
     LinkStatisticsRx = 0x1C,
     LinkStatisticsTx = 0x1D,
     Attitude = 0x1E,
+    DeviceInfo = 0x29,
 }
 
 #[derive(Debug, defmt::Format)]
@@ -135,6 +136,7 @@ impl TryFrom<u8> for FrameType {
             0x1C => Ok(FrameType::LinkStatisticsRx),
             0x1D => Ok(FrameType::LinkStatisticsTx),
             0x1E => Ok(FrameType::Attitude),
+            0x29 => Ok(FrameType::DeviceInfo),
             _ => Err(InvalidFrameType),
         }
     }
@@ -147,6 +149,12 @@ pub struct CrsfReceiver {
     frame_start_time: Instant,
     channel_data: [u16; CRSF_MAX_CHANNEL],
     last_frame_time: Instant,
+    /// Valid frames since power-up
+    pub frames: u32,
+    /// Percent, of the last link statistics
+    pub link_quality: u8,
+    /// dBm, of the last link statistics
+    pub rssi: f32,
 }
 
 pub trait SerialIo:
@@ -168,6 +176,9 @@ impl CrsfReceiver {
             frame_start_time: Instant::from_ticks(0),
             channel_data: [RC_MID; CRSF_MAX_CHANNEL],
             last_frame_time: Instant::from_ticks(0),
+            frames: 0,
+            link_quality: 0,
+            rssi: 0.0,
         }
     }
 
@@ -294,16 +305,40 @@ impl CrsfReceiver {
             return Err(Error::InvalidCrc);
         }
 
-        if let FrameType::RcChannelsPacked = frame_type {
-            // RC data is 22 bytes
-            let payload = (&self.frame_buffer[3..25]).try_into().unwrap();
-            let rc_channels = RcChannels::from_bytes(payload);
-            self.channel_data = rc_channels.into();
-            defmt::trace!("RC channels: {}", self.channel_data);
+        match frame_type {
+            FrameType::RcChannelsPacked => {
+                // RC data is 22 bytes
+                let payload = (&self.frame_buffer[3..25]).try_into().unwrap();
+                let rc_channels = RcChannels::from_bytes(payload);
+                self.channel_data = rc_channels.into();
+                defmt::trace!("RC channels: {}", self.channel_data);
+            }
+            FrameType::LinkStatistics => {
+                self.rssi = -(self.frame_buffer[3] as f32);
+                self.link_quality = self.frame_buffer[5];
+            }
+            _ => {}
         }
+        self.frames = self.frames.wrapping_add(1);
         self.last_frame_time = now;
         self.frame_pos = 0;
         Ok(())
+    }
+
+    /// Asks the receiver to identify itself, which it does with or without a transmitter.
+    pub fn ping(&mut self) {
+        const DEVICE_PING: u8 = 0x28;
+        const BROADCAST: u8 = 0x00;
+        const FLIGHT_CONTROLLER: u8 = 0xC8;
+        let body = [DEVICE_PING, BROADCAST, FLIGHT_CONTROLLER];
+        let _ = self.io.write_all(&[
+            CRSF_SYNC_BYTE,
+            body.len() as u8 + 1,
+            body[0],
+            body[1],
+            body[2],
+            crc8_dvb_s2(&body),
+        ]);
     }
 
     pub fn is_connected(&self, now: Instant) -> bool {

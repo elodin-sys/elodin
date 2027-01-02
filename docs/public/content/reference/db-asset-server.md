@@ -98,7 +98,7 @@ The active schematic is stored as an asset (default `schematics/main.kdl`) and p
 
 ### Which files are copied
 
-A new database records its source `assets/` folders (`$ELODIN_ASSETS` or `--assets`, otherwise `./assets`, the simulation's `assets/`, then the nearest `assets/` above it) and copies only what its schematics use:
+A new database records its source `assets/` folders (`$ELODIN_ASSETS` or `--assets`, which can be repeated, otherwise `./assets`, the simulation's `assets/`, then the nearest `assets/` above it) and copies only what its schematics use:
 
 - every `.kdl` schematic in the source folders
 - each file a stored schematic references: meshes, icons, map overlays, effect files and their sprite textures, the skybox manifest plus the active skybox's cubemap, and the whole directory of a `terrain path=` tileset

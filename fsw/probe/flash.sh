@@ -16,21 +16,6 @@ DAP_SERIAL=${DAP_SERIAL:-}
 # reset in case a board still has the ROM sampling that pin.
 FLASH_LAUNCH='mww 0xE000ED08 0x08000000; set _sp [mrw 0x08000000]; set _pc [expr {[mrw 0x08000004] & 0xfffffffe}]; reg msp $_sp; reg pc $_pc; resume'
 
-# Earlier firmware cleared nBOOT_SEL so the ROM sampled PA14/BOOT0. The board
-# no longer has a button and PA14 is SWCLK, so restore the factory setting.
-OPT_FACTORY='set _optr [mrw 0x40022020]
-if {($_optr & 0xff) != 0xaa} {
-    echo [format "option bytes: RDP is not level 0 (FLASH_OPTR=0x%08x); refusing" $_optr]
-    shutdown error
-}
-if {($_optr & 0x01000000) != 0} {
-    echo [format "option bytes: factory boot config (FLASH_OPTR=0x%08x)" $_optr]
-} else {
-    echo [format "option bytes: FLASH_OPTR=0x%08x, setting nBOOT_SEL" $_optr]
-    stm32l4x option_write 0 0x20 0x01000000 0x01000000
-    stm32l4x option_load 0
-}'
-
 cd "$(dirname "$0")"
 
 usage() {
@@ -40,7 +25,6 @@ usage:
   ./flash.sh flash [target-or-elf]   flash over SWD + verify + run; default dap
   ./flash.sh detach                  send a running dap image to ROM DFU
   ./flash.sh reset                   reset + run already-flashed image
-  ./flash.sh optbytes                restore the factory boot config (nBOOT_SEL=1)
   ./flash.sh rtt [target-or-elf]     serve RTT channel 0 on localhost:9090
   ./flash.sh info                    read target ID / flash info / vectors
   ./flash.sh probe                   show OpenOCD version
@@ -50,8 +34,9 @@ DFU, or uses the ROM directly (a blank part boots to it). SWD commands need an
 external CMSIS-DAP probe on TP1 (SWCLK), TP2 (SWDIO) and GND; the probe's NRST
 is not brought out. `blinky` has no USB, so flashing it over DFU leaves only
 SWD to get back. With more than one probe on the bus, set DAP_SERIAL. SWD and
-a running dap image use it. The ROM does not keep that serial, so a board
-already in DFU is flashed only when it is the only ROM device.
+a running dap image use it. The ROM does not keep that serial, so a probe
+already in DFU is flashed only when it is the only one. Probes are told from
+other STM32 ROMs, such as this board's H747, by their place on hub port 2.
 
 env:
   OPENOCD=openocd        OpenOCD executable
@@ -169,17 +154,6 @@ flash() {
         -c 'shutdown'
 }
 
-optbytes() {
-    openocd_probe \
-        -c 'init' \
-        -c 'halt' \
-        -c 'flash probe 0' \
-        -c "$OPT_FACTORY" \
-        -c 'reset halt' \
-        -c "$FLASH_LAUNCH" \
-        -c 'shutdown'
-}
-
 require_dfu_util() {
     if ! command -v "$DFU_UTIL" >/dev/null 2>&1; then
         echo "$DFU_UTIL not found; brew install dfu-util" >&2
@@ -192,6 +166,12 @@ require_dfu_util() {
 dfu_list() {
     "$DFU_UTIL" -l -d "$1" 2>/dev/null | grep -i "found $2" |
         { if [ "${3:-}" = filter ] && [ -n "$DAP_SERIAL" ]; then grep "serial=\"$DAP_SERIAL\""; else cat; fi; }
+}
+
+# ROM DFU devices on port 2 of a hub, one line each. The leading comma limits the
+# match to DFU mode, so no run-time device can be picked up.
+rom_list() {
+    dfu_list ",$DFU_DEVICE" dfu | grep 'alt=0,' | grep 'path="[^"]*\.2"' || true
 }
 
 dfu_present() {
@@ -250,19 +230,15 @@ dfu() {
         path=$(dap_path)
         echo "dap image at $DAP_DEVICE port $path: detaching into ROM DFU" >&2
         dfu_download "$DAP_DEVICE,$DFU_DEVICE" "$path"
-    elif dfu_present "$DFU_DEVICE" dfu; then
-        path=""
-        if [ -n "$DAP_SERIAL" ]; then
-            list=$(dfu_list "$DFU_DEVICE" dfu)
-            if [ "$(printf '%s\n' "$list" | grep -c .)" -gt 1 ]; then
-                echo "several ROM DFU devices; the ROM does not keep the runtime serial. Leave one board in DFU." >&2
-                exit 1
-            fi
-            path=$(printf '%s\n' "$list" | sed -n 's/.*path="\([^"]*\)".*/\1/p')
+    elif [ -n "$(rom_list)" ]; then
+        list=$(rom_list)
+        if [ "$(printf '%s\n' "$list" | grep -c .)" -gt 1 ]; then
+            echo "several probes in ROM DFU; the ROM does not keep the runtime serial. Leave one board in DFU." >&2
+            exit 1
         fi
-        dfu_download "$DFU_DEVICE" "$path"
+        dfu_download ",$DFU_DEVICE" "$(printf '%s\n' "$list" | sed -n 's/.*path="\([^"]*\)".*/\1/p')"
     else
-        echo "no dap image at $DAP_DEVICE and no ROM DFU at $DFU_DEVICE" >&2
+        echo "no dap image at $DAP_DEVICE and no ROM DFU at $DFU_DEVICE on a hub port 2" >&2
         exit 1
     fi
 
@@ -323,9 +299,6 @@ flash)
     ;;
 reset)
     reset_run
-    ;;
-optbytes)
-    optbytes
     ;;
 dfu)
     dfu "${2:-dap}"

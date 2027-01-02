@@ -16,13 +16,13 @@ in {
     serialPort = lib.mkOption {
       type = lib.types.str;
       default = "/dev/ttyTHS1";
-      description = "Serial device used for the Aleph STM32 board-to-board link.";
+      description = "Serial device the STM32 sends its records to. sensor-fw uses USB, c-blinky the UART.";
     };
 
     baudRate = lib.mkOption {
       type = lib.types.int;
       default = 115200;
-      description = "Baud rate used when opening the Aleph STM32 board-to-board serial device.";
+      description = "Baud rate of the serial device. USB ignores it.";
     };
 
     gpsClockSource = lib.mkOption {

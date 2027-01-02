@@ -34,7 +34,7 @@ elodin-db run <bind_addr> <data_dir> [--config <lua_file>] [--assets <dir>] [--l
 | `bind_addr` | `[::]:2240` | Listen address (IPv4/IPv6 + port) |
 | `data_dir` | `$HOME/.local/share/elodin/db` | Storage directory |
 | `--config` | `libs/db/examples/db-config.lua` | Lua configuration script |
-| `--assets` | `/var/lib/elodin/assets` | Source `assets/` tree to ingest on **fresh** DB create (overrides `ELODIN_ASSETS`) |
+| `--assets` | `/var/lib/elodin/assets` | Source `assets/` tree to ingest on **fresh** DB create (overrides `ELODIN_ASSETS`). Repeatable: trees are merged, the first wins |
 | `--log-level` | `warn` | Log verbosity: error, warn, info, debug, trace |
 | `--read-only` | | Open an existing database read-only. Time-series files are mapped read-only and client writes (Impeller and gRPC) are rejected. Cannot be combined with `--follows`, `--reset`, or `--start-timestamp`. Asset ingest and HTTP asset uploads are disabled. |
 

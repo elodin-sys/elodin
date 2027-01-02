@@ -10,6 +10,10 @@ pub trait Station {
     /// Scan for wireless networks
     async fn scan(&self) -> zbus::Result<()>;
 
+    /// Whether a scan is running
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn scanning(&self) -> zbus::Result<bool>;
+
     /// Get list of available networks with their signal strength
     fn get_ordered_networks(&self) -> zbus::Result<Vec<(OwnedObjectPath, i16)>>;
 

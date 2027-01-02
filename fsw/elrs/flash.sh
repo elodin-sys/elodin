@@ -3,11 +3,14 @@
 # load the self-test onto the H747, put it in ELRS download passthrough
 # (probe UART6 <-> H747 UART4 <-> ESP32-C3), then run esptool on UART6.
 #
-# usage: ./flash.sh UART3_PORT UART6_PORT [PROBE_SERIAL]
+# usage: ./flash.sh [--unbind] UART3_PORT UART6_PORT [PROBE_SERIAL]
+#   --unbind: only forget the transmitter the receiver is bound to
 #   macOS: /dev/cu.usbmodem<N>3 and /dev/cu.usbmodem<N>5 (same <N>)
 #   Linux: /dev/serial/by-id/usb-*<serial>*-if02 and ...-if04
 
-[ $# -ge 2 ] || { sed -n 2,9p "$0"; exit 2; }
+UNBIND=
+[ "${1:-}" != --unbind ] || { UNBIND=1; shift; }
+[ $# -ge 2 ] || { sed -n 2,10p "$0"; exit 2; }
 U3=$1; U6=$2; SERIAL=${3:-}
 cd "$(dirname "$0")"
 OPENOCD=${OPENOCD:-openocd}
@@ -73,10 +76,16 @@ PY
 echo "== self-test onto the H747"
 ocd "program $SELFTEST_ELF verify reset exit"
 selftest_gate p
-echo "== ESP32-C3 download over $U6"
-"$ESPTOOL" --chip esp32c3 -p "$U6" -b 115200 --before no_reset --after no_reset write_flash -z \
-    --flash_mode dio --flash_freq 40m --flash_size detect \
-    0x0000 build/bootloader.bin 0x8000 build/partitions.bin 0xe000 build/boot_app0.bin 0x10000 build/firmware.bin
+echo "== ESP32-C3 over $U6"
+esp() {
+    "$ESPTOOL" --chip esp32c3 -p "$U6" -b 115200 --before no_reset --after no_reset "$@"
+}
+if [ "$UNBIND" ]; then
+    esp erase_region 0x9000 0x5000  # the settings (NVS) partition
+else
+    esp write_flash -z --flash_mode dio --flash_freq 40m --flash_size detect \
+        0x0000 build/bootloader.bin 0x8000 build/partitions.bin 0xe000 build/boot_app0.bin 0x10000 build/firmware.bin
+fi
 echo "== reset (ESP32-C3 boots ELRS)"
 ocd "init; reset run; exit"
 selftest_gate "" normal

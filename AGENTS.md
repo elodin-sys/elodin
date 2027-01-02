@@ -49,6 +49,7 @@ For in-depth instructions, read the relevant skill file below when working in th
 - **Contributing to the codebase** (building from source, architecture, workspace structure, testing): `.cursor/skills/elodin-dev/SKILL.md`
 - **Rust style** (error types, API design don'ts): `.cursor/skills/rust/SKILL.md`
 - **Aleph flight computer** (AlephOS deployment, NixOS modules, flight software services, firmware): `.cursor/skills/elodin-aleph/SKILL.md`
+- **Aleph stack bring-up** (flash and verify new stacks with one command): `.cursor/skills/aleph-stack-bringup/SKILL.md`
 - **Elodin DB** (running the database, client integrations, replication/follow mode, Lua REPL): `.cursor/skills/elodin-db/SKILL.md`
 - **Elodin Editor** (Bevy/Egui architecture, hot-reload, viewport, telemetry graphs, KDL schematics): `.cursor/skills/elodin-editor-dev/SKILL.md`
 - **Headless editor capture** (Gamescope, screenshots, PipeWire, video capture): `.cursor/skills/elodin-headless-capture/SKILL.md`
