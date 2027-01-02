@@ -36,6 +36,12 @@ flight software, in about 15 minutes. Records are kept in `~/aleph-bringup/`.
    machine: [aleph/README.md](../aleph/README.md#fresh-install--recovery-initrd-flash-over-usb-c).
 2. Set up an aarch64 Linux builder for Nix on this computer, unless it is one.
 3. For the radio test, make a [bench transmitter](#bench-transmitter).
+4. On Linux, allow USB access without root, then plug the USB cables in again:
+
+   ```sh
+   sudo cp fsw/70-aleph.rules /etc/udev/rules.d/
+   sudo udevadm control --reload && sudo udevadm trigger
+   ```
 
 ### Connections
 
@@ -322,6 +328,7 @@ the US (FCC). The port is `/dev/cu.usbserial-*` on macOS and usually
 
 | Symptom | Cause and fix |
 | --- | --- |
+| `LIBUSB_ERROR_ACCESS`, or permission denied on a port | On Linux, install [70-aleph.rules](70-aleph.rules), see "Before the first run" |
 | No probe found | Use a USB-C **data** cable and connect one board. A probe with bad firmware and no USB needs [recovery](probe/README.md#recovery) |
 | `orin=none`, but there is one | Power on J12, then carrier USB-C1. It answers after 40 s: `ping fde1:2240:a1ef::1` |
 | H747 won't attach | `./fsw/selftest/flash.sh --stacked --connect-under-reset`. The script tries this itself |
