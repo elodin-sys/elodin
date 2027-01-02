@@ -18,7 +18,10 @@ ssh aleph-99a2.local                 # Hostname shown by `hostname` command
 
 # Deploy configuration changes
 ./deploy.sh                          # Default: $USER@fde1:2240:a1ef::1
-./deploy.sh root@aleph-99a2.local    # Custom SSH target
+./deploy.sh root@aleph-99a2.local    # Custom SSH target. Options go before it
+
+# Is this stack healthy? On Aleph, lying still
+aleph-status --check
 
 # Build SD image for fresh install
 nix build --accept-flake-config .#packages.aarch64-linux.sdimage
@@ -63,7 +66,7 @@ Configuration is in `aleph/flake.nix`, composed from modules in `aleph/modules/`
 |--------|---------|
 | `c-blinky.nix` | STM32 firmware flash-on-deploy + serial-bridge ordering |
 | `elodin-db.nix` | Elodin-DB telemetry database service |
-| `aleph-serial-bridge.nix` | Sensor data from serial → Elodin-DB |
+| `aleph-serial-bridge.nix` | STM32 records → Elodin-DB, Orin telemetry → STM32 |
 | `mekf.nix` | MEKF attitude estimation service |
 | `msp-osd.nix` | MSP DisplayPort OSD for FPV goggles |
 | `udp-component-broadcast.nix` | UDP component broadcasting |
@@ -106,14 +109,14 @@ These Rust applications in `fsw/` run as NixOS services on Aleph:
 | Application | Path | Purpose |
 |-------------|------|---------|
 | `c-blinky` | `fsw/c-blinky/` | STM32H747 bare-metal LED blink + UART COBS logging |
-| `sensor-fw` | `fsw/sensor-fw/` | STM32H747 firmware: IMU, mag, baro → USB/UART |
+| `sensor-fw` | `fsw/sensor-fw/` | STM32H747 firmware: IMUs, IMX-6, mag, baro → USB |
 | `serial-bridge` | `fsw/serial-bridge/` | Serial port → Elodin-DB (parses EL COBS frames) |
 | `mekf` | `fsw/mekf/` | Sensor fusion for attitude estimation |
 | `msp-osd` | `fsw/msp-osd/` | OSD telemetry display for FPV |
 | `gstreamer` | `fsw/gstreamer/` | H.264 video → Elodin-DB (`elodinsink`) |
 | `video-streamer` | `fsw/video-streamer/` | Video files → AV1 → Elodin-DB |
 | `udp_component_broadcast` | `fsw/udp_component_broadcast/` | Real-time UDP component sharing |
-| `aleph-status` | `fsw/aleph-status/` | System status display |
+| `aleph-status` | `fsw/aleph-status/` | System status display, and `--check` for the whole stack |
 | `aleph-setup` | `fsw/aleph-setup/` | Interactive first-time setup |
 | `blackbox` | `fsw/blackbox/` | Blackbox data processing |
 | `lqr` | `fsw/lqr/` | LQR control system |
@@ -139,23 +142,24 @@ reset-mcu --nrst-low               # Hold NRST low
 reset-mcu --nrst-high              # Release NRST high
 reset-mcu --boot0-high             # Hold BOOT0 high
 
-# Flash firmware (default: UART via stm32flash)
+# Flash firmware over the board-to-board UART
 flash-mcu --bin firmware.bin       # Flash binary to 0x08000000
 flash-mcu --elf firmware.elf       # Flash ELF (objcopy to bin first)
-# Override method: ALEPH_FLASH_MCU_METHOD=swd flash-mcu --elf firmware.elf
 ```
 
-## STM32H747 UART Flashing
+## Flashing and talking to the STM32H747
 
-The STM32 is flashed from the Orin via the ROM UART bootloader using `stm32flash` at 19200 8E1 on `/dev/ttyTHS1`. The NixOS service `c-blinky-flash` handles this automatically during `deploy.sh`.
+The Orin flashes the STM32 through its ROM UART bootloader on `/dev/ttyTHS1`. The `sensor-fw-flash` or `c-blinky-flash` service does it during `deploy.sh`, when the firmware changed. Afterwards `sensor-fw` uses USB: `/dev/serial/by-id/usb-Elodin_Aleph_Flight_Controller-if00`.
 
-**Critical timing requirement**: The STM32H747 ROM bootloader has a narrow interface detection window (~100ms) after NRST release. The `stm32flash` 0x7F sync byte must arrive during this window. If missed, the ROM falls to a dual-core sync handler and hangs forever. The `flash-mcu.sh` UART path handles this with tight timing: NRST low -> BOOT0 high -> NRST release -> 100ms -> stm32flash.
+Three things make or break the bootloader (`aleph/scripts/flash-mcu.py`):
 
-**Tegra UART quirk**: `stm32flash` cannot set termios flags on `ttyTHS*` devices. The script pre-configures the port with `stty` before calling `stm32flash`.
+- **D+ has to be high at reset.** The ROM reads PB15, which is USB D+ to the Orin. If it is low, the ROM ignores the UART forever. The Orin's USB host pulls it low, so `flash-mcu` loads the `aleph_mcu_boot` kernel module, which releases that pull-down.
+- **The sync byte has to follow within 0.3 s**, before a computer on the flight controller's USB-C captures the ROM.
+- **The STM32 must not leave UART1 TX (PA9) floating** while the Orin has the port open. The Orin then receives zeros without end and its watchdog resets it. Every firmware has to drive PA9.
 
-**GPIO mapping** (open-source expansion board):
-- BOOT0: gpiochip0 line 144 (B2B pin 33)
-- NRST: gpiochip0 line 106 (B2B pin 36)
+**GPIO mapping:** BOOT0 is gpiochip0 line 144, NRST line 106, the interrupt line from the STM32 line 85.
+
+The carrier's GPIO expander (TCAL9539 at 0x74, I2C bus 1) comes from a device tree overlay in `aleph/modules/hardware.nix`: the kernel's own device tree describes an older carrier.
 
 ## STM32 Firmware (c-blinky)
 
@@ -171,7 +175,7 @@ The `elodin-db.nix` module defaults to `dbUniqueOnBoot = true`, creating a fresh
 
 Each fresh database records the shared asset root (`services.elodin-db.assetsDir`, default `/var/lib/elodin/assets` — the `ELODIN_ASSETS` tree seeded by the `elodin` module) as its asset source via `elodin-db run --assets` and copies in the files its schematics reference, so a HITL recording carries its schematic assets under `{db}/assets/` and is a complete, portable record: copy the `/db/default-*` directory off the vehicle and serve it anywhere with `elodin-db run`. Set `assetsDir = null` to disable ingest.
 
-Connect from a development machine: `elodin editor <aleph-ip>:2240`
+Connect from a development machine: `elodin editor <aleph-ip>:2240`. New databases open with the Aleph view, `aleph/assets/schematics/main.kdl`. Set `services.elodin-db.alephSchematic = false` for the plain Data Overview.
 
 For SITL work against the same flight stack, `examples/betaflight-sitl/` is the reference SITL example (Betaflight lockstep over UDP, recorded to a portable DB).
 

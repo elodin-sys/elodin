@@ -64,6 +64,11 @@ static const Pin CAN1_RX = { GPIOH, 14 };
 static const Pin CAN2_TX = { GPIOB, 6 };   // U13, J10
 static const Pin CAN2_RX = { GPIOB, 5 };
 
+// UART1 TX to the Orin. Floating, it floods the Orin's UART with break characters
+// until its watchdog bites, so every firmware has to drive it.
+static const Pin ORIN_TX = { GPIOA, 9 };
+static const Pin ORIN_RX = { GPIOA, 10 };  // idles high when an Orin is up, low without a carrier
+
 // Carrier SPI1/UART1 lines that a TXU0204 (U8, U10) drives toward the STM32.
 static const Pin CARRIER_IN[] = { { GPIOG, 11 }, { GPIOD, 7 }, { GPIOA, 10 }, { GPIOG, 10 } };
 static const char *const CARRIER_IN_NAME[] = { "SPI1 SCK PG11", "SPI1 MOSI PD7", "UART1 RX PA10", "SPI1 CS PG10" };

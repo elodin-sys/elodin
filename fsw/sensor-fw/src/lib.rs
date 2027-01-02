@@ -17,24 +17,25 @@ pub mod bmm350;
 pub mod bmp581;
 pub mod bsp;
 pub mod can;
-pub mod command;
 pub mod coning_sculling;
 pub mod crsf;
 pub mod dma;
 pub mod dronecan;
 pub mod dshot;
 pub mod dwt;
-pub mod fm24cl16b;
+pub mod fm25v02a;
 pub mod healing_usart;
 pub mod i2c_dma;
+pub mod imx6;
 pub mod led;
 pub mod monitor;
 pub mod monotonic;
+pub mod orin_link;
+pub mod orin_spi;
 pub mod peripheral;
 pub mod qmc5883l;
 pub mod sdmmc;
 pub mod ubx;
-pub mod usb2513b;
 pub mod usb_serial;
 
 #[global_allocator]

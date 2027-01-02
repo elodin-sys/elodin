@@ -8,6 +8,11 @@ const UPDATE_RATE: u32 = 100;
 const UPDATE_PERIOD: MicrosDuration<u32> =
     MicrosDuration::<u32>::from_ticks(1_000_000 / UPDATE_RATE);
 
+/// The RTC backup cell changes slowly, and reading it costs it a little charge.
+const RTC_PERIOD: MicrosDuration<u32> = MicrosDuration::<u32>::secs(1);
+/// Full charge of the MS421R cell. It takes 2.8 to 3.3 V, and VDD is 3.3 V.
+const RTC_FULL: f32 = 3.1;
+
 /// Monitor for board voltages, currents, and related hardware metrics
 ///
 /// Reads VIN and VBAT voltage levels and 5V AUX current through ADC channels
@@ -15,6 +20,7 @@ const UPDATE_PERIOD: MicrosDuration<u32> =
 pub struct Monitor {
     adc1: adc::Adc<pac::ADC1>,
     adc3: adc::Adc<pac::ADC3>,
+    pwr: pac::PWR,
     vin_channel: u8,
     vbat_channel: u8,
     aux_current_channel: u8,
@@ -22,6 +28,7 @@ pub struct Monitor {
     vbat_divider: f32,
     current_gain: f32, // Conversion factor in A/V
     next_update: Instant,
+    next_rtc_update: Instant,
     pub data: MonitorData,
 }
 
@@ -52,6 +59,7 @@ impl Monitor {
     pub fn new(
         adc1: pac::ADC1,
         adc3: pac::ADC3,
+        pwr: pac::PWR,
         rcc: &pac::RCC,
         vin_channel: u8,
         vbat_channel: u8,
@@ -70,6 +78,7 @@ impl Monitor {
         Self {
             adc1,
             adc3,
+            pwr,
             vin_channel,
             vbat_channel,
             aux_current_channel,
@@ -77,8 +86,17 @@ impl Monitor {
             vbat_divider,
             current_gain,
             next_update: Instant::from_ticks(0),
+            next_rtc_update: Instant::from_ticks(0),
             data: MonitorData::default(),
         }
+    }
+
+    /// Charges the RTC backup cell from VDD, through the STM32's 5 kOhm resistor.
+    fn charge_rtc_cell(&mut self) {
+        self.pwr.cr3.modify(|_, w| w.vbe().clear_bit());
+        self.data.rtc_vbat = self.adc3.read_vbat();
+        let charge = self.data.rtc_vbat < RTC_FULL;
+        self.pwr.cr3.modify(|_, w| w.vbe().bit(charge));
     }
 
     pub fn update(&mut self, now: Instant) -> bool {
@@ -98,15 +116,17 @@ impl Monitor {
         let vbat_voltage = self.adc1.read(self.vbat_channel);
         let vin_voltage = self.adc3.read(self.vin_channel);
         let aux_voltage = self.adc3.read(self.aux_current_channel);
-        let rtc_battery_voltage = self.adc3.read_vbat();
         let cpu_temp = self.adc3.read_temp();
 
         // Apply the scaling
         self.data.vin = vin_voltage * self.vin_divider;
         self.data.vbat = vbat_voltage * self.vbat_divider;
         self.data.aux_current = aux_voltage * self.current_gain;
-        self.data.rtc_vbat = rtc_battery_voltage;
         self.data.cpu_temp = cpu_temp;
+        if now >= self.next_rtc_update {
+            self.next_rtc_update = now + RTC_PERIOD;
+            self.charge_rtc_cell();
+        }
         true
     }
 }

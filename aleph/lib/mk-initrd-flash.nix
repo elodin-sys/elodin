@@ -2,16 +2,17 @@
   nixpkgs,
   alephSystem,
   baseModules,
+  installSystem,
   secureBzip2Overlay,
 }: let
   hostPkgs = nixpkgs.legacyPackages.x86_64-linux;
 
-  # baseModules only (no FSW/CUDA) — flash tooling + NVMe install image.
+  # baseModules only (no FSW/CUDA): the flash tooling has to stay small.
   flashToolSystem = nixpkgs.lib.nixosSystem {
     system = alephSystem;
     modules = [({...}: {imports = builtins.attrValues baseModules;})];
   };
-  flashInstallSystem = flashToolSystem.extendModules {
+  flashInstallSystem = installSystem.extendModules {
     modules = [{aleph.nvmeImage.enable = true;}];
   };
   espImage = flashInstallSystem.config.system.build.alephEspImage;

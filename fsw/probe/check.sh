@@ -39,12 +39,21 @@ if [ $options -ne $((0x10)) ]; then
     status
     [ $options -eq $((0x10)) ] || fail "option bytes did not change"
 fi
-[ $vbus -ge 4400 ] && [ $vbus -le 5500 ] || fail "VBUS $vbus mV, expected 4400-5500"
 
-# CC_FLT is high only while U31 is on, and the source pulls up exactly one CC line.
+# CC_FLT is high only while U31 is on and fault-free, and the source pulls up
+# exactly one CC line.
 typec=$(op 1)
 case "$typec" in
-"01 00 0"[123]" 00" | "01 0"[123]" 00 00") ;;
-*) fail "Type-C reply '$typec' (fault flag on, CC1, CC2, fault flag off)" ;;
+"01 00 0"[123]" 0"[1-7] | "01 0"[123]" 00 0"[1-7]) ;;
+*) fail "Type-C reply '$typec' (fault flag, CC1, CC2, PD state)" ;;
 esac
-echo "PROBE_CHECK=pass vbus=${vbus}mV typec='$typec' option_bytes=set"
+
+# A source without USB PD has no contract, and gives 5 V
+# shellcheck disable=SC2046 # four separate bytes
+set -- $(op 4)
+contract=$((0x$2$1))
+current=$((0x$4$3))
+expected=$((contract ? contract : 5000))
+[ $vbus -ge $((expected * 88 / 100)) ] && [ $vbus -le $((expected * 110 / 100)) ] ||
+    fail "VBUS $vbus mV, expected $expected"
+echo "PROBE_CHECK=pass vbus=${vbus}mV contract=${contract}mV/${current}mA typec='$typec' option_bytes=set"

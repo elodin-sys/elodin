@@ -126,9 +126,9 @@ struct RunArgs {
     reset: bool,
     #[clap(
         long,
-        help = "Source assets/ tree to ingest into the DB on creation (overrides ELODIN_ASSETS)"
+        help = "Source assets/ tree to ingest into the DB on creation (overrides ELODIN_ASSETS). Repeat it to merge several; the first to have a file wins"
     )]
-    assets: Option<PathBuf>,
+    assets: Vec<PathBuf>,
     #[clap(
         long,
         conflicts_with = "read_only",
@@ -598,10 +598,11 @@ async fn main() -> miette::Result<()> {
             }
             #[cfg(feature = "axum")]
             if follow_config.is_none() && !read_only {
-                let sources = assets.clone().map_or_else(
-                    || elodin_db::assets::resolve_assets_roots(None),
-                    |assets| vec![assets],
-                );
+                let sources = if assets.is_empty() {
+                    elodin_db::assets::resolve_assets_roots(None)
+                } else {
+                    assets.clone()
+                };
                 if let Some(missing) = sources.iter().find(|source| !source.is_dir()) {
                     tracing::warn!(
                         source = %missing.display(),

@@ -1,6 +1,6 @@
 # Aleph STM32 Firmware
 
-This is the firmware for the STM32H747 MCU on the Aleph FC. It reads sensor data from the IMU, magnetometer, and barometer at a high rate, and stores it on the SD card. It also streams the data over the board-to-board UART to the Orin NX carrier board.
+This is the firmware for the STM32H747 MCU on the Aleph FC. It is for the flight controller EL0002 rev 7. It reads the IMUs, magnetometer, barometer and, if fitted, the Inertial Sense IMX-6, and streams them over the board-to-board USB link to the Orin. It stores power and environment data on the SD card. The records, the axes and the link are described in [fsw/mekf](../mekf/README.md).
 
 ## Pre-requisites
 
@@ -44,6 +44,15 @@ cargo build --release --bin fw
 ../openocd/flash.sh target/thumbv7em-none-eabihf/release/fw --defmt
 ```
 
+
+Close the log session with Ctrl-C. If it dies instead, the core can stay halted through every reset, and the Orin can't flash it: run `probe-rs reset --chip STM32H747XI`.
+
+## Test
+
+With the flight controller's USB-C connected, from `fsw/sensor-fw`:
+```sh
+cargo test --test integration
+```
 
 ## Convert binary telemetry data to CSV
 

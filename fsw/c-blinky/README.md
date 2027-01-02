@@ -21,12 +21,8 @@ The Aleph NixOS configuration packages this firmware as `firmware.elf` and
 `firmware.bin`, deploys it to the Orin NX, and flashes it with the
 `c-blinky-flash` systemd unit during `./deploy.sh`.
 
-The deploy-time flash path uses the STM32 ROM UART bootloader over the
-board-to-board link. On the open-source Aleph expansion board, `flash-mcu`
-drives `BOOT0` from carrier GPIO9, pulses `NRST` from carrier GPIO11,
-configures `/dev/ttyTHS1` for `19200 8E1`, and writes `firmware.bin` with
-`stm32flash`. The older custom-board reference used an I2C expander for
-`NRST`, but that reset path does not match the open-source hardware.
+`flash-mcu` resets the STM32 into its ROM bootloader with `BOOT0` and `NRST` (carrier
+GPIO9 and GPIO11), and writes `firmware.bin` over `/dev/ttyTHS1` with `stm32flash`.
 
 After flashing, `c-blinky` emits COBS-framed UART log messages on the
 board-to-board link. `serial-bridge` forwards those messages into Elodin-DB on

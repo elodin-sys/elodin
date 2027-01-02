@@ -1,12 +1,12 @@
 +++
-title = "Flash Expansion Board"
-description = "Flash new firmware to the Expansion Board"
+title = "Flash the Flight Controller"
+description = "Flash new firmware to the flight controller"
 draft = false
 weight = 105
 sort_by = "weight"
 
 [extra]
-lead = "Flash and debug firmware on the Expansion Board"
+lead = "Flash and debug firmware on the flight controller"
 toc = true
 top = false
 order = 4
@@ -14,81 +14,56 @@ icon = ""
 +++
 
 
-The expansion board has a built-in RP2040-based programmer that is pre-flashed with [debugprobe firmware](https://github.com/elodin-sys/debugprobe)
-that allows it to function as a CMSIS-DAP probe. This makes it easy to flash new firmware onto the FC board over USB using standard tools such as
-[probe-rs](https://probe.rs/docs/getting-started/installation) or [OpenOCD](https://openocd.org/).
+The flight controller has a built-in debug probe on [its own USB-C port](/home/aleph/setup#ports), the lower one at the front. It works as a CMSIS-DAP probe with standard tools such as
+[probe-rs](https://probe.rs/docs/getting-started/installation) or [OpenOCD](https://openocd.org/), and adds two serial consoles. Its firmware is in
+[fsw/probe](https://github.com/elodin-sys/elodin/tree/main/fsw/probe).
 
-### Building the expansion boards default firmware
+### Building and flashing from your computer
 
-Clone the `elodin` repository and navigate to the `fsw` directory:
+Clone the `elodin` repository, connect the flight controller's USB-C to your computer, then build and flash its default firmware:
 
 ```sh
 git clone https://github.com/elodin-sys/elodin.git
-cd elodin/fsw
+cd elodin/fsw/sensor-fw
+cargo rrb fw
 ```
 
-The `fsw` directory contains several example projects, navigate into the `sensor-fw` directory & follow the build instructions there. The
-last step is the command `cargo rrb fw`, which will build the firmware and flash it to the FC board. You should see the same sensor output as before
-when connected to the Base Board, or alternatively can follow the instructions in the `sensor-fw` directory readme to collect sensor data
-from the included SD card.
-
-<img src="/assets/aleph-flash-fc.jpg" alt="aleph-flash-fc"/>
-<br></br>
-
+The log of the firmware appears in the terminal. Close it with Ctrl-C. The
+[sensor-fw README](https://github.com/elodin-sys/elodin/blob/main/fsw/sensor-fw/README.md) has the tools to install, and how to
+read the data that the firmware stores on a microSD card.
 
 ### Flashing from the Orin NX via `deploy.sh`
 
-Aleph can also flash the STM32H7 from the Orin NX during a normal NixOS deploy. This is the preferred bring-up path for `fsw/c-blinky` because it packages the firmware into the Aleph closure, deploys it to the target, flashes it over the board-to-board link, and forwards the MCU log output into Elodin-DB.
-
-From the `aleph/` directory:
+Every deploy also flashes the STM32H7 from the Orin NX, if its firmware changed. From the `aleph/` directory:
 
 ```sh
-nix build --accept-flake-config .#packages.aarch64-linux.toplevel --show-trace
-./deploy.sh -h 192.168.4.188 -u root
+./deploy.sh root@fde1:2240:a1ef::1                # sensor-fw, the default
+./deploy.sh -c c-blinky root@fde1:2240:a1ef::1    # an LED blinker, for bring-up
 ```
 
-The deploy activates a `c-blinky-flash` one-shot service on Aleph. That service:
-
-1. Uses the packaged `firmware.bin` from the deployed closure
-2. Stops `serial-bridge` so `/dev/ttyTHS1` is free for flashing
-3. Drives `BOOT0` over carrier GPIO9 and pulses `NRST` over carrier GPIO11
-4. Configures `/dev/ttyTHS1` for `19200 8E1`
-5. Probes the STM32 ROM UART bootloader with `stm32flash`
-6. Writes the application image to `0x08000000`
-7. Resets the STM32 back into the flashed application
-8. Starts `serial-bridge` again so Linux can ingest the MCU logs
-
-The open-source expansion board uses the direct GPIO11 reset path above. The older custom reference board used an I2C expander for `NRST`, so bring-up notes from that flow need to be translated accordingly.
+The `sensor-fw-flash` (or `c-blinky-flash`) service on Aleph resets the STM32 into its ROM bootloader, and writes and verifies the
+firmware over the board-to-board UART. It works whatever the STM32 is running.
 
 ### Verifying the Flash
 
-On the Aleph host, check the flash service:
+On Aleph, with the stack lying still:
 
 ```sh
-journalctl -u c-blinky-flash -n 50 --no-pager
+aleph-status --check
 ```
 
-Then confirm the serial bridge is receiving the MCU log frames:
+It checks the live sensor data, and every link between the boards. For more detail:
 
 ```sh
+journalctl -u sensor-fw-flash -n 50 --no-pager
 journalctl -u serial-bridge -n 50 --no-pager
 ```
-
-If the flash unit reports `Timed out waiting for STM32 bootloader on /dev/ttyTHS1`, the STM32 did not answer the ROM bootloader probe and the board-to-board flashing path still needs hardware-level debugging on that Aleph.
-
-`c-blinky` emits `INFO` log messages such as `c-blinky boot`, `LED: ON`, and `LED: OFF` over the board-to-board UART.
 
 ### Viewing Logs in the Editor
 
 `serial-bridge` forwards the MCU lines into Elodin-DB as `LogEntry` messages on the `aleph.stm32.log` stream.
 
-Open the Editor against the Aleph database and add a log panel such as:
-
-```kdl
-log_stream "aleph.stm32.log" name="STM32 c-blinky"
-```
-
-You should see the `c-blinky boot` message followed by alternating `LED: ON` and `LED: OFF` entries.
+Connect the Editor to Aleph. They are in the **STM32 log** tab.
 
 ### Manual Flashing on Aleph
 

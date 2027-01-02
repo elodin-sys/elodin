@@ -60,16 +60,25 @@ dapcmd 0x82 0
 | Operation | Returns |
 | --- | --- |
 | 0 status | VBUS in mV (low byte, high byte); flags: bit 0 `MCU_INT`, bit 1 `CC_FLT`, bit 2 `HUB_VBUS_DET`; `FLASH_OPTR` bits 31:24 |
-| 1 Type-C | `CC_FLT` with U31 on, CC1 level, CC2 level, `CC_FLT` with U31 off. Good: `01`, one CC at 1-3 (default, 1.5 A, 3 A) and the other 0, `00` |
+| 1 Type-C | `CC_FLT`, CC1 level, CC2 level, PD state (`PdState` in [pd.h](pd.h)). Good: `01`, one CC at 1-3 (default, 1.5 A, 3 A) and the other 0 |
 | 2 hub detach | `00`. Half a second later the hub leaves USB for 1 s, then the probe resets |
 | 3 option bytes | `00` already set, `01` programming, then the probe resets, `ff` refused (readout protection) |
+| 4 contract | USB PD contract in mV and mA (low byte, high byte), zeros without one |
 
 Operation 3 sets nBOOT_SEL = 0 and NRST_MODE = GPIO, once per board. Status then
 ends in `f6`.
 
-`./fsw/probe/check.sh` runs operations 0, 1 and, if needed, 3, and prints
+`./fsw/probe/check.sh` runs operations 0, 1, 4 and, if needed, 3, and prints
 `PROBE_CHECK=pass` or `fail`. `uv run fsw/probe/ports.py` prints the probe's
 serial number and its UART3 and UART6 ports.
+
+## USB Power Delivery
+
+The probe is the board's USB PD sink ([pd.h](pd.h)). It asks the source for its
+highest fixed voltage up to 20 V, which the Orin needs: it does not start from
+5 V. A source without PD, or a probe that is blank or crashed, leaves the board
+at 5 V. The probe never sends a Hard Reset, because that cuts the power; it
+recovers with Soft Resets instead.
 
 ## LEDs
 
@@ -107,8 +116,8 @@ and USART4/5 have no FIFO, so per-transfer flicker stays on the GPIO LED.
 - SWD defaults to 1 MHz, caps at 2 MHz and rejects rates below 10 kHz. SWDIO is
   wired straight to the STM32H747, with no translator.
 - No SWO capture or target voltage sensing.
-- No USB PD: the board is a 5 V sink. `CC_EN` is on only during operation 1, and
-  the hub stays attached when only a battery is present.
+- USB PD takes fixed voltages only (no PPS, no EPR). The hub stays attached when
+  only a battery is present.
 - The USB VID:PID is the pid.codes test ID `1209:0001`, shared with Seward and
   provisional until the Aleph Flight Controller gets its own. The UID-derived
   serial separates probes.

@@ -16,6 +16,7 @@ import subprocess
 import time
 
 import serial
+from serial.tools import list_ports
 
 TX, RX, HOST = 0xEE, 0xEC, 0xEF  # CRSF addresses: transmitter, receiver, us
 LINK_STATS, CHANNELS, PING, INFO = 0x14, 0x16, 0x28, 0x29
@@ -137,6 +138,21 @@ class Nomad(Crsf):
         raise SystemExit(f"'{name}' did not change to '{wanted}'")
 
 
+def find_nomad() -> str | None:
+    """Port of a bench Nomad. Other CP2102N adapters don't answer like one."""
+    for port in list_ports.comports():
+        if (port.vid, port.pid) != (0x10C4, 0xEA60):
+            continue
+        nomad = Nomad(port.device, 460800)
+        try:
+            info = nomad.ask(frame(PING, bytes([0, HOST])), INFO, tries=10)
+        except SystemExit:
+            continue
+        if b"Bench Nomad" in info:
+            return port.device
+    return None
+
+
 def reset_h747() -> None:
     subprocess.run(["probe-rs", "reset", "--chip", "STM32H747XI"], check=True, capture_output=True)
 
@@ -177,13 +193,25 @@ def pump(
     return seen, stats
 
 
+def wait_for_link(nomad: Nomad, receiver: Crsf, idle: list[int]) -> bool:
+    # A newly bound receiver scans every rate; that takes about 36 s.
+    deadline = time.monotonic() + 50
+    while time.monotonic() < deadline:
+        if pump(nomad, receiver, idle, 0.5)[0]:
+            return True
+    return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("nomad", help="the Nomad's serial port")
-    parser.add_argument("uart3", help="the probe's UART3 console")
-    parser.add_argument("uart6", help="the probe's UART6 console")
+    parser.add_argument("nomad", nargs="?", help="the Nomad's serial port")
+    parser.add_argument("uart3", nargs="?", help="the probe's UART3 console")
+    parser.add_argument("uart6", nargs="?", help="the probe's UART6 console")
+    parser.add_argument(
+        "--find", action="store_true", help="only print the port of a bench Nomad, if there is one"
+    )
     parser.add_argument(
         "--no-bind", action="store_true", help="the receiver is already bound to this Nomad"
     )
@@ -195,6 +223,11 @@ def main() -> None:
         "--min-rssi", type=int, default=-75, help="lowest acceptable average RSSI, dBm"
     )
     args = parser.parse_args()
+    if args.find:
+        print(find_nomad() or "")
+        return
+    if not args.uart6:
+        parser.error("needs NOMAD UART3 UART6")
 
     nomad = Nomad(args.nomad, 460800)
     nomad.connect()
@@ -205,17 +238,18 @@ def main() -> None:
     receiver = open_receiver(args.uart3, args.uart6)
     idle = [CENTRE, CENTRE, LOW, CENTRE] + [LOW] * 12  # throttle low, disarmed
     pump(nomad, receiver, idle, 2)
-    if not args.no_bind:
-        print("binding")
-        receiver.send(bind_command(RX))
-        pump(nomad, receiver, idle, 1)
-        nomad.send(bind_command(TX))
 
     started = time.monotonic()
-    while not pump(nomad, receiver, idle, 0.5)[0]:
-        # A newly bound receiver scans every rate; that has taken 35 s.
-        if time.monotonic() - started > 90:
-            raise SystemExit("LINK=fail no link within 90 s")
+    for _ in range(3):  # the receiver can miss a bind, which is sent once
+        if not args.no_bind:
+            print("binding")
+            receiver.send(bind_command(RX))
+            pump(nomad, receiver, idle, 1)
+            nomad.send(bind_command(TX))
+        if wait_for_link(nomad, receiver, idle):
+            break
+    else:
+        raise SystemExit("LINK=fail no link after 3 tries")
     print(f"link up after {time.monotonic() - started:.1f} s")
     pump(nomad, receiver, idle, 2)
 

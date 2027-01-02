@@ -15,15 +15,20 @@ pub mod monitor {
     // Voltage divider for VBAT: (147kΩ + 10kΩ) / 10kΩ = 15.7
     pub const VBAT_DIVIDER: f32 = 15.7;
 
-    // Current gain for 5V AUX with TPS2521 and RILM = 1kΩ
-    pub const AUX_CURRENT_GAIN: f32 = 5.49; // A/V
+    // TPS25210 IMON: 0.200 V/A
+    pub const AUX_CURRENT_GAIN: f32 = 5.0; // A/V
 
-    // ADC channel mappings for specific ADCs
+    // ADC channels. These are the dedicated _C pads; PC2 and PC3 themselves are SPI2.
     pub const VIN_CHANNEL: u8 = 0; // PC2_C -> ADC3_INP0
     pub const VBAT_CHANNEL: u8 = 0; // PA0_C -> ADC12_INP0
     pub const AUX_CURRENT_CHANNEL: u8 = 1; // PC3_C -> ADC3_INP1
 }
 
+/// Pins of the flight controller, EL0002 revision 7.
+///
+/// Left alone, because the board's pulls put them in the right state: PG5 and PG6 (ExpressLRS
+/// BOOT and EN), PG7 (BMI270 interrupt), PA4, PJ5 and PB7 (sensor and SD rails), and PA6 (the
+/// IMX-6 reads it at boot to choose SPI).
 pub struct Pins {
     // I2C1, AF: 4
     pub pb8: Pin, // SCL
@@ -65,9 +70,8 @@ pub struct Pins {
     pub pi7: Pin, // CH3
     pub pi2: Pin, // CH4
 
-    // UART1
-    pub pa10: Pin, // RX
-    pub pa9: Pin,  // TX
+    // UART1, to the Orin. Only its ROM bootloader and c-blinky use it.
+    pub pa9: Pin, // TX
 
     // UART2
     pub pd6: Pin, // RX
@@ -76,6 +80,10 @@ pub struct Pins {
     // UART3
     pub pd9: Pin, // RX
     pub pd8: Pin, // TX
+
+    // UART4, ExpressLRS receiver
+    pub pi9: Pin, // RX
+    pub pd1: Pin, // TX
 
     // UART6
     pub pc7: Pin, // RX
@@ -94,6 +102,18 @@ pub struct Pins {
     pub pg9: Pin,  // MISO
     pub pd7: Pin,  // MOSI
     pub pg10: Pin, // CS
+
+    // SPI2, IMX-6
+    pub pb10: Pin, // SCK
+    pub pc2: Pin,  // MISO
+    pub pc3: Pin,  // MOSI
+    pub ph3: Pin,  // CS
+
+    // SPI4, F-RAM
+    pub pe2: Pin, // SCK
+    pub pe5: Pin, // MISO
+    pub pe6: Pin, // MOSI
+    pub pe4: Pin, // CS
 
     // SPI5
     pub pk0: Pin,  // CLK
@@ -129,15 +149,12 @@ pub struct Pins {
     pub red_led: Pin,
     pub green_led: Pin,
     pub blue_led: Pin,
-    pub amber_led: Pin,
 
-    // ADC
-    pub vmon_vbat: Pin,
-    pub vmon_vin: Pin,
-    pub imon_5v_aux: Pin,
+    // GPIO, J8 pins 1 to 4
+    pub gpio: [Pin; 4],
 
-    // GPIO
-    pub gpio: [Pin; 8],
+    // Interrupt line to the Orin's GPIO12
+    pub orin_int: Pin,
 
     // AUX
     pub aux_5v_en: Pin,
@@ -197,9 +214,12 @@ impl Pins {
             pi7: Pin::new(Port::I, 7, PinMode::Alt(3)),
             pi2: Pin::new(Port::I, 2, PinMode::Alt(3)),
 
-            // UART1, AF: 7
-            pa10: Pin::new(Port::A, 10, PinMode::Alt(7)),
-            pa9: Pin::new(Port::A, 9, PinMode::Alt(7)),
+            // UART1 TX idles high. Floating, it floods the Orin's UART with break characters.
+            pa9: Pin::new(Port::A, 9, PinMode::Output),
+
+            // UART4, AF: 8
+            pi9: Pin::new(Port::I, 9, PinMode::Alt(8)),
+            pd1: Pin::new(Port::D, 1, PinMode::Alt(8)),
 
             // UART2, AF: 7
             pd6: Pin::new(Port::D, 6, PinMode::Alt(7)),
@@ -225,7 +245,19 @@ impl Pins {
             pg11: Pin::new(Port::G, 11, PinMode::Alt(5)),
             pg9: Pin::new(Port::G, 9, PinMode::Alt(5)),
             pd7: Pin::new(Port::D, 7, PinMode::Alt(5)),
-            pg10: Pin::new(Port::G, 10, PinMode::Alt(5)), // CS pin typically used as GPIO
+            pg10: Pin::new(Port::G, 10, PinMode::Alt(5)),
+
+            // SPI2, AF: 5
+            pb10: Pin::new(Port::B, 10, PinMode::Alt(5)),
+            pc2: Pin::new(Port::C, 2, PinMode::Alt(5)),
+            pc3: Pin::new(Port::C, 3, PinMode::Alt(5)),
+            ph3: Pin::new(Port::H, 3, PinMode::Output),
+
+            // SPI4, AF: 5
+            pe2: Pin::new(Port::E, 2, PinMode::Alt(5)),
+            pe5: Pin::new(Port::E, 5, PinMode::Alt(5)),
+            pe6: Pin::new(Port::E, 6, PinMode::Alt(5)),
+            pe4: Pin::new(Port::E, 4, PinMode::Output),
 
             // SPI5, AF: 5 (CS managed as GPIO for software control)
             pk0: Pin::new(Port::K, 0, PinMode::Alt(5)),
@@ -245,9 +277,9 @@ impl Pins {
             pa11: Pin::new(Port::A, 11, PinMode::Alt(10)),
             pa12: Pin::new(Port::A, 12, PinMode::Alt(10)),
 
-            // USB_HS, AF: 10
-            pb14: Pin::new(Port::B, 14, PinMode::Alt(10)),
-            pb15: Pin::new(Port::B, 15, PinMode::Alt(10)),
+            // USB_HS, AF: 12
+            pb14: Pin::new(Port::B, 14, PinMode::Alt(12)),
+            pb15: Pin::new(Port::B, 15, PinMode::Alt(12)),
 
             // SDMMC1, AF: 12
             pd2: Pin::new(Port::D, 2, PinMode::Alt(12)),
@@ -258,27 +290,19 @@ impl Pins {
             pc11: Pin::new(Port::C, 11, PinMode::Alt(12)),
 
             // LEDs
-            red_led: Pin::new(Port::E, 5, PinMode::Output),
+            red_led: Pin::new(Port::E, 3, PinMode::Output),
             green_led: Pin::new(Port::A, 15, PinMode::Output),
             blue_led: Pin::new(Port::I, 0, PinMode::Output),
-            amber_led: Pin::new(Port::I, 9, PinMode::Output),
-
-            // ADC
-            vmon_vbat: Pin::new(Port::A, 0, PinMode::Analog),
-            vmon_vin: Pin::new(Port::C, 2, PinMode::Analog),
-            imon_5v_aux: Pin::new(Port::C, 3, PinMode::Analog),
 
             // GPIO
             gpio: [
-                Pin::new(Port::K, 2, PinMode::Output),
-                Pin::new(Port::G, 2, PinMode::Output),
                 Pin::new(Port::G, 3, PinMode::Output),
+                Pin::new(Port::G, 2, PinMode::Output),
+                Pin::new(Port::K, 2, PinMode::Output),
                 Pin::new(Port::G, 4, PinMode::Output),
-                Pin::new(Port::G, 5, PinMode::Output),
-                Pin::new(Port::G, 6, PinMode::Output),
-                Pin::new(Port::G, 7, PinMode::Output),
-                Pin::new(Port::G, 8, PinMode::Output),
             ],
+
+            orin_int: Pin::new(Port::C, 0, PinMode::Output),
 
             // AUX
             aux_5v_en: Pin::new(Port::H, 15, PinMode::Output),
@@ -302,7 +326,7 @@ impl Pins {
         pins.ph12.pull(Pull::Up);
 
         // Set pull-up for UART pins
-        pins.pa10.pull(Pull::Up);
+        pins.pi9.pull(Pull::Up);
         pins.pd6.pull(Pull::Up);
         pins.pd9.pull(Pull::Up);
         pins.pc7.pull(Pull::Up);
@@ -313,12 +337,15 @@ impl Pins {
         pins.red_led.output_speed(OutputSpeed::Low);
         pins.green_led.output_speed(OutputSpeed::Low);
         pins.blue_led.output_speed(OutputSpeed::Low);
-        pins.amber_led.output_speed(OutputSpeed::Low);
 
         // Set high speed for SPI
         pins.pg11.output_speed(OutputSpeed::VeryHigh);
         pins.pg9.output_speed(OutputSpeed::VeryHigh);
         pins.pd7.output_speed(OutputSpeed::VeryHigh);
+        pins.pb10.output_speed(OutputSpeed::Medium);
+        pins.pc3.output_speed(OutputSpeed::Medium);
+        pins.pe2.output_speed(OutputSpeed::Medium);
+        pins.pe6.output_speed(OutputSpeed::Medium);
         pins.pk0.output_speed(OutputSpeed::VeryHigh);
         pins.pj11.output_speed(OutputSpeed::VeryHigh);
         pins.pj10.output_speed(OutputSpeed::VeryHigh);
@@ -335,13 +362,22 @@ impl Pins {
         pins.pa11.output_speed(OutputSpeed::VeryHigh);
         pins.pa12.output_speed(OutputSpeed::VeryHigh);
 
+        // An absent IMX-6 reads as idle zeros
+        pins.pc2.pull(Pull::Dn);
+        pins.ph3.set_high();
+        pins.pe4.set_high();
+        pins.pa9.set_high();
+
+        // The Orin's side also has a pull-up
+        pins.orin_int.output_type(OutputType::OpenDrain);
+
         pins.aux_5v_en.set_high();
 
         pins
     }
 }
 
-pub fn clock_cfg(pwr: pac::PWR) -> clocks::Clocks {
+pub fn clock_cfg(pwr: &pac::PWR) -> clocks::Clocks {
     pwr.cr3.modify(|_, w| {
         // Disable bypass, SMPS
         w.bypass().clear_bit();

@@ -11,6 +11,8 @@ viuer = "0.9.1"
 image = "0.25"
 sysinfo = "0.34"
 anyhow = "1"
+futures-lite = "2.5.0"
+blackbox.path = "../blackbox"
 
 # elodin-db
 stellarator.path = "../../libs/stellarator"

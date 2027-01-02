@@ -14,6 +14,9 @@ pub const MAX_BROADCASTING_PERIOD: Duration = Duration::millis(1000);
 
 pub const OFFLINE_TIMEOUT: Duration = Duration::millis(3000);
 
+/// This flight controller's node ID
+const NODE_ID: u8 = 1;
+
 const TRANSFER_CRC: crc::Crc<u16> = crc::Crc::<u16>::new(&crc::CRC_16_IBM_3740);
 
 // Supported DroneCAN message types:
@@ -146,6 +149,7 @@ pub struct DroneCan {
     can: fdcan::FdCan<can::Can, fdcan::NormalOperationMode>,
     in_flight_transfers: heapless::LinearMap<Id, InFlightTransfer, 32>,
     buf: [u8; 128],
+    status_transfer_id: u8,
 }
 
 struct InFlightTransfer {
@@ -174,7 +178,41 @@ impl DroneCan {
             can,
             in_flight_transfers: Default::default(),
             buf: [0u8; 128],
+            status_transfer_id: 0,
         }
+    }
+
+    /// Every DroneCAN node has to broadcast its status at least once a second.
+    pub fn broadcast_status(&mut self, now: monotonic::Instant) {
+        let status = NodeStatusType::new()
+            .with_uptime_sec(now.duration_since_epoch().to_secs() as u32)
+            .with_mode(Mode::Operational)
+            .with_health(Health::Ok);
+        let tail = TailByte::new()
+            .with_transfer_id(self.status_transfer_id)
+            .with_end_of_transfer(true)
+            .with_start_of_transfer(true);
+        self.status_transfer_id = (self.status_transfer_id + 1) % 32;
+        let mut payload = [0u8; 8];
+        payload[..7].copy_from_slice(&status.into_bytes());
+        payload[7..].copy_from_slice(&tail.into_bytes());
+
+        let id = Id::new()
+            .with_source_node_id(NodeId::new().with_bits(NODE_ID))
+            .with_frame_type_bits(NodeStatusType::ID)
+            .with_priority_bits(Priority::Low);
+        let Some(id) = fdcan::id::ExtendedId::new(u32::from_le_bytes(id.into_bytes())) else {
+            return;
+        };
+        let header = fdcan::frame::TxFrameHeader {
+            len: payload.len() as u8,
+            frame_format: fdcan::frame::FrameFormat::Standard,
+            id: id.into(),
+            bit_rate_switching: false,
+            marker: None,
+        };
+        // Fails when nothing on the bus acknowledges. The next one replaces it.
+        let _ = self.can.transmit(header, &payload);
     }
 
     pub fn read(&mut self, now: monotonic::Instant) -> Option<RawMessage<'_>> {
@@ -489,10 +527,10 @@ mod dsdl {
     #[bitfield(bits = 56)]
     #[derive(Default)]
     pub struct NodeStatusType {
-        uptime_sec: u32,
+        pub uptime_sec: u32,
         sub_mode: B3,
-        mode: Mode,
-        health: Health,
+        pub mode: Mode,
+        pub health: Health,
         vendor_specific_status_word: u16,
     }
 

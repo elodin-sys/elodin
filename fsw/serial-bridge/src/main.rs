@@ -1,29 +1,31 @@
-use anyhow::Context;
-use impeller::types::{LenPacket, Msg, PacketId, msg_id};
-use impeller_stellar::SinkExt;
+use anyhow::{Context, bail};
+use impeller::types::{LenPacket, Msg, PacketId, Timestamp, msg_id};
+use impeller_stellar::{Client, SinkExt, StreamExt};
 use impeller_wkt::{
     MsgMetadata, MsgStream, SetComponentMetadata, SetMsgMetadata, log_entry_msg_schema,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     env,
-    mem::size_of,
     net::SocketAddr,
+    sync::Arc,
     time::{Duration, Instant},
 };
-use stellarator::io::{AsyncRead, AsyncWrite};
+use stellarator::io::AsyncWrite;
 use stellarator::net::TcpStream;
-use stellarator::rent;
-use stellarator::{io::SplitExt, struc_con::Joinable};
-use zerocopy::{FromBytes, Immutable, IntoBytes};
+use stellarator::serial::SerialPort;
+use stellarator::{io::SplitExt, rent, struc_con::Joinable};
+use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
-use blackbox::{CompassRecord, GpsRecord, ImuRecord, Record};
-use impeller::types::Timestamp;
+use blackbox::{
+    CompassRecord, GpsRecord, HEADER_LEN, ImuRecord, Imx6EnvRecord, Imx6ImuRecord, Imx6InsRecord,
+    MAGIC, Record, SocRecord, StatusRecord, VERSION, kind,
+};
 
 #[derive(db_macros::AsVTable, db_macros::Metadatatize)]
 #[db(parent = "aleph")]
 #[repr(C)]
-struct BridgeRecord {
+struct HousekeepingTable {
     #[db(timestamp)]
     time: i64,
     baro: f32,
@@ -33,12 +35,35 @@ struct BridgeRecord {
     aux_current: f32,
     rtc_vbat: f32,
     cpu_temp: f32,
+    // The Orin's telemetry as the STM32 last received it
+    soc_temp: f32,
+    soc_cpu_usage: f32,
+    soc_gpu_usage: f32,
+}
+
+#[derive(db_macros::AsVTable, db_macros::Metadatatize)]
+#[db(parent = "mcu")]
+#[repr(C)]
+struct StatusTable {
+    #[db(timestamp)]
+    time: i64,
+    uptime_ms: u32,
+    devices: u32,
+    dropped_frames: u32,
+    loop_max_us: u32,
+    can_rx: u32,
+    spi_rx: u32,
+    rc_link_quality: u32,
+    rc_rssi: f32,
+    imx6_errors: u32,
+    /// Counted here: gaps in the sequence numbers since the link came up
+    missed_frames: u32,
 }
 
 #[derive(db_macros::AsVTable, db_macros::Metadatatize)]
 #[db(parent = "ublox")]
 #[repr(C)]
-struct GpsBridgeRecord {
+struct GpsTable {
     #[db(timestamp)]
     time: i64,
     unix_epoch_ms: i64,
@@ -63,7 +88,7 @@ struct GpsBridgeRecord {
 #[derive(db_macros::AsVTable, db_macros::Metadatatize)]
 #[db(parent = "qmc5883l")]
 #[repr(C)]
-struct CompassBridgeRecord {
+struct CompassTable {
     #[db(timestamp)]
     time: i64,
     mag: [i16; 3],
@@ -75,7 +100,7 @@ struct CompassBridgeRecord {
 #[derive(db_macros::AsVTable, db_macros::Metadatatize)]
 #[db(parent = "imu")]
 #[repr(C)]
-struct ImuBridgeRecord {
+struct ImuTable {
     #[db(timestamp)]
     time: i64,
     accel: [f32; 3],
@@ -83,18 +108,54 @@ struct ImuBridgeRecord {
     mag: [f32; 3],
 }
 
+#[derive(db_macros::AsVTable, db_macros::Metadatatize)]
+#[db(parent = "imx6")]
+#[repr(C)]
+struct Imx6ImuTable {
+    #[db(timestamp)]
+    time: i64,
+    accel: [f32; 3],
+    gyro: [f32; 3],
+}
+
+#[derive(db_macros::AsVTable, db_macros::Metadatatize)]
+#[db(parent = "imx6")]
+#[repr(C)]
+struct Imx6InsTable {
+    #[db(timestamp)]
+    time: i64,
+    q_hat: [f32; 4],
+    ins_status: u32,
+    hdw_status: u32,
+}
+
+#[derive(db_macros::AsVTable, db_macros::Metadatatize)]
+#[db(parent = "imx6")]
+#[repr(C)]
+struct Imx6EnvTable {
+    #[db(timestamp)]
+    time: i64,
+    mag: [f32; 3],
+    baro: f32,
+    baro_temp: f32,
+}
+
+/// What tegrastats-bridge writes, as far as the STM32 is interested
+#[derive(db_macros::AsVTable, TryFromBytes, Immutable, KnownLayout, Clone)]
+#[db(parent = "aleph")]
+#[repr(C)]
+struct SocTable {
+    cpu_usage: [f32; 8],
+    thermal_zones: [f32; 10],
+    gpu_usage: f32,
+}
+
 const LOG_STREAM_NAME: &str = "aleph.stm32.log";
 const LOG_STREAM_ID: PacketId = msg_id(LOG_STREAM_NAME);
-const LOG_FRAME_PREFIX_LEN: usize = 5;
-const LOG_FRAME_MAGIC: [u8; 2] = *b"EL";
-const LOG_FRAME_VERSION: u8 = 1;
-const LOG_FRAME_KIND_LOG: u8 = 1;
-const LOG_FRAME_KIND_GPS: u8 = 2;
-const LOG_FRAME_KIND_COMPASS: u8 = 3;
-const LOG_FRAME_KIND_IMU: u8 = 4;
 const DEFAULT_SERIAL_PORT: &str = "/dev/ttyTHS1";
 const DEFAULT_SERIAL_BAUD: u64 = 115_200;
 const GPS_WAIT_LOG_INTERVAL: u64 = 500;
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 struct GpsClock {
     anchor_gps_us: i64,
@@ -210,82 +271,61 @@ fn main() -> anyhow::Result<()> {
 async fn run() -> anyhow::Result<()> {
     loop {
         if let Err(err) = connect().await {
-            println!("error connecting {:?}", err);
-            stellarator::sleep(Duration::from_millis(250)).await;
+            println!("{err:#}");
+            stellarator::sleep(RETRY_DELAY).await;
         }
     }
 }
 
-#[derive(Serialize, Deserialize, postcard_schema::Schema, Debug, IntoBytes, Immutable)]
+/// Sets the flight controller's GPIOs, J8 pins 1 to 4.
+#[derive(Serialize, Deserialize, postcard_schema::Schema, Debug)]
 struct Command {
-    gpios: [bool; 8],
+    gpios: [bool; 4],
 }
 
 #[derive(Serialize)]
-struct CblinkyLogEntry {
+struct LogLine {
     level: u8,
     message: String,
 }
 
-impl Msg for CblinkyLogEntry {
+impl Msg for LogLine {
     const ID: PacketId = LOG_STREAM_ID;
 }
 
-enum BridgeFrame<'a> {
-    LegacyRecord(&'a [u8]),
-    Log { level: u8, message: &'a str },
-    Gps(&'a [u8]),
-    Compass(&'a [u8]),
-    Imu(&'a [u8]),
+/// Splits a frame into its kind, its sequence number (or log level) and its record.
+fn parse_frame(decoded: &[u8]) -> Option<(u8, u8, &[u8])> {
+    let (header, payload) = decoded.split_at_checked(HEADER_LEN)?;
+    (header[..2] == MAGIC && header[2] == VERSION).then_some((header[3], header[4], payload))
 }
 
-fn parse_bridge_frame(decoded: &[u8]) -> Option<BridgeFrame<'_>> {
-    if decoded.len() >= LOG_FRAME_PREFIX_LEN
-        && decoded[0] == LOG_FRAME_MAGIC[0]
-        && decoded[1] == LOG_FRAME_MAGIC[1]
-        && decoded[2] == LOG_FRAME_VERSION
-    {
-        let payload = &decoded[LOG_FRAME_PREFIX_LEN..];
-        match decoded[3] {
-            LOG_FRAME_KIND_LOG => {
-                let message = std::str::from_utf8(payload).ok()?;
-                return Some(BridgeFrame::Log {
-                    level: decoded[4],
-                    message,
-                });
-            }
-            LOG_FRAME_KIND_GPS if payload.len() == size_of::<GpsRecord>() => {
-                return Some(BridgeFrame::Gps(payload));
-            }
-            LOG_FRAME_KIND_COMPASS if payload.len() == size_of::<CompassRecord>() => {
-                return Some(BridgeFrame::Compass(payload));
-            }
-            LOG_FRAME_KIND_IMU if payload.len() == size_of::<ImuRecord>() => {
-                return Some(BridgeFrame::Imu(payload));
-            }
-            _ => {}
-        }
-    }
-
-    if Record::ref_from_bytes(decoded).is_ok() {
-        Some(BridgeFrame::LegacyRecord(decoded))
-    } else {
-        None
-    }
+/// Cores that the power mode turned off read NaN.
+fn mean_of_online(cores: &[f32]) -> f32 {
+    let online: Vec<f32> = cores.iter().copied().filter(|x| x.is_finite()).collect();
+    online.iter().sum::<f32>() / online.len() as f32
 }
 
-fn serial_port() -> String {
-    env::var("ALEPH_SERIAL_BRIDGE_PORT").unwrap_or_else(|_| DEFAULT_SERIAL_PORT.to_string())
+async fn send_to_stm32(port: &SerialPort, kind: u8, payload: &[u8]) -> anyhow::Result<()> {
+    let mut frame = vec![MAGIC[0], MAGIC[1], VERSION, kind, 0];
+    frame.extend_from_slice(payload);
+    let mut encoded = cobs::encode_vec(&frame);
+    encoded.push(0);
+    port.write_all(encoded).await.0?;
+    Ok(())
 }
 
-fn serial_baud() -> anyhow::Result<u64> {
-    match env::var("ALEPH_SERIAL_BRIDGE_BAUD") {
+/// Serial port, and its baud rate. USB ignores the rate.
+fn serial_settings() -> anyhow::Result<(String, u64)> {
+    let port =
+        env::var("ALEPH_SERIAL_BRIDGE_PORT").unwrap_or_else(|_| DEFAULT_SERIAL_PORT.to_string());
+    let baud = match env::var("ALEPH_SERIAL_BRIDGE_BAUD") {
         Ok(value) => value
             .parse()
-            .with_context(|| format!("failed to parse ALEPH_SERIAL_BRIDGE_BAUD={value}")),
-        Err(env::VarError::NotPresent) => Ok(DEFAULT_SERIAL_BAUD),
-        Err(err) => Err(err).context("failed to read ALEPH_SERIAL_BRIDGE_BAUD"),
-    }
+            .with_context(|| format!("failed to parse ALEPH_SERIAL_BRIDGE_BAUD={value}"))?,
+        Err(env::VarError::NotPresent) => DEFAULT_SERIAL_BAUD,
+        Err(err) => return Err(err).context("failed to read ALEPH_SERIAL_BRIDGE_BAUD"),
+    };
+    Ok((port, baud))
 }
 
 fn gps_clock_enabled() -> bool {
@@ -294,50 +334,54 @@ fn gps_clock_enabled() -> bool {
         .unwrap_or(false)
 }
 
-pub async fn connect() -> anyhow::Result<()> {
-    let serial_port = serial_port();
-    let serial_baud = serial_baud()?;
+async fn connect() -> anyhow::Result<()> {
+    let (serial_port, serial_baud) = serial_settings()?;
+    let db = SocketAddr::new([127, 0, 0, 1].into(), 2240);
 
-    println!("opening serial bridge on {serial_port} @ {serial_baud}");
-
-    let stream = TcpStream::connect(SocketAddr::new([127, 0, 0, 1].into(), 2240))
+    let mut port = SerialPort::open(&serial_port)
         .await
-        .map_err(anyhow::Error::from)?;
+        .with_context(|| format!("waiting for {serial_port}"))?;
+    port.set_baud(match serial_baud {
+        9600 => stellarator::serial::Baud::B9600,
+        115200 => stellarator::serial::Baud::B115200,
+        _ => stellarator::serial::Baud::Other(serial_baud),
+    })?;
+    let port = Arc::new(port);
+    println!("opened {serial_port}");
+
+    let stream = TcpStream::connect(db).await.context("elodin-db")?;
     let (rx, tx) = stream.split();
     let tx = impeller_stellar::PacketSink::new(tx);
     let mut rx = impeller_stellar::PacketStream::new(rx);
 
     let gps_clock_mode = gps_clock_enabled();
-    if gps_clock_mode {
-        println!("GPS-disciplined timestamping enabled");
-    } else {
-        println!("GPS-disciplined timestamping disabled");
+    println!("GPS-disciplined timestamping: {gps_clock_mode}");
+
+    for name in ["aleph", "mcu", "imu", "imx6", "qmc5883l"] {
+        tx.send(&SetComponentMetadata::new(name, name)).await.0?;
     }
-
-    let id: PacketId = fastrand::u16(..).to_le_bytes();
-    let compass_id: PacketId = fastrand::u16(..).to_le_bytes();
-    let imu_id: PacketId = fastrand::u16(..).to_le_bytes();
-    tx.send(&SetComponentMetadata::new("aleph", "aleph"))
-        .await
-        .0?;
-    tx.send(&SetComponentMetadata::new("qmc5883l", "qmc5883l"))
-        .await
-        .0?;
-    tx.send(&SetComponentMetadata::new("imu", "imu")).await.0?;
-    tx.init_world::<BridgeRecord>(id).await?;
-    tx.init_world::<CompassBridgeRecord>(compass_id).await?;
-    tx.init_world::<ImuBridgeRecord>(imu_id).await?;
-
-    let gps_id: PacketId = if gps_clock_mode {
-        let id: PacketId = fastrand::u16(..).to_le_bytes();
+    // (kind of frame, its size, the table it goes to)
+    let mut tables: Vec<(u8, usize, PacketId)> = Vec::new();
+    macro_rules! table {
+        ($kind:expr, $record:ty, $table:ty) => {{
+            let id: PacketId = fastrand::u16(..).to_le_bytes();
+            tx.init_world::<$table>(id).await?;
+            tables.push(($kind, size_of::<$record>(), id));
+        }};
+    }
+    table!(kind::HOUSEKEEPING, Record, HousekeepingTable);
+    table!(kind::STATUS, StatusRecord, StatusTable);
+    table!(kind::IMU, ImuRecord, ImuTable);
+    table!(kind::COMPASS, CompassRecord, CompassTable);
+    table!(kind::IMX6_IMU, Imx6ImuRecord, Imx6ImuTable);
+    table!(kind::IMX6_INS, Imx6InsRecord, Imx6InsTable);
+    table!(kind::IMX6_ENV, Imx6EnvRecord, Imx6EnvTable);
+    if gps_clock_mode {
         tx.send(&SetComponentMetadata::new("ublox", "ublox"))
             .await
             .0?;
-        tx.init_world::<GpsBridgeRecord>(id).await?;
-        id
-    } else {
-        [0, 0]
-    };
+        table!(kind::GPS, GpsRecord, GpsTable);
+    }
 
     tx.send(&SetMsgMetadata {
         id: LOG_STREAM_ID,
@@ -355,151 +399,123 @@ pub async fn connect() -> anyhow::Result<()> {
     })
     .await
     .0?;
-    let mut port = stellarator::serial::SerialPort::open(&serial_port).await?;
-    port.set_baud(match serial_baud {
-        9600 => stellarator::serial::Baud::B9600,
-        115200 => stellarator::serial::Baud::B115200,
-        _ => stellarator::serial::Baud::Other(serial_baud),
-    })?;
-    let (port_rx, port_tx) = port.split();
 
-    let write = stellarator::struc_con::stellar::<anyhow::Result<()>, _, _>(move || async move {
-        let mut buf = vec![0; 256];
-        loop {
-            let pkt = rx.next(buf).await?;
-            match &pkt {
-                impeller::types::OwnedPacket::Msg(m) if m.id == Command::ID => {
-                    let cmd = m.parse::<Command>()?;
-                    println!("cmd {cmd:?}");
-                    let buf = cobs::encode_vec(cmd.as_bytes());
-                    println!("buf {buf:?}");
-                    port_tx.write_all(buf).await.0?;
+    let command_port = port.clone();
+    let commands =
+        stellarator::struc_con::stellar::<anyhow::Result<()>, _, _>(move || async move {
+            let mut buf = vec![0; 256];
+            loop {
+                let pkt = rx.next(buf).await?;
+                if let impeller::types::OwnedPacket::Msg(m) = &pkt
+                    && m.id == Command::ID
+                {
+                    let command = m.parse::<Command>()?;
+                    println!("{command:?}");
+                    let states = command.gpios.map(u8::from);
+                    send_to_stm32(&command_port, kind::GPIO, &states).await?;
                 }
-                _ => {}
+                buf = pkt.into_buf().into_inner();
             }
-            buf = pkt.into_buf().into_inner();
+        });
+
+    let soc_port = port.clone();
+    let soc = stellarator::struc_con::stellar::<anyhow::Result<()>, _, _>(move || async move {
+        let mut client = Client::connect(db).await.map_err(anyhow::Error::from)?;
+        let mut samples = client.subscribe::<SocTable>().await?;
+        loop {
+            let sample = samples.next().await?;
+            let record = SocRecord {
+                temp: sample.thermal_zones.into_iter().fold(f32::NAN, f32::max),
+                cpu_usage: mean_of_online(&sample.cpu_usage),
+                gpu_usage: sample.gpu_usage,
+            };
+            send_to_stm32(&soc_port, kind::SOC, record.as_bytes()).await?;
         }
     });
-    let read = stellarator::struc_con::stellar(move || async move {
+
+    let records = stellarator::struc_con::stellar::<anyhow::Result<()>, _, _>(move || async move {
         let mut buf = vec![0u8; 4096];
         let mut frame = impeller_frame::FrameDecoder::<Vec<u8>>::default();
         let mut clock_state = ClockState::new(gps_clock_mode);
-        let mut imu_rx: u64 = 0;
-        let mut imu_sent: u64 = 0;
-        let mut imu_dropped_gps: u64 = 0;
-        let mut bytes_rx: u64 = 0;
-        let mut frames_decoded: u64 = 0;
-        let mut cobs_errors: u64 = 0;
-        let mut parse_fails: u64 = 0;
-        let mut last_diag = Instant::now();
+        let mut sequence: Option<u8> = None;
+        let mut missed_frames: u32 = 0;
+        let (mut bytes, mut frames, mut bad_frames) = (0, 0, 0);
+        let mut last_report = Instant::now();
         loop {
-            if last_diag.elapsed() >= Duration::from_secs(1) {
-                let s = &frame.stats;
+            if last_report.elapsed() >= Duration::from_secs(10) {
                 println!(
-                    "bridge: {}KB/s rx, {} frames/s, imu: rx={} sent={} dropped={} parse_fail={} cobs_err={} | decoder: {} cobs_err, {} empty, {} oversize, max_buf={}",
-                    bytes_rx / 1024,
-                    frames_decoded,
-                    imu_rx,
-                    imu_sent,
-                    imu_dropped_gps,
-                    parse_fails,
-                    cobs_errors,
-                    s.cobs_decode_errors,
-                    s.empty_frames,
-                    s.oversize_frames,
-                    s.max_buffer_len,
+                    "{} KB/s, {} frames/s, {bad_frames} bad frames, {missed_frames} missed",
+                    bytes / 10240,
+                    frames / 10,
                 );
-                imu_rx = 0;
-                imu_sent = 0;
-                imu_dropped_gps = 0;
-                bytes_rx = 0;
-                frames_decoded = 0;
-                cobs_errors = 0;
-                parse_fails = 0;
-                frame.stats = Default::default();
-                last_diag = Instant::now();
+                (bytes, frames) = (0, 0);
+                last_report = Instant::now();
             }
-            let n = rent!(port_rx.read(buf).await, buf)?;
-            bytes_rx += n as u64;
-            let data = &buf[..n];
-            let mut offset = 0;
-            while offset < data.len() {
-                match frame.push(&data[offset..]) {
-                    Ok((Some(decoded), consumed)) => {
-                        offset += consumed;
-                        frames_decoded += 1;
-                        match parse_bridge_frame(decoded) {
-                            Some(BridgeFrame::LegacyRecord(record)) => {
-                                let Some(timestamp) = clock_state.sensor_ts() else {
-                                    continue;
-                                };
-                                let mut table = LenPacket::table(id, 8 + record.len());
-                                table.extend_from_slice(&timestamp.0.to_le_bytes());
-                                table.extend_from_slice(record);
-                                tx.send(table).await.0?;
-                            }
-                            Some(BridgeFrame::Log { level, message }) => {
-                                let entry = CblinkyLogEntry {
-                                    level,
-                                    message: message.to_owned(),
-                                };
-                                tx.send(&entry).await.0?;
-                            }
-                            Some(BridgeFrame::Gps(payload)) if gps_clock_mode => {
-                                let mut unix_epoch_ms_bytes = [0u8; 8];
-                                unix_epoch_ms_bytes.copy_from_slice(&payload[..8]);
-                                let unix_epoch_ms = i64::from_le_bytes(unix_epoch_ms_bytes);
-                                let Some(timestamp) = clock_state.gps_ts(unix_epoch_ms) else {
-                                    continue;
-                                };
-                                let mut table = LenPacket::table(gps_id, 8 + payload.len());
-                                table.extend_from_slice(&timestamp.0.to_le_bytes());
-                                table.extend_from_slice(payload);
-                                tx.send(table).await.0?;
-                            }
-                            Some(BridgeFrame::Compass(payload)) => {
-                                let Some(timestamp) = clock_state.sensor_ts() else {
-                                    continue;
-                                };
-                                let mut table = LenPacket::table(compass_id, 8 + payload.len());
-                                table.extend_from_slice(&timestamp.0.to_le_bytes());
-                                table.extend_from_slice(payload);
-                                tx.send(table).await.0?;
-                            }
-                            Some(BridgeFrame::Imu(payload)) => {
-                                imu_rx += 1;
-                                let Some(timestamp) = clock_state.sensor_ts() else {
-                                    imu_dropped_gps += 1;
-                                    continue;
-                                };
-                                let mut table = LenPacket::table(imu_id, 8 + payload.len());
-                                table.extend_from_slice(&timestamp.0.to_le_bytes());
-                                table.extend_from_slice(payload);
-                                tx.send(table).await.0?;
-                                imu_sent += 1;
-                            }
-                            Some(BridgeFrame::Gps(_)) => {}
-                            None => {
-                                parse_fails += 1;
-                            }
-                        }
-                    }
-                    Ok((None, consumed)) => {
-                        let _ = consumed;
-                        break;
-                    }
-                    Err(_err) => {
-                        cobs_errors += 1;
-                        frame = impeller_frame::FrameDecoder::<Vec<u8>>::default();
-                        break;
-                    }
+            let n = rent!(port.read(buf).await, buf)?;
+            if n == 0 {
+                bail!("the serial port closed");
+            }
+            bytes += n;
+            let mut data = &buf[..n];
+            while !data.is_empty() {
+                let (decoded, consumed) = frame.push(data)?;
+                data = &data[consumed..];
+                let Some(decoded) = decoded else {
+                    break;
+                };
+                frames += 1;
+                let Some((kind, tag, record)) = parse_frame(decoded) else {
+                    bad_frames += 1;
+                    continue;
+                };
+                if kind == kind::LOG {
+                    let message = String::from_utf8_lossy(record).into_owned();
+                    tx.send(&LogLine {
+                        level: tag,
+                        message,
+                    })
+                    .await
+                    .0?;
+                    continue;
                 }
+                let expected = sequence.map(|last| last.wrapping_add(1));
+                if expected.is_some_and(|expected| expected != tag) {
+                    missed_frames += 1;
+                }
+                sequence = Some(tag);
+
+                let Some(&(_, _, id)) = tables
+                    .iter()
+                    .find(|(k, len, _)| *k == kind && *len == record.len())
+                else {
+                    // GPS frames without the GPS clock end here
+                    bad_frames += u32::from(kind != kind::GPS);
+                    continue;
+                };
+                let timestamp = if kind == kind::GPS {
+                    let unix_epoch_ms = i64::from_le_bytes(record[..8].try_into()?);
+                    clock_state.gps_ts(unix_epoch_ms)
+                } else {
+                    clock_state.sensor_ts()
+                };
+                let Some(timestamp) = timestamp else {
+                    continue;
+                };
+                let mut table = LenPacket::table(id, 12 + record.len());
+                table.extend_from_slice(&timestamp.0.to_le_bytes());
+                table.extend_from_slice(record);
+                if kind == kind::STATUS {
+                    table.extend_from_slice(&missed_frames.to_le_bytes());
+                }
+                tx.send(table).await.0?;
             }
         }
     });
-    futures_lite::future::race(async { write.join().await.unwrap() }, async {
-        read.join().await.unwrap()
-    })
-    .await
-    .unwrap()
+
+    let tasks = futures_lite::future::race(async { commands.join().await.unwrap() }, async {
+        records.join().await.unwrap()
+    });
+    futures_lite::future::race(tasks, async { soc.join().await.unwrap() })
+        .await
+        .unwrap()
 }

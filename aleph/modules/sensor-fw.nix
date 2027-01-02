@@ -35,47 +35,11 @@ in {
       description = "Firmware package containing the sensor-fw ELF and BIN artifacts.";
     };
 
-    serialPort = mkOption {
-      type = types.str;
-      default = config.services.serial-bridge.serialPort;
-      description = "UART device used to reach the STM32 ROM bootloader.";
-    };
-
-    bootloaderBaudRate = mkOption {
-      type = types.int;
-      default = 19200;
-      description = "Baud rate used when probing and flashing the STM32 ROM bootloader.";
-    };
-
-    boot0GpioChip = mkOption {
-      type = types.str;
-      default = "gpiochip0";
-      description = "GPIO chip used to hold STM32 BOOT0 high on the open-source expansion board.";
-    };
-
-    boot0GpioLine = mkOption {
-      type = types.int;
-      default = 144;
-      description = "GPIO line used to hold STM32 BOOT0 high on the open-source expansion board.";
-    };
-
-    resetGpioChip = mkOption {
-      type = types.str;
-      default = "gpiochip0";
-      description = "GPIO chip used to pulse STM32 NRST on the open-source expansion board.";
-    };
-
-    resetGpioLine = mkOption {
-      type = types.int;
-      default = 106;
-      description = "GPIO line used to pulse STM32 NRST on the open-source expansion board.";
-    };
-
     gps.model = mkOption {
       type = types.nullOr (types.enum ["m10q" "m9n"]);
       default = null;
       description = ''
-        u-blox GPS module connected on the J7 connector.
+        u-blox GPS module connected on the J4 connector.
         Set to "m10q" for SAM-M10Q or "m9n" for NEO-M9N / M9N-5883.
         When set, GPS-disciplined timestamping is automatically enabled.
         When null (default), no GPS is expected and timestamping uses wall-clock.
@@ -95,7 +59,8 @@ in {
 
     environment.systemPackages = [cfg.package];
 
-    services.serial-bridge.baudRate = 1000000;
+    # The USB link between the STM32 and the Orin. The UART is for flashing.
+    services.serial-bridge.serialPort = mkDefault "/dev/serial/by-id/usb-Elodin_Aleph_Flight_Controller-if00";
 
     systemd.services.sensor-fw-flash = flash.serviceAttrs;
 

@@ -16,6 +16,7 @@
 #include "cmsis_dap.h"
 #include "dap_usb.h"
 #include "hal.h"
+#include "pd.h"
 #include "rgb_led.h"
 #include "rtt.h"
 #include "usb_dfu.h"
@@ -64,14 +65,14 @@ enum {
 
     BoardOpDelayUs = 500000,  // lets the debugger finish before the probe resets
     HubDetachUs = 1000000,
-    CcProbeMs = 30,           // U31 settles within 10 ms of CC_EN
 };
 
 typedef enum {
     BoardOp_Status = 0,  // VBUS mV (LE16), flags, OPTR bits 31:24
-    BoardOp_TypeC,       // CC_FLT with U31 on, CC1 level, CC2 level, CC_FLT with U31 off
+    BoardOp_TypeC,       // CC_FLT, CC1 level, CC2 level, PdState
     BoardOp_HubDetach,   // accepted; the hub drops off USB for 1 s, then the probe resets
     BoardOp_OptionBytes, // 0 already set, 1 programming then reset, 0xFF refused
+    BoardOp_Contract,    // USB PD contract: mV (LE16), mA (LE16); zeros without one
 } BoardOp;
 
 static_assert((U32)DapEndpointPacketSize == (U32)CmsisDapPacketSize);
@@ -335,6 +336,8 @@ static Bsp_UsbDevice usb_bsp;
 static CmsisDap cmsis_dap;
 static CdcUart consoles[2];
 static Usbd_Device usb_device;
+static Pd pd;
+static bool pd_running;
 static UsbDfu_Runtime usb_dfu;
 // Twice the advertised count: a host that overruns it still drains.
 enum { DapSlotCount = 2 * CmsisDapPacketCount };
@@ -501,19 +504,35 @@ static void board_op_later(BoardOp op) {
     board_op_deadline_us = hal_now_us() + BoardOpDelayUs;
 }
 
-static bool board_typec(U8 *reply) {
-    static bool sink_on;
+static void pd_start(void) {
     // Our Rd goes on before U31 drops its own, so the source never sees CC open.
-    if (!sink_on) sink_on = hal_ucpd1_sink_enable("board-typec");
-    if (!sink_on) return false;
-    if (!bsp_signal_write(&cc_enable, true)) return false;
-    hal_delay_us(CcProbeMs * 1000u);
-    reply[0] = bsp_signal_level(BSP_PIN_CC_FLT);
-    hal_ucpd1_cc_levels(&reply[1], &reply[2]);
-    bsp_signal_write(&cc_enable, false);
-    hal_delay_us(10000u);
-    reply[3] = bsp_signal_level(BSP_PIN_CC_FLT);
-    return true;
+    board_check(hal_ucpd1_sink_enable("usb-pd"));
+    board_check(bsp_signal_write(&cc_enable, true));
+    pd_running = true;
+}
+
+// Runs in the USB and UCPD interrupt: on every PD message, and every millisecond.
+// A source resets the port, and cuts the power, if GoodCRC takes over 0.9 ms.
+static void pd_irq(void) {
+    if (!pd_running) return;
+    U32 now = hal_core()->tick_ms;
+    U8 message[HAL_UCPD_MESSAGE_MAX];
+    U32 size = 0u;
+
+    U8 cc1, cc2;
+    hal_ucpd1_cc_levels(&cc1, &cc2);
+    bool was_attached = pd.state != PdState_Detached;
+    pd_cc(&pd, cc1, cc2, now);
+    bool attached = pd.state != PdState_Detached;
+    if (attached != was_attached) hal_ucpd1_listen(attached, pd.on_cc2);
+    if (!attached) return;
+
+    Hal_UcpdEvent event = hal_ucpd1_poll(message, &size);
+    if (event == HalUcpdEvent_Message) pd_receive(&pd, message, size, now);
+    if (event == HalUcpdEvent_HardReset) pd_hard_reset(&pd, now);
+    if (hal_ucpd1_sending()) return;
+    size = pd_transmit(&pd, message, now);
+    if (size != 0u) board_check(hal_ucpd1_send(message, size));
 }
 
 static void board_command(U8 op, U8 *reply) {
@@ -530,7 +549,13 @@ static void board_command(U8 op, U8 *reply) {
         reply[3] = (U8)(optr >> 24);
         return;
     case BoardOp_TypeC:
-        (void)board_typec(reply);
+        reply[0] = bsp_signal_level(BSP_PIN_CC_FLT);
+        hal_ucpd1_cc_levels(&reply[1], &reply[2]);
+        reply[3] = (U8)pd.state;
+        return;
+    case BoardOp_Contract:
+        write_le16(reply, pd.contract_mv);
+        write_le16(reply + 2, pd.contract_ma);
         return;
     case BoardOp_HubDetach:
         reply[0] = 0u;
@@ -776,6 +801,7 @@ int main(void) {
 
     board_check(usbd_start(&usb_device));
     rtt_write_string("usb device start\n");
+    pd_start();
 
     // No WFI: a Cortex-M0+ in Sleep does not serve debugger memory accesses.
     heartbeat_deadline_us = hal_now_us();
@@ -791,7 +817,13 @@ int main(void) {
 }
 
 void USB_UCPD1_2_IRQHandler(void) {
+    pd_irq();
     usbd_irq(&usb_device);
+}
+
+static void Tick_Handler(void) {
+    SysTick_Handler();
+    arch_irq_pend((Arch_Irq)HalIrq_UsbUcpd1_2);
 }
 
 void USART3_4_5_6_LPUART1_IRQHandler(void) {
@@ -835,7 +867,7 @@ const UPtr vectors[VectorCount] = {
     [VectorHardFault] = (UPtr)Fault_Handler,
     [VectorSvCall] = (UPtr)Default_Handler,
     [VectorPendSv] = (UPtr)Default_Handler,
-    [VectorSysTick] = (UPtr)SysTick_Handler,
+    [VectorSysTick] = (UPtr)Tick_Handler,
 
     [16 + 0] = (UPtr)Default_Handler,
     [16 + 1] = (UPtr)Default_Handler,

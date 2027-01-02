@@ -13,6 +13,8 @@ mkdir -p build
 ASAN_OPTIONS=strict_string_checks=1 ./build/boot
 "$CC" $CFLAGS cmsis_dap.c -o build/cmsis_dap
 ASAN_OPTIONS=strict_string_checks=1 ./build/cmsis_dap
+"$CC" $CFLAGS pd.c -o build/pd
+ASAN_OPTIONS=strict_string_checks=1 ./build/pd
 "$CC" $CFLAGS swd_wire.c -o build/swd_wire
 ASAN_OPTIONS=strict_string_checks=1 ./build/swd_wire
 "$CXX" $CXXFLAGS usb_model.cpp -o build/usb_model

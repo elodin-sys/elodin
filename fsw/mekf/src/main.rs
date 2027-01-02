@@ -67,7 +67,6 @@ fn step(mut mekf: State, input: Input, config: &Config, time: i64) -> (State, Ou
     let mag_valid = unit(mag).is_some();
     let mag = mag - config.mag_cal.b;
     let mag = config.mag_cal.a.dot(&mag);
-    let mag = mag * tensor![-1.0, 1.0, -1.0];
     let mag = unit(mag).filter(|_| mag_valid);
     let accel = unit(accel);
     let accel_ref = Vec3::new(0.0, 0.0, 1.0);
@@ -202,7 +201,7 @@ impl Default for Mekf {
             gyro_sigma: 0.008f64.to_radians(),
             gyro_bias_sigma: 0.001f64,
             dt: 1.0 / 800.0,
-            mag_ref: Vec3::new(22.382, 5.157, -41.567),
+            mag_ref: Vec3::new(22.382, 5.157, 41.567), // NED
         }
     }
 }
@@ -236,7 +235,7 @@ mod tests {
 
     // level vehicle with body axes aligned to the reference frame (identity mag_cal)
     fn level_input(config: &Config, gyro_rad: [f64; 3]) -> Input {
-        let mag = config.mekf.mag_ref.normalize() * tensor![-1.0, 1.0, -1.0];
+        let mag = config.mekf.mag_ref.normalize();
         Input {
             accel: Vec3::from_buf([0.0, 0.0, 9.81]),
             gyro: Vec3::from_buf(gyro_rad.map(|x| x.to_degrees() as f32)),
@@ -346,6 +345,31 @@ mod tests {
         assert!(att_err(&mekf.q_hat) < 1e-3);
     }
 
+    /// A gyro, accel or mag axis with the wrong sign shows up as a growing gyro bias.
+    #[test]
+    fn turning_vehicle_needs_no_gyro_bias() {
+        let config = Config::default();
+        let axis = Vec3::from_buf([0.48, -0.6, 0.64]);
+        let rate: f64 = 0.5;
+        let gyro = axis * rate;
+        let to_f32 = |v: Vec3<f64>| Vec3::from_buf(v.into_buf().map(|x| x as f32));
+        let mut mekf = new_state(&config);
+        for i in 1..=800 * 4 {
+            let truth = Quat::from_axis_angle(axis, rate * i as f64 * config.mekf.dt);
+            let input = Input {
+                accel: to_f32(truth.inverse() * Vec3::new(0.0, 0.0, 1.0)),
+                gyro: to_f32(gyro * 1f64.to_degrees()),
+                mag: to_f32(truth.inverse() * config.mekf.mag_ref),
+            };
+            let (next, _) = step(mekf, input, &config, 0);
+            mekf = next;
+            let err = att_err(&(truth.inverse() * mekf.q_hat));
+            assert!(err < 1e-3, "attitude error {err} rad at sample {i}");
+        }
+        let bias = mekf.b_hat.norm().into_buf();
+        assert!(bias < 1e-4, "gyro bias {bias} rad/s");
+    }
+
     #[test]
     fn missing_accel_falls_back_to_mag() {
         let config = Config::default();
@@ -355,12 +379,7 @@ mod tests {
         let input = Input {
             accel: Vec3::from_buf([0.0; 3]),
             gyro: Vec3::from_buf([0.0; 3]),
-            // undo the service's [-1, 1, -1] mag axis flip
-            mag: Vec3::from_buf(
-                (mag * tensor![-1.0, 1.0, -1.0])
-                    .into_buf()
-                    .map(|x| x as f32),
-            ),
+            mag: Vec3::from_buf(mag.into_buf().map(|x| x as f32)),
         };
         let mut mekf = new_state(&config);
         for _ in 0..800 {
@@ -385,10 +404,7 @@ mod tests {
             let mut mekf = new_state(&config);
             for i in 0..800 * 10 {
                 let accel = [noise(0.005), noise(0.005), 1.0 + noise(0.005)];
-                // undo the service's [-1, 1, -1] mag axis flip
-                let mag = (field * tensor![-1.0, 1.0, -1.0])
-                    .into_buf()
-                    .map(|x| x + noise(0.01));
+                let mag = field.into_buf().map(|x| x + noise(0.01));
                 let input = Input {
                     accel: Vec3::from_buf(accel.map(|x| if use_accel { x as f32 } else { 0.0 })),
                     gyro: Vec3::from_buf([(); 3].map(|_| noise(0.002).to_degrees() as f32)),

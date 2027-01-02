@@ -1,0 +1,44 @@
+// What a laptop sees with `elodin editor '[fde1:2240:a1ef::1]:2240'`.
+// imx6.* stays empty on a flight controller without an IMX-6.
+coordinate frame=NED
+timeline follow_latest=#true range="last_30s"
+
+tabs {
+    hsplit name="Attitude" {
+        vsplit share=0.5 {
+            viewport name="Filter (left) and IMX-6 (right)" pos="(0,0,0,1, -0.45,0,-0.3)" look_at="(0,0,0,1, 0,0,0)" show_grid=#true active=#true share=0.6
+            hsplit share=0.4 {
+                orientation_gauge "aleph.q_hat" name="Filter" source=NED
+                orientation_gauge "imx6.q_hat" name="IMX-6" source=NED
+            }
+        }
+        vsplit share=0.5 {
+            graph "imu.gyro" name="BMI270 gyro (deg/s)"
+            graph "imx6.gyro" name="IMX-6 gyro (deg/s)"
+            graph "imu.accel" name="BMI270 accel (g)"
+            graph "imx6.accel" name="IMX-6 accel (g)"
+        }
+    }
+    hsplit name="Board" {
+        vsplit share=0.5 {
+            graph "aleph.baro, imx6.baro" name="Pressure: BMP581, IMX-6 (Pa)"
+            graph "imu.mag" name="BMM350 (uT)"
+            graph "imx6.mag" name="IMX-6 magnetometer (uT)"
+        }
+        vsplit share=0.5 {
+            graph "aleph.vin, aleph.vbat" name="Input and battery (V)"
+            graph "aleph.cpu_temp, aleph.soc_temp, aleph.baro_temp" name="STM32, Orin, barometer (C)"
+            graph "aleph.cpu_usage" name="Orin cores (%)"
+            graph "mcu.missed_frames, mcu.dropped_frames" name="Lost frames, STM32 to Orin"
+        }
+    }
+    log_stream "aleph.stm32.log" name="STM32 log"
+}
+
+object_3d "(aleph.q_hat[0], aleph.q_hat[1], aleph.q_hat[2], aleph.q_hat[3], 0, -0.13, 0)" {
+    glb path="crazyflie.glb" scale=0.7
+}
+
+object_3d "(imx6.q_hat[0], imx6.q_hat[1], imx6.q_hat[2], imx6.q_hat[3], 0, 0.13, 0)" {
+    glb path="crazyflie.glb" scale=0.7
+}

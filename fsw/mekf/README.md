@@ -2,7 +2,7 @@
 
 ## Overview
 
-The Aleph flight computer runs a sensor pipeline that reads dual BMI270 IMUs, a BMM350 magnetometer, a BMP581 barometer, an optional QMC5883L external compass, and an optional u-blox GPS (M10Q or M9N) on an STM32H747 microcontroller. The raw sensor data is pre-integrated using a coning & sculling filter, then streamed over UART to the Orin NX where it is written to Elodin-DB and consumed by a Multiplicative Extended Kalman Filter (MEKF) for attitude estimation.
+The Aleph flight computer runs a sensor pipeline that reads dual BMI270 IMUs, a BMM350 magnetometer, a BMP581 barometer, an optional Inertial Sense IMX-6, an optional QMC5883L external compass, and an optional u-blox GPS (M10Q or M9N) on an STM32H747 microcontroller. The raw IMU data is pre-integrated using a coning & sculling filter, then everything is streamed over USB to the Orin NX where it is written to Elodin-DB and consumed by a Multiplicative Extended Kalman Filter (MEKF) for attitude estimation.
 
 ---
 
@@ -12,18 +12,19 @@ The Aleph flight computer runs a sensor pipeline that reads dual BMI270 IMUs, a 
 
 | Sensor | Part | Bus | ODR | Notes |
 |---|---|---|---|---|
-| IMU (primary) | BMI270 (U16) | I2C2 @ 1 MHz | 1600 Hz | Back of PCB |
-| IMU (secondary) | BMI270 (U18) | SPI5 | 1600 Hz | Front of PCB, optional |
+| IMU | BMI270 (U16) | I2C2 @ 1 MHz | 1600 Hz | Averaged with U18 |
+| IMU | BMI270 (U18) | SPI5 | 1600 Hz | Averaged with U16 |
+| INS | IMX-6 (U26) | SPI2 | 200 Hz | Optional. IMU, attitude, magnetometer and barometer |
 | Magnetometer | BMM350 | I2C3 | ~400 Hz | On-board |
 | Barometer | BMP581 | I2C3 | ~50 Hz | On-board |
-| GPS | u-blox M10Q or M9N | USART2 | 5 Hz | External on J7, optional |
+| GPS | u-blox M10Q or M9N | UART7 | 5 Hz | External on J4, optional |
 | External compass | QMC5883L | I2C4 | 50 Hz | External on J7, optional |
 
 ### Orin NX (Linux, aarch64)
 
 | Service | Purpose |
 |---|---|
-| `serial-bridge` | Reads UART1 COBS frames, writes to Elodin-DB |
+| `serial-bridge` | Reads COBS frames from USB, writes to Elodin-DB |
 | `elodin-db` | Time-series telemetry database on port 2240 |
 | `mekf` | Attitude estimation from IMU/mag data |
 
@@ -43,14 +44,15 @@ When the board is level and stationary:
 
 ### Axis Corrections Applied on STM32
 
-The two BMI270 IMUs are mounted on opposite sides of the PCB and require different axis transformations to produce FRD output:
+`fsw/sensor-fw/src/main.rs` turns each sensor's axes into the body frame, from its mounting on the board (EL0002 rev 7) and the axis drawings in its datasheet:
 
-| Sensor | Location | Raw-to-FRD Transform |
-|---|---|---|
-| BMI270 I2C (U16) | Back of PCB | `[x, y, -z]` |
-| BMI270 SPI (U18) | Front of PCB | `[-x, y, z]` |
+| Sensor | Chip axes on the board | `gyro`, `mag` | `accel` |
+|---|---|---|---|
+| BMI270 (U16, U18) | x forward, y left, z up | `[x, -y, -z]` | `[-x, y, z]` |
+| BMM350 (U19) | x left, y forward, z down | `[y, -x, z]` | |
+| IMX-6 (U26) | forward, right, down | `[x, y, z]` | `[-x, -y, -z]` |
 
-These corrections are applied in `fsw/sensor-fw/src/main.rs` before the coning/sculling integrator. Both sensors produce identical FRD output after correction.
+An accelerometer reads specific force. `accel` is its opposite, the direction of gravity, so its signs are those of the gyro reversed.
 
 ---
 
@@ -99,77 +101,21 @@ The output rate is consistent at ~765-770 Hz regardless of IMU count.
 
 ---
 
-## UART Wire Protocol
+## Link to the Orin
 
-### Physical Layer
+USB 2.0 full speed, CDC-ACM, from the STM32's OTG_HS to the Orin: `/dev/serial/by-id/usb-Elodin_Aleph_Flight_Controller-if00`. About 50 KB/s. The UART between them (`/dev/ttyTHS1`) is for flashing, and for `c-blinky`.
 
-- **UART**: USART1 (STM32 PA9 TX / PA10 RX) to Tegra ttyTHS1
-- **Baud**: 1,000,000 (1 Mbaud, 8N1)
-- **Direction**: Primarily STM32 -> Orin; Orin -> STM32 for GPIO commands only
-
-### Framing: COBS with Leading Delimiter
-
-Each frame on the wire:
-
-```
-0x00 | COBS_encoded_payload
-```
-
-The `0x00` byte serves as the frame delimiter. COBS encoding guarantees no `0x00` bytes appear in the payload. Consecutive frames share the delimiter (the terminating `0x00` of a decoded frame is also the start delimiter of the next).
-
-### EL Frame Format
-
-Most sensor data uses the "EL" frame format inside the COBS payload:
+A frame is COBS-encoded and ends in a zero byte:
 
 ```
 Byte 0-1: 'E' 'L'     (magic)
 Byte 2:   version (1)
 Byte 3:   kind
-Byte 4:   reserved (0)
-Byte 5+:  payload
+Byte 4:   sequence number, or the level of a log line
+Byte 5+:  record
 ```
 
-| Kind | Payload | Rate |
-|---|---|---|
-| 1 | Log message (UTF-8 string) | ~5/s (diagnostics) |
-| 2 | GpsRecord (64 bytes) | 5 Hz |
-| 3 | CompassRecord (8 bytes) | 50 Hz |
-| 4 | ImuRecord (36 bytes) | ~770 Hz |
-
-Legacy `Record` (baro/voltage, 28 bytes) uses plain COBS without the EL header, at 10 Hz.
-
-### ImuRecord Wire Layout (36 bytes, kind=4)
-
-```c
-struct ImuRecord {
-    float accel[3];  // g, FRD body frame
-    float gyro[3];   // dps, FRD body frame
-    float mag[3];    // uT, sensor frame (BMM350)
-};
-```
-
-### GpsRecord Wire Layout (64 bytes, kind=2)
-
-```c
-struct GpsRecord {
-    int64_t  unix_epoch_ms;   // UTC milliseconds since epoch
-    uint32_t itow;            // GPS time of week (ms)
-    int32_t  lat;             // 1e-7 degrees
-    int32_t  lon;             // 1e-7 degrees
-    int32_t  alt_msl;         // mm above mean sea level
-    int32_t  alt_wgs84;       // mm above WGS84 ellipsoid
-    int32_t  vel_ned[3];      // mm/s [north, east, down]
-    uint32_t ground_speed;    // mm/s
-    int32_t  heading_motion;  // 1e-5 degrees
-    uint32_t h_acc;           // mm horizontal accuracy
-    uint32_t v_acc;           // mm vertical accuracy
-    uint32_t s_acc;           // mm/s speed accuracy
-    uint8_t  fix_type;        // 0=none, 2=2D, 3=3D
-    uint8_t  satellites;
-    uint8_t  valid_flags;
-    uint8_t  _pad;
-};
-```
+The kinds and the records are in [fsw/blackbox](../blackbox/src/lib.rs), which both ends share. `mcu.missed_frames` counts gaps in the sequence. The Orin sends GPIO commands, and its own temperature and load, which the STM32 stores on the SD card and returns as `aleph.soc_*`.
 
 ---
 
@@ -184,9 +130,26 @@ The serial-bridge writes sensor data to Elodin-DB as time-series components. Eac
 | `time` | i64 | microseconds since epoch |
 | `accel` | [f32; 3] | g, FRD |
 | `gyro` | [f32; 3] | dps, FRD |
-| `mag` | [f32; 3] | uT |
+| `mag` | [f32; 3] | uT, FRD |
 
-Rate: ~770 Hz. Queryable as `imu.accel`, `imu.gyro`, `imu.mag`.
+Rate: ~790 Hz. Queryable as `imu.accel`, `imu.gyro`, `imu.mag`.
+
+### IMX-6 Components (`imx6`)
+
+Empty on a flight controller without an IMX-6.
+
+| Field | Type | Unit | Rate |
+|---|---|---|---|
+| `accel` | [f32; 3] | g, FRD, direction of gravity | 200 Hz |
+| `gyro` | [f32; 3] | dps, FRD | 200 Hz |
+| `q_hat` | [f32; 4] | attitude, body to NED, scalar last | 200 Hz |
+| `ins_status`, `hdw_status` | u32 | Inertial Sense status flags | 200 Hz |
+| `mag` | [f32; 3] | uT, FRD | 10 Hz |
+| `baro`, `baro_temp` | f32 | Pascals, Celsius | 10 Hz |
+
+### STM32 Component (`mcu`)
+
+`uptime_ms`, `devices` (bits in `blackbox::device`), `dropped_frames`, `missed_frames`, `loop_max_us`, `can_rx`, `spi_rx`, `rc_link_quality`, `rc_rssi` and `imx6_errors`, once a second.
 
 ### GPS Component (`ublox`)
 
@@ -220,6 +183,9 @@ Rate: 5 Hz. Supports M10Q (9600 baud) and M9N (38400 baud) via NixOS config.
 | `vin` | f32 | Volts |
 | `vbat` | f32 | Volts |
 | `aux_current` | f32 | Amps |
+| `rtc_vbat` | f32 | Volts |
+| `cpu_temp` | f32 | Celsius, STM32 |
+| `soc_temp`, `soc_cpu_usage`, `soc_gpu_usage` | f32 | The Orin, as the STM32 last heard |
 
 Rate: 10 Hz.
 
@@ -240,11 +206,11 @@ The MEKF runs on the Orin NX as the `mekf` systemd service. It subscribes to the
 
 ### Input
 
-Subscribes to the `imu` vtable (accel, gyro, mag) at ~770 Hz.
+Subscribes to the `imu` vtable (accel, gyro, mag) at ~790 Hz. The IMX-6 is not an input: its own attitude, `imx6.q_hat`, is there to compare.
 
 - **gyro**: converted from dps to rad/s, used directly as angular velocity
 - **accel**: normalized, used as gravity reference vector `[0, 0, 1]` (FRD: down = +Z)
-- **mag**: soft-iron calibrated via configurable `mag_cal.a` (3x3 matrix) and `mag_cal.b` (3-vector offset), then transformed with `[-1, 1, -1]` axis flip, then normalized
+- **mag**: soft-iron calibrated via configurable `mag_cal.a` (3x3 matrix) and `mag_cal.b` (3-vector offset), then normalized. Calibrations made before the `mag` records were in FRD have to be redone
 - A zero mag (sent by sensor-fw when the BMM350 is missing) or a zero accel is left out of the update, so the filter keeps running on the remaining vector and the gyro. A single vector cannot observe rotation or gyro bias about its own axis, so its update holds the bias and leaves rotation about that axis to the gyro: without the mag, yaw drifts with the residual gyro bias
 - A non-finite gyro sample is replaced with the bias estimate, so that step propagates a zero corrected rate (the attitude holds, the covariance still grows); if the filter state itself becomes non-finite, it resets to identity attitude with zero bias
 
@@ -258,7 +224,7 @@ Subscribes to the `imu` vtable (accel, gyro, mag) at ~770 Hz.
 | `world_pos` | SpatialTransform | Rotation as a spatial transform for visualization |
 | `mag_cal` | [f64; 3] | Calibrated+normalized magnetometer vector (zero when the mag is missing) |
 
-Rate: ~770 Hz (one output per IMU input).
+Rate: ~790 Hz (one output per IMU input).
 
 ### Default Configuration
 
@@ -268,8 +234,8 @@ config.mekf.accel_sigma = 160e-6
 config.mekf.mag_sigma = 3e-4
 config.mekf.gyro_sigma = math.rad(0.008)
 config.mekf.gyro_bias_sigma = 0.001
-config.mekf.dt = 1.0 / 1400.0
-config.mekf.mag_ref = wmm(latitude, longitude, altitude)  -- WMM reference field
+config.mekf.dt = 1.0 / 800.0
+config.mekf.mag_ref = wmm(latitude, longitude, altitude)  -- WMM reference field, NED
 ```
 
 The `mag_ref` should be set to the local magnetic field vector using the World Magnetic Model. The `wmm()` Lua helper is available in the config script.
@@ -314,13 +280,13 @@ Setting `gps.model` automatically enables GPS-disciplined timestamping.
 
 ```bash
 # Default (no GPS):
-./deploy.sh -h <aleph-ip> -u root
+./deploy.sh root@<aleph-ip>
 
 # With M10Q GPS:
-./deploy.sh -h <aleph-ip> -u root -c m10q
+./deploy.sh -c m10q root@<aleph-ip>
 
 # With M9N GPS:
-./deploy.sh -h <aleph-ip> -u root -c m9n
+./deploy.sh -c m9n root@<aleph-ip>
 ```
 
 ### Querying Data
@@ -345,11 +311,11 @@ elodin editor <aleph-ip>:2240
 
 | Metric | Value |
 |---|---|
-| IMU output rate | ~770 Hz (coning/sculling corrected) |
+| IMU output rate | ~790 Hz (coning/sculling corrected) |
 | IMU latency (sensor to DB) | < 2 ms |
 | GPS rate | 5 Hz (NAV-PVT) |
-| MEKF rate | ~770 Hz (1:1 with IMU) |
-| UART bandwidth | 33 KB/s at 1 Mbaud (33% utilization) |
+| MEKF rate | ~790 Hz (1:1 with IMU) |
+| USB bandwidth | ~50 KB/s of about 1 MB/s |
 | STM32 CPU utilization | < 15% |
 | Accel range | ±8g |
 | Gyro range | ±2000 dps |

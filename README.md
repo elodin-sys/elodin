@@ -11,7 +11,7 @@ This monorepo contains the source code for all Elodin simulation and flight soft
   - [`elodin-db`](./libs/db) (FSW application): A time-series database which functions as a central telemetry store and message bus.
   - [`serial-bridge`](./fsw/serial-bridge) (FSW application): Reads sensor data being streamed over the serial port and writes it to [`elodin-db`](./libs/db).
   - [`mekf`](./fsw/mekf) (FSW application): A Multiplicative Extended Kalman Filter implementation that fuses sensor data to estimate vehicle attitude.
-  - [`sensor-fw`](./fsw/sensor-fw): Aleph expansion board firmware that streams sensor data (IMU, mag, baro) to the Orin over USB/UART.
+  - [`sensor-fw`](./fsw/sensor-fw): Aleph flight controller firmware that streams sensor data (IMU, mag, baro) to the Orin over USB.
 - Simulation software
   - [`nox-py`](./libs/nox-py): Python SDK (includes ECS and JAX integration).
 - [Editor](./apps/elodin): 3D viewer and graphing tool for visualizing both simulation and flight data.

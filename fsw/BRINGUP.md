@@ -1,54 +1,98 @@
-# Flight controller bring-up (EL0002 rev 7)
+# Aleph bring-up
 
-## Which one to use
+For the flight controller EL0002 rev 7, alone or under the Orin carrier EL0001 v4.
 
 | | Use it for |
 | --- | --- |
-| **[One-shot script](#one-shot-script)** | Every board |
-| **[Full procedure](#full-procedure)** | The first boards of a new revision or assembly run, a board that fails the script, or a suspected connector, CAN, microSD or battery fault |
+| **[One command](#one-command)** | Every stack, and every flight controller on its own |
+| **[Flight controller bench procedure](#flight-controller-bench-procedure)** | The first boards of a new revision or assembly run, a board that fails, or a suspected connector, CAN, microSD or battery fault |
 
-Run all commands from the repository root. Connect one board at a time.
+Run all commands from the repository root. Connect one stack or board at a time.
 
-## One-shot script
-
-Connect the FC/debug USB-C. The board can be factory blank, alone or stacked on
-its Orin carrier. Say whether it has an IMX-6 (U26):
+## One command
 
 ```sh
-./fsw/bringup-stacked.sh --imx6 yes      # or --imx6 no
+./fsw/bringup-stacked.sh
 ```
 
-With a [bench Nomad](#bench-transmitter) and an antenna on J16, also test the radio:
+It finds what is connected, flashes and tests all of it. It is made for boards that
+have not shipped: it also **deletes every database on the Orin**, unbinds the
+ExpressLRS receiver, and replaces any custom software. It ends in a line like this:
 
-```sh
-./fsw/bringup-stacked.sh --imx6 yes --nomad NOMAD_PORT
+```text
+BRINGUP_HEALTH=pass probe=83621C7327B3D3D3 imx6=fitted radio=pass orin=aleph-f861 console=pass seconds=337 record=...
 ```
 
-It passes if the last lines include `BRINGUP_HEALTH=pass`. On a failure, `step=`
-names the stage and `report=` the full log.
+**Read that line.** A dead IMX-6 looks like a missing one, and an Orin that never
+powers up looks like a flight controller on its own. So check that `imx6=`,
+`radio=` and `orin=` name everything this unit should have.
+
+A run takes 6 minutes. The first one after a change to Rust code also compiles the
+flight software, in about 15 minutes. Records are kept in `~/aleph-bringup/`.
+
+### Before the first run
+
+1. Flash AlephOS onto the stack's SSD, once per stack, from an x86-64 Linux
+   machine: [aleph/README.md](../aleph/README.md#fresh-install--recovery-initrd-flash-over-usb-c).
+2. Set up an aarch64 Linux builder for Nix on this computer, unless it is one.
+3. For the radio test, make a [bench transmitter](#bench-transmitter).
+
+### Connections
+
+![A stack connected for bring-up](../docs/public/static/assets/aleph-bench.jpg)
+
+[Pictures of every port](../aleph/README.md#ports).
+
+| Cable | For |
+| --- | --- |
+| 4S pack, or 12-16.8 V at 3 A or more, on the flight controller's J12 | Power. **Connect it first.** USB alone does not start the Orin |
+| Flight controller USB-C (J11) to this computer | Flashes and tests the flight controller |
+| Carrier USB-C1 (J10, on the right edge) to this computer | Orin: SSH and deploy |
+| Antenna on J16, bench Nomad on this computer's USB, 1 m away | Radio test |
+| Two antennas on the Wi-Fi card, under the Orin | Wi-Fi check |
+| Optional: carrier USB-C3 (J8) to a USB-A port of this computer | Orin console |
+| Optional: Ethernet on J3, microSD card | Checked if they are there |
+
+A USB hub or dock is fine. Nothing else may be connected, and the stack has to
+lie still.
+
+### Steps
 
 | Step | What it does |
 | --- | --- |
+| `discovery` | Looks for the Orin and the bench Nomad |
 | `build` | Builds the probe, self-test and ExpressLRS images |
-| `g0-dfu` | Flashes the debug probe (U2), blank or not |
-| `probe-check` | Sets the probe's option bytes, checks VBUS and the Type-C lines |
-| `selftest` | Flashes the stack-safe self-test onto the H747 (U1) and runs it twice |
-| `elrs` | Flashes ExpressLRS 4.1.0 onto the ESP32-C3 (U22) and checks that it boots |
-| `radio-link` | With `--nomad`: binds the receiver and checks the link over the air |
+| `g0-dfu`, `probe-check` | Flashes the debug probe (U2), sets its option bytes, checks VBUS, the Type-C lines and the USB PD contract |
+| `selftest` | Flashes the stack-safe self-test onto the STM32H747 and runs it twice |
+| `elrs` | Flashes ExpressLRS 4.1.0 onto the ESP32-C3 and checks that it boots |
+| `radio-link` | Binds the receiver to the Nomad, checks the link, and unbinds it again |
 | `final-selftest` | Runs the self-test once more |
-| `artifact-hashes` | Prints the SHA-256 of every image. ExpressLRS `firmware.bin` differs on every build |
+| `orin-deploy`, `mcu-flash` | Deploys AlephOS, which flashes `sensor-fw` onto the STM32 over the board-to-board link |
+| `orin-reboot` | Everything has to come up by itself |
+| `stack-check` | Runs `aleph-status --check` on the Orin |
+| `usb-c3` | Only with a cable on USB-C3: sets up its USB chip (MCP2221A) once, and logs in to the Orin over the console. [Why it switches the USB role first](../aleph/README.md#usb-c3-serial-console) |
+| `clean-up` | Deletes **all** databases on the Orin, older ones included |
 
-It took under 4 minutes from a blank board with the radio test and the downloads
-already cached. It leaves the self-test on the H747, so flash the flight firmware
-next. On a stacked board, then deploy the Orin with `aleph/deploy.sh`.
+Without an Orin it stops after `final-selftest` and leaves the self-test on the
+STM32.
 
-It doesn't test CAN, the connector pins, microSD, the battery input, Ethernet or
-the carrier translators. The full procedure covers all but the carrier.
+### What `aleph-status --check` covers
 
-**Validated so far:** one board, on its own, from blank, on macOS. Not yet run
-stacked on a carrier, on Linux, or on a real board without an IMX-6.
+It runs on any Aleph, as root, with the stack lying still:
 
-## Full procedure
+- **Data in Elodin-DB:** the rates and values of both BMI270s, the BMM350, the
+  BMP581, the IMX-6, the attitude filter and the power measurements. The two
+  attitudes have to agree within 3 degrees in roll and pitch. Yaw is not compared:
+  the BMM350 is not calibrated on the bench.
+- **Links between the boards:** USB, SPI, CAN both ways, the interrupt line, and
+  the UART, reset and boot lines through the flashing service.
+- **Orin and carrier:** failed services, NVMe, temperatures, fan, Wi-Fi, Ethernet
+  if it has a cable, supply rails, fault flags, and both USB PD controllers.
+
+It does not cover the cameras, USB-C0 and DisplayPort, the connector pins, GPS, or
+radio range.
+
+## Flight controller bench procedure
 
 Do the stages in order and stop at the first failure. The board must be **off the
 carrier**: the full self-test drives connector pins.
@@ -105,7 +149,7 @@ board.** Touch one pad at a time.
 
 ### 3. Flash everything
 
-Run the [one-shot script](#one-shot-script) without `--nomad`. It must end in
+Run the [one command](#one-command) without the Nomad. It must end in
 `BRINGUP_HEALTH=pass`.
 
 ### 4. Full self-test
@@ -278,21 +322,25 @@ the US (FCC). The port is `/dev/cu.usbserial-*` on macOS and usually
 
 | Symptom | Cause and fix |
 | --- | --- |
-| The script finds no probe | Use a USB-C **data** cable and connect one board. A probe with bad firmware and no USB needs [recovery](probe/README.md#recovery) |
-| H747 won't attach | `./fsw/selftest/flash.sh --connect-under-reset`. The script tries this itself |
+| No probe found | Use a USB-C **data** cable and connect one board. A probe with bad firmware and no USB needs [recovery](probe/README.md#recovery) |
+| `orin=none`, but there is one | Power on J12, then carrier USB-C1. It answers after 40 s: `ping fde1:2240:a1ef::1` |
+| H747 won't attach | `./fsw/selftest/flash.sh --stacked --connect-under-reset`. The script tries this itself |
 | STATUS blinks red at power-up | Remove the microSD card and CAN cable. Then run `check.py` and read the `[FAIL]` lines |
 | `check.py` can't use the port | Close `screen` and any other terminal on it |
-| IMX-6 fails with `--imx6 yes` | Power-cycle and rerun. It needs 3 s to boot. If it fails again, check U26 and its rail (`SENS1 rail`) |
+| `imx6=absent`, but there is one | Power-cycle and rerun. It needs 3 s to boot. If it stays absent, check U26 and its rail (`SENS1 rail`) |
 | IMX-6 reports a built-in test fault | Firmware 3.1.1.0 can give false faults in its first 10 s. The self-test reruns the check on a warm module, so a reported fault is real |
+| `the STM32 bootloader does not answer` | A debugger session that died leaves the core halted: `probe-rs reset --chip STM32H747XI`, then `systemctl restart sensor-fw-flash` on the Orin |
+| The Orin resets by itself | The STM32 runs firmware that leaves PA9 (UART1 TX) floating while something on the Orin has `/dev/ttyTHS1` open |
+| `STACK_CHECK` fails on motion or attitude | The stack moved. Run `aleph-status --check` again on the Orin |
 | The bench Nomad doesn't appear | Most often a charge-only cable |
 | Flashing the Nomad fails | Connect it straight to the computer, not through a dock |
 | No radio link | Check all three antennas. Give the Nomad 4.1.0 from `nomad.sh`, not stock firmware |
 
 ## Not covered
 
-- USB PD above 5 V: the probe has no PD firmware
-- CAN frames, 4-bit microSD, Ethernet traffic, GNSS and radio range
-- Everything on the carrier side of J1
+- USB PD above 5 V, which needs a USB-C charger instead of the computer: run
+  `probe/check.sh` with the charger and the battery connected
+- 4-bit microSD, GNSS and radio range
 - Probe recovery through TP21 and TP1: documented, but never tried on rev 7
 
 ## Record

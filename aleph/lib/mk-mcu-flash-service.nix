@@ -15,16 +15,7 @@
     ];
     text = ''
       marker="$STATE_DIRECTORY/last-flashed-package"
-      desired_signature="${lib.concatStringsSep "|" [
-        (toString cfg.package)
-        (toString flashMcu)
-        cfg.serialPort
-        (toString cfg.bootloaderBaudRate)
-        cfg.boot0GpioChip
-        (toString cfg.boot0GpioLine)
-        cfg.resetGpioChip
-        (toString cfg.resetGpioLine)
-      ]}"
+      desired_signature="${cfg.package}|${flashMcu}"
       desired_firmware="${cfg.package}/firmware.bin"
 
       if [ -f "$marker" ] && [ "$(cat "$marker")" = "$desired_signature" ]; then
@@ -53,17 +44,6 @@
       StateDirectory = "mcu-flash";
       ExecStart = "${flashScript}/bin/${name}-flash-service";
       TimeoutStartSec = timeoutSec;
-      Environment = [
-        "ALEPH_FLASH_MCU_METHOD=uart"
-        "ALEPH_FLASH_MCU_ADDR=0x08000000"
-        "ALEPH_FLASH_MCU_PORT=${cfg.serialPort}"
-        "ALEPH_FLASH_MCU_BAUD=${toString cfg.bootloaderBaudRate}"
-        "ALEPH_FLASH_MCU_BRIDGE_UNIT=serial-bridge.service"
-        "ALEPH_BOOT0_GPIOCHIP=${cfg.boot0GpioChip}"
-        "ALEPH_BOOT0_GPIOLINE=${toString cfg.boot0GpioLine}"
-        "ALEPH_NRST_GPIOCHIP=${cfg.resetGpioChip}"
-        "ALEPH_NRST_GPIOLINE=${toString cfg.resetGpioLine}"
-      ];
       StandardOutput = "journal";
       StandardError = "journal";
     };

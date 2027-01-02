@@ -2178,6 +2178,9 @@ static void run(void) {
     test_ext_pins();
     test_carrier_translators();
 #else
+    pin_input(ORIN_RX, PullNone);
+    delay_us(50);
+    info("Carrier", pin_read(ORIN_RX) ? "attached, Orin running" : "none, or its Orin is off");
     con_puts("[INFO] Stack-safe exclusions: CAN drive, connector/microSD drive, carrier-translator checks\n");
 #endif
     test_leds();
@@ -2209,6 +2212,7 @@ int main(void) {
     (void)RCC->APB1LENR;
 
     time_init();
+    pin_output(ORIN_TX, true, false);
     pin_output(LED_RED, false, false);
     pin_output(LED_GREEN, false, false);
     pin_output(LED_BLUE, false, false);

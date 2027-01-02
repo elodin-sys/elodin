@@ -10,7 +10,7 @@ const VREFINT_CHANNEL: u8 = 19;
 const VSENSE_CHANNEL: u8 = 18;
 const VBAT_CHANNEL: u8 = 17;
 const TS_CAL1_TEMP: f32 = 30.0;
-const TS_CAL2_TEMP: f32 = 110.0;
+const TS_CAL2_TEMP: f32 = 130.0;
 
 unsafe fn read_factory_u16(addr: *const u16) -> u16 {
     unsafe { core::ptr::read_volatile(addr) }
@@ -156,16 +156,9 @@ impl Adc<pac::ADC3> {
         rcc.d3ccipr.modify(|_, w| w.adcsel().pll2_p());
 
         let adc3_common = unsafe { &*pac::ADC3_COMMON::ptr() };
-        adc3_common.ccr.modify(|_, w| {
-            w.presc()
-                .div1()
-                .vrefen()
-                .set_bit()
-                .vsenseen()
-                .set_bit()
-                .vbaten()
-                .set_bit()
-        });
+        adc3_common
+            .ccr
+            .modify(|_, w| w.presc().div1().vrefen().set_bit().vsenseen().set_bit());
 
         adc.cr.modify(|_, w| w.deeppwd().set_bit());
         adc.cr
@@ -232,8 +225,14 @@ impl Adc<pac::ADC3> {
         }
     }
 
+    /// RTC backup cell. The divider drains it, so it is connected only for the reading.
     pub fn read_vbat(&mut self) -> f32 {
-        self.read(VBAT_CHANNEL) * 4.0
+        let common = unsafe { &*pac::ADC3_COMMON::ptr() };
+        common.ccr.modify(|_, w| w.vbaten().set_bit());
+        cortex_m::asm::delay(40_000); // 100 us
+        let voltage = self.read(VBAT_CHANNEL) * 4.0;
+        common.ccr.modify(|_, w| w.vbaten().clear_bit());
+        voltage
     }
 
     pub fn read_temp(&mut self) -> f32 {

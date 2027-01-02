@@ -82,9 +82,11 @@ in {
       wget
       iperf3
       i2c-tools
+      can-utils
+      spi-tools
       # Utilities for interfacing with the MCU
-      (writeShellScriptBin "reset-mcu" (builtins.readFile ../scripts/reset-mcu.sh))
-      (writeShellScriptBin "flash-mcu" (builtins.readFile ../scripts/flash-mcu.sh))
+      pkgs.reset-mcu
+      pkgs.flash-mcu
       (writeShellScriptBin "aleph-scan" (builtins.readFile ../scripts/aleph-scan.sh))
       aleph-status
       video-streamer

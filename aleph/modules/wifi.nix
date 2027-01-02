@@ -32,6 +32,8 @@ in {
     wantedBy = ["network-pre.target"];
   };
   networking.dhcpcd.enable = true;
+  # It sometimes ignores the stop request, and held up reboots for 90 s.
+  systemd.services.dhcpcd.serviceConfig.TimeoutStopSec = 5;
   networking.wireless.iwd = {
     enable = true;
     settings = {

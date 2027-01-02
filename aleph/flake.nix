@@ -222,6 +222,7 @@
 
         flash-initrd = import ./lib/mk-initrd-flash.nix {
           inherit nixpkgs alephSystem baseModules secureBzip2Overlay;
+          installSystem = nixosConfigurations.default;
         };
       };
       lib.installerSystem = installerSystem;

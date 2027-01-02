@@ -13,10 +13,10 @@ The computer, a first-light MCU image, and the bridges that land logs and SoC te
 | Dir | What |
 | --- | --- |
 | [aleph-setup](aleph-setup/) | First-boot wizard: WiFi and a user account |
-| [aleph-status](aleph-status/) | Terminal status for the OS, hardware, sensors, and SoC |
+| [aleph-status](aleph-status/) | Terminal status for the OS, hardware, sensors, and SoC. `--check` tests the whole stack |
 | [c-blinky](c-blinky/README.md) | STM32 blink image with UART logs |
 | [openocd](openocd/) | Host SWD flash of an STM32 ELF (`flash.sh`, `aleph.cfg`) |
-| [serial-bridge](serial-bridge/) | MCU UART frames into Elodin-DB |
+| [serial-bridge](serial-bridge/) | STM32 records into Elodin-DB, and Orin telemetry to the STM32 |
 | [tegrastats-bridge](tegrastats-bridge/) | Orin CPU, GPU, and temperature into Elodin-DB |
 
 ### Advanced
@@ -25,7 +25,7 @@ Sensors, estimation, control, and video.
 
 | Dir | What |
 | --- | --- |
-| [sensor-fw](sensor-fw/README.md) | STM32 firmware: IMUs, magnetometer, barometer, and GPS, out over UART and onto the SD card |
+| [sensor-fw](sensor-fw/README.md) | STM32 firmware: IMUs, IMX-6, magnetometer, barometer, and GPS, out over USB to the Orin and onto the SD card |
 | [blackbox](blackbox/) | IMU, GPS, and compass records shared by `sensor-fw` and `serial-bridge` |
 | [mekf](mekf/README.md) | Attitude filter on the Orin, and the spec for the sensor pipeline |
 | [lqr](lqr/) | Attitude controller. Torque from the MEKF estimate |
@@ -36,16 +36,15 @@ Sensors, estimation, control, and video.
 
 ## Aleph Flight Controller
 
-Bring-up for revision 7 (EL0002 7.0.0), with or without the optional IMX-6 (U26).
-Connect the board's FC/debug USB-C and run, from the repository root:
+Bring-up of a stack, or of a flight controller alone. Connect it and run, from the
+repository root:
 
 ```sh
-./fsw/bringup-stacked.sh --imx6 yes      # or --imx6 no
+./fsw/bringup-stacked.sh
 ```
 
-This flashes and tests a board, blank or not, alone or stacked on its carrier.
-[BRINGUP.md](BRINGUP.md) explains it, and has the full bench procedure for new
-revisions and faulty boards.
+This finds, flashes and tests the flight controller, the Orin and its carrier, and
+the links between them. [BRINGUP.md](BRINGUP.md) has the connections and what it covers.
 
 | Dir | What |
 | --- | --- |

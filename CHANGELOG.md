@@ -6,7 +6,16 @@
 - **(perf)** `elodin terrain prepare` downloads in parallel over reused connections, about 9x faster on Falcon 9. Add `--workers` (or `ELODIN_TERRAIN_WORKERS`) and `--dry-run` ([#1200](https://github.com/elodin-sys/elodin/pull/1200)).
 - **(breaking)** Flight-controller bring-up firmware moves from board revision 6 to revision 7: probe and self-test pin maps, CAN port names, the IMX-6 on UART5, and probe checks for VBUS, the Type-C lines, the hub and the option bytes. The self-test and `check.py --imx6` support boards with and without the optional IMX-6. `fsw/probe/flash.sh optbytes` is removed.
 - **(feat)** Test the flight controller's ExpressLRS link from a laptop: `fsw/elrs/nomad.sh` turns a RadioMaster Nomad into a USB bench transmitter, and `fsw/elrs/link_test.py` binds the receiver and checks stick data, link quality and RSSI.
-- **(breaking)** `fsw/bringup-stacked.sh` brings up a factory-blank flight controller in one command, alone or stacked, and now requires `--imx6 yes|no`. `--nomad PORT` adds the radio link test. `fsw/BRINGUP.md` has the full bench procedure.
+- **(breaking)** Aleph moves to the flight controller EL0002 rev 7 and carrier EL0001 v4.2.1, and no longer supports older boards. `sensor-fw` and the Orin talk over USB instead of the UART, and `serial-bridge` writes the new `mcu.*`, `aleph.*` and `imx6.*` tables.
+- **(breaking)** Aleph's `imu.*` data is now in one frame: body forward-right-down, world north-east-down. The gyro axes had the wrong signs. Redo the magnetometer calibration (`mag_cal`).
+- **(feat)** `sensor-fw` reads the Inertial Sense IMX-6, if fitted, and streams its IMU, attitude and barometer into Elodin-DB.
+- **(feat)** `aleph-status --check` tests a whole Aleph stack: live sensor data in Elodin-DB, the USB, SPI, CAN and interrupt links between the boards, the carrier and the Orin.
+- **(feat)** `fsw/bringup-stacked.sh` brings up and verifies a flight controller, alone or stacked on an Orin, in one command without options. With a cable on USB-C3 it also sets up the carrier's USB chip and tests the Orin console. `fsw/BRINGUP.md` has the connections.
+- **(feat)** New Aleph databases open in the Editor with a view of attitude, sensors, power and the STM32 log. `elodin-db run --assets` can be repeated.
+- **(fix)** Flashing the STM32 from the Orin works on the new boards, whatever the STM32 is running, and no longer needs the GPIO expander.
+- **(feat)** The flight controller takes USB Power Delivery up to 20 V: its debug probe negotiates the highest fixed voltage the source has.
+- **(fix)** Aleph reboots no longer hang for 90 s when `dhcpcd` ignores the stop request.
+- **(perf)** The Aleph initrd flash installs the default system, flight software included, so the first deploy no longer copies all of it.
 - **(fix)** The flight-controller debug probe no longer drops console bytes at high baud rates; the USART interrupt never had priority over USB.
 - **(fix)** Flight-controller self-test delays could end early when SysTick wrapped during a read.
 - **(perf)** Speed up headless sensor-camera rendering and Cesium terrain streaming: remove redundant 200 ms `DumpMetadata` polling and 1 kHz idle ECS updates, eliminate the duplicate thermal-mask scene depth pass by sharing `ViewDepthTexture`, split LWIR post-processing into two passes with 2× downsampled Auto-AGC readback, convert `gray8` and dispatch headless frames directly from readback workers, use metadata ETags in `assets_http`, and bump `bevy-cesium` to `v0.6.0`.
