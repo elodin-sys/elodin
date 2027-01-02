@@ -173,17 +173,77 @@ async fn connect_to_wifi() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ExistingUser {
+    None,
+    System,
+    Regular,
+}
+
+fn lookup_user(passwd: &str, username: &str) -> ExistingUser {
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() < 7 || fields[0] != username {
+            continue;
+        }
+        let uid = fields[2].parse::<u32>().ok();
+        let home = fields[5];
+        let shell = fields[6];
+        let is_regular = uid.is_some_and(|u| (1000..65534).contains(&u))
+            && home == format!("/home/{username}")
+            && !shell.ends_with("/nologin")
+            && !shell.ends_with("/false");
+        return if is_regular {
+            ExistingUser::Regular
+        } else {
+            ExistingUser::System
+        };
+    }
+    ExistingUser::None
+}
+
 async fn create_user() -> anyhow::Result<String> {
     print_header("Create User Account", Color::Blue);
 
-    let mut username_prompt = Readline::default().title("Enter username").prompt()?;
-    let username = username_prompt.run()?;
+    let mut create = true;
+    let username = loop {
+        let mut username_prompt = Readline::default().title("Enter username").prompt()?;
+        let username = username_prompt.run()?.trim().to_string();
+        if username.is_empty() {
+            continue;
+        }
+        let passwd = fs::read_to_string("/etc/passwd")?;
+        match lookup_user(&passwd, &username) {
+            ExistingUser::None => break username,
+            ExistingUser::System => {
+                print_header(
+                    format!("'{username}' is a system account. Choose another username"),
+                    Color::Red,
+                );
+            }
+            ExistingUser::Regular => {
+                let update = Confirm::new(format!(
+                    "User '{username}' already exists. Update its password and SSH keys?"
+                ))
+                .prompt()?
+                .run()?
+                    == "y";
+                if update {
+                    create = false;
+                    break username;
+                }
+            }
+        }
+    };
 
+    let password_title = if create {
+        "Enter password for the new account"
+    } else {
+        "Enter new password (leave empty to keep current)"
+    };
     let mut password = None;
     loop {
-        let mut password_prompt = Password::default()
-            .title("Enter password for the new account")
-            .prompt()?;
+        let mut password_prompt = Password::default().title(password_title).prompt()?;
         let pass = password.insert(password_prompt.run()?);
         if pass.is_empty() {
             password = None;
@@ -199,23 +259,24 @@ async fn create_user() -> anyhow::Result<String> {
         print_header("Passwords do not match", Color::Red);
     }
 
-    let result = Command::new("useradd")
-        .args([
-            "-m",
-            "-G",
-            "wheel,dialout,video,podman",
-            "-s",
-            "/run/current-system/sw/bin/bash",
-            "-U",
-            &username,
-        ])
-        .status()
-        .await?;
+    if create {
+        let result = Command::new("useradd")
+            .args([
+                "-m",
+                "-G",
+                "wheel,dialout,video,podman",
+                "-s",
+                "/run/current-system/sw/bin/bash",
+                "-U",
+                &username,
+            ])
+            .status()
+            .await?;
 
-    // 9: the user exists. A setup that failed after this step runs again.
-    if !result.success() && result.code() != Some(9) {
-        print_header("Failed to create user", Color::Red);
-        return Err(anyhow!("useradd command failed"));
+        if !result.success() {
+            print_header("Failed to create user", Color::Red);
+            return Err(anyhow!("useradd command failed"));
+        }
     }
 
     if let Some(password) = password {
@@ -235,14 +296,20 @@ async fn create_user() -> anyhow::Result<String> {
         let passwd_result = passwd_process.wait_with_output().await?;
 
         if passwd_result.status.success() {
+            let action = if create { "created" } else { "updated" };
             print_header(
-                format!("User '{}' created successfully", username),
+                format!("User '{username}' {action} successfully"),
                 Color::Green,
             );
         } else {
             print_header("Failed to set password", Color::Red);
             return Err(anyhow!("chpasswd command failed"));
         }
+    } else if create {
+        print_header(
+            format!("User '{username}' created successfully"),
+            Color::Green,
+        );
     }
 
     Ok(username)
@@ -338,7 +405,7 @@ async fn save_public_keys(username: &str, public_keys: &str) -> anyhow::Result<(
             .await?;
 
         let res = Command::new("chown")
-            .args(["-R", &format!("{}:{}", username, username), &ssh_dir])
+            .args(["-R", &format!("{username}:"), &ssh_dir])
             .status()
             .await?;
         if !res.success() {
@@ -363,7 +430,7 @@ async fn save_public_keys(username: &str, public_keys: &str) -> anyhow::Result<(
         .await?;
 
     let res = Command::new("chown")
-        .args([&format!("{}:{}", username, username), &authorized_keys_path])
+        .args([&format!("{username}:"), &authorized_keys_path])
         .status()
         .await?;
     if !res.success() {
@@ -371,4 +438,27 @@ async fn save_public_keys(username: &str, public_keys: &str) -> anyhow::Result<(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_PASSWD: &str =
+        "root:x:0:0:System administrator:/root:/run/current-system/sw/bin/bash
+sshd:x:995:993:SSH:/var/empty:/run/current-system/sw/bin/nologin
+nixbld1:x:30001:30000:Nix build user 1:/var/empty:/run/current-system/sw/bin/nologin
+nobody:x:65534:65534:Unprivileged:/var/empty:/run/current-system/sw/bin/nologin
+dan:x:1000:1000::/home/dan:/run/current-system/sw/bin/bash
+";
+
+    #[test]
+    fn lookup_user_distinguishes_system_and_regular_accounts() {
+        assert_eq!(lookup_user(SAMPLE_PASSWD, "alice"), ExistingUser::None);
+        assert_eq!(lookup_user(SAMPLE_PASSWD, "root"), ExistingUser::System);
+        assert_eq!(lookup_user(SAMPLE_PASSWD, "sshd"), ExistingUser::System);
+        assert_eq!(lookup_user(SAMPLE_PASSWD, "nixbld1"), ExistingUser::System);
+        assert_eq!(lookup_user(SAMPLE_PASSWD, "nobody"), ExistingUser::System);
+        assert_eq!(lookup_user(SAMPLE_PASSWD, "dan"), ExistingUser::Regular);
+    }
 }
