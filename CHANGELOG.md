@@ -8,9 +8,10 @@
 - **(feat)** Test the flight controller's ExpressLRS link from a laptop: `fsw/elrs/nomad.sh` turns a RadioMaster Nomad into a USB bench transmitter, and `fsw/elrs/link_test.py` binds the receiver and checks stick data, link quality and RSSI.
 - **(breaking)** Aleph moves to the flight controller EL0002 rev 7 and carrier EL0001 v4.2.1, and no longer supports older boards. `sensor-fw` and the Orin talk over USB instead of the UART, and `serial-bridge` writes the new `mcu.*`, `aleph.*` and `imx6.*` tables.
 - **(breaking)** Aleph's `imu.*` data is now in one frame: body forward-right-down, world north-east-down. The gyro axes had the wrong signs. Redo the magnetometer calibration (`mag_cal`).
+- **(fix)** Aleph's attitude filter (`mekf`) takes only the heading from the magnetometer. An uncalibrated magnetometer used to tilt roll and pitch by 10 degrees and more.
 - **(feat)** `sensor-fw` reads the Inertial Sense IMX-6, if fitted, and streams its IMU, attitude and barometer into Elodin-DB.
 - **(feat)** `aleph-status --check` tests a whole Aleph stack: live sensor data in Elodin-DB, the USB, SPI, CAN and interrupt links between the boards, the carrier and the Orin.
-- **(feat)** `fsw/bringup-stacked.sh` brings up and verifies a flight controller, alone or stacked on an Orin, in one command without options. With a cable on USB-C3 it also sets up the carrier's USB chip and tests the Orin console. `fsw/BRINGUP.md` has the connections.
+- **(feat)** `fsw/bringup-stacked.sh` brings up and verifies a flight controller, alone or stacked on an Orin, in one command without options. It formats a microSD card that is not FAT32, which the firmware could not use. With a cable on USB-C3 it also sets up the carrier's USB chip and tests the Orin console. `fsw/BRINGUP.md` has the connections.
 - **(feat)** New Aleph databases open in the Editor with a view of attitude, sensors, power and the STM32 log. `elodin-db run --assets` can be repeated.
 - **(fix)** Flashing the STM32 from the Orin works on the new boards, whatever the STM32 is running, and no longer needs the GPIO expander.
 - **(feat)** The flight controller takes USB Power Delivery up to 20 V: its debug probe negotiates the highest fixed voltage the source has.

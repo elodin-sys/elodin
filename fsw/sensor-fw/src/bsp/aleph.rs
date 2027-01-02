@@ -358,6 +358,13 @@ impl Pins {
         pins.pc10.output_speed(OutputSpeed::VeryHigh);
         pins.pc11.output_speed(OutputSpeed::VeryHigh);
 
+        // The board has no pull-ups on the card's command and data lines
+        pins.pd2.pull(Pull::Up);
+        pins.pc8.pull(Pull::Up);
+        pins.pc9.pull(Pull::Up);
+        pins.pc10.pull(Pull::Up);
+        pins.pc11.pull(Pull::Up);
+
         // Set high speed for USB
         pins.pa11.output_speed(OutputSpeed::VeryHigh);
         pins.pa12.output_speed(OutputSpeed::VeryHigh);

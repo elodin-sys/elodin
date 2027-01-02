@@ -57,7 +57,8 @@ flight software, in about 15 minutes. Records are kept in `~/aleph-bringup/`.
 | Antenna on J16, bench Nomad on this computer's USB, 1 m away | Radio test |
 | Two antennas on the Wi-Fi card, under the Orin | Wi-Fi check |
 | Optional: carrier USB-C3 (J8) to a USB-A port of this computer | Orin console |
-| Optional: Ethernet on J3, microSD card | Checked if they are there |
+| Optional: Ethernet on J3 | Checked if it is there |
+| Optional: microSD card of 4 GB or more | The flight firmware's log. **The script erases and formats it**, unless it is FAT32 already |
 
 A USB hub or dock is fine. Nothing else may be connected, and the stack has to
 lie still.
@@ -72,6 +73,7 @@ lie still.
 | `selftest` | Flashes the stack-safe self-test onto the STM32H747 and runs it twice |
 | `elrs` | Flashes ExpressLRS 4.1.0 onto the ESP32-C3 and checks that it boots |
 | `radio-link` | Binds the receiver to the Nomad, checks the link, and unbinds it again |
+| `microsd` | Only with a card: formats it as FAT32, the only format `sensor-fw` can use, unless it is FAT32 already. About 50 s for 64 GB. `stack-check` then requires that `sensor-fw` uses it |
 | `final-selftest` | Runs the self-test once more |
 | `orin-deploy`, `mcu-flash` | Deploys AlephOS, which flashes `sensor-fw` onto the STM32 over the board-to-board link |
 | `orin-reboot` | Everything has to come up by itself |
@@ -347,7 +349,7 @@ the US (FCC). The port is `/dev/cu.usbserial-*` on macOS and usually
 
 - USB PD above 5 V, which needs a USB-C charger instead of the computer: run
   `probe/check.sh` with the charger and the battery connected
-- 4-bit microSD, GNSS and radio range
+- GNSS, radio range, and the microSD socket if it has no card
 - Probe recovery through TP21 and TP1: documented, but never tried on rev 7
 
 ## Record

@@ -16,6 +16,7 @@ Flashes and tests whatever is connected, and ends in BRINGUP_HEALTH=pass or fail
                       needs AlephOS on its SSD (../aleph/README.md, "Fresh Install").
   Carrier USB-C3      optional, for the Orin's console.
   Bench Nomad         USB, for the radio test. See elrs/nomad.sh.
+  microSD card        optional. ERASED and formatted, unless it is FAT32 already.
 
 The last line says what was found, so check that nothing is missing from it.
 EOT
@@ -36,13 +37,13 @@ log="$tmp/log"
 exec > >(tee "$log") 2>&1
 
 step="initialization"
-probe="none" orin="none" imx6="unknown" radio="not-tested" console="not-tested"
+probe="none" orin="none" imx6="unknown" radio="not-tested" card="not-tested" console="not-tested"
 finish() {
   status=$?
   record="$records/$([ "$orin" = none ] && echo "$probe" || echo "$orin")-$(date +%Y%m%dT%H%M%S).log"
   result=pass
   [ "$status" -eq 0 ] || result="fail step=$step"
-  echo "BRINGUP_HEALTH=$result probe=$probe imx6=$imx6 radio=$radio orin=$orin console=$console seconds=$SECONDS record=$record"
+  echo "BRINGUP_HEALTH=$result probe=$probe imx6=$imx6 radio=$radio card=$card orin=$orin console=$console seconds=$SECONDS record=$record"
   sleep 0.2 # let tee catch up
   cp "$log" "$record"
   rm -rf "$tmp"
@@ -123,6 +124,11 @@ if [ -n "$nomad" ]; then
   radio=pass
 fi
 
+# sensor-fw can only use FAT32, and large cards are sold as exFAT.
+begin microsd
+python3 -u "$root/selftest/check.py" "$uart3" "$uart6" --key f --timeout 600 | tee "$tmp/card"
+if grep -q "microSD card: none" "$tmp/card"; then card=none; fi
+
 begin final-selftest
 python3 -u "$root/selftest/check.py" "$uart3" "$uart6" --stacked
 
@@ -152,6 +158,14 @@ on_orin "date -u -s @$(date +%s) >/dev/null; aleph-status --check" | tee "$tmp/c
 if ! grep -q "imx6=$imx6 " "$tmp/check"; then
   echo "the self-test found the IMX-6 $imx6, and sensor-fw did not" >&2
   exit 1
+fi
+if [ "$card" != none ]; then
+  if ! grep -q "microSD: card in use" "$tmp/check"; then
+    card=fail
+    echo "the self-test can use the microSD card, and sensor-fw cannot" >&2
+    exit 1
+  fi
+  card=pass
 fi
 
 # Status bit 0 of the USB-C3 PD controller: a cable is connected.

@@ -72,13 +72,21 @@ fn step(mut mekf: State, input: Input, config: &Config, time: i64) -> (State, Ou
     let accel_ref = Vec3::new(0.0, 0.0, 1.0);
     let mag_ref = config.mekf.mag_ref.normalize();
     let (accel_sigma, mag_sigma) = (config.mekf.accel_sigma, config.mekf.mag_sigma);
-    mekf = match (accel, mag) {
-        (Some(accel), Some(mag)) => {
-            mekf.estimate_attitude([accel, mag], [accel_ref, mag_ref], [accel_sigma, mag_sigma])
-        }
-        (Some(accel), None) => fuse_one(mekf, accel, accel_ref, accel_sigma),
-        (None, Some(mag)) => fuse_one(mekf, mag, mag_ref, mag_sigma),
-        (None, None) => mekf.estimate_attitude([], [], []),
+    // East, from the field and gravity, carries the heading alone. The field itself would also
+    // tilt the attitude, by several degrees while the magnetometer is not calibrated.
+    let east = accel
+        .zip(mag)
+        .and_then(|(down, mag)| unit(down.cross(&mag)));
+    let east_ref = accel_ref.cross(&mag_ref).normalize();
+    mekf = match (accel, east, mag) {
+        (Some(accel), Some(east), _) => mekf.estimate_attitude(
+            [accel, east],
+            [accel_ref, east_ref],
+            [accel_sigma, mag_sigma],
+        ),
+        (Some(accel), None, _) => fuse_one(mekf, accel, accel_ref, accel_sigma),
+        (None, _, Some(mag)) => fuse_one(mekf, mag, mag_ref, mag_sigma),
+        (None, _, None) => mekf.estimate_attitude([], [], []),
     };
     mekf.reset_if_invalid();
     let world_pos = nox::SpatialTransform::from_angular(mekf.q_hat);
@@ -368,6 +376,32 @@ mod tests {
         }
         let bias = mekf.b_hat.norm().into_buf();
         assert!(bias < 1e-4, "gyro bias {bias} rad/s");
+    }
+
+    /// Every new board has an uncalibrated magnetometer. It may be wrong about the heading only.
+    #[test]
+    fn mag_error_does_not_tilt() {
+        let config = Config::default();
+        let truth = Quat::from_axis_angle(Vec3::from_buf([0.6, 0.8, 0.0]), 0.2);
+        let down = truth.inverse() * Vec3::new(0.0, 0.0, 1.0);
+        let field = (truth.inverse() * config.mekf.mag_ref).into_buf();
+        for offset in [[60.0, 0.0, 0.0], [0.0, -60.0, 0.0], [20.0, 30.0, -90.0]] {
+            let mag = [0, 1, 2].map(|i| (field[i] + offset[i]) as f32);
+            let input = Input {
+                accel: Vec3::from_buf(down.into_buf().map(|x| x as f32)),
+                gyro: Vec3::from_buf([0.0; 3]),
+                mag: Vec3::from_buf(mag),
+            };
+            let mut mekf = new_state(&config);
+            for _ in 0..800 * 5 {
+                let (next, output) = step(mekf, input.clone(), &config, 0);
+                mekf = next;
+                assert_finite(&output);
+            }
+            let err = (mekf.q_hat.inverse() * Vec3::new(0.0, 0.0, 1.0) - down).norm();
+            let err = err.into_buf().to_degrees();
+            assert!(err < 0.1, "tilted by {err} deg with offset {offset:?}");
+        }
     }
 
     #[test]

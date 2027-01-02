@@ -375,7 +375,7 @@ fn check_mcu(report: &mut Report, first: &Mcu, last: &Mcu, rate: f32) {
         if card {
             "card in use"
         } else {
-            "no usable card"
+            "no card in use"
         },
     );
 }

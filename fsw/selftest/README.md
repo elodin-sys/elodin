@@ -37,8 +37,9 @@ run the automated two-console checker:
 ./fsw/selftest/check.py UART3_PORT UART6_PORT --stacked
 ```
 
-Stack-safe mode never drives CAN, connector/microSD pins, or the carrier
-translator inputs. Those checks require the isolated-board flow above.
+Stack-safe mode never drives CAN, connector pins, or the carrier translator
+inputs, and the microSD pins only for `f`. Those checks require the
+isolated-board flow above.
 
 Open the probe's `Aleph FC UART3` console at 115200 8N1 (for example
 `screen /dev/cu.usbmodem*3 115200`) and press a key from the table below. The blue LED is lit
@@ -59,6 +60,7 @@ those that don't end in a summary.
 | `p`, `c` | ExpressLRS passthrough on UART6: ROM loader, or CRSF. Until reset |
 | `k` | CAN with a pin-to-pin JST GH cable from J2 to J10: each transceiver must drive both buses |
 | `d` | microSD card in SPI mode (CLK, CMD, D0, D3), and the `SD_EN` (PB7) switch |
+| `f` | **Erases** a microSD card and formats it as FAT32 for `sensor-fw`, unless it is FAT32 already. Give `check.py` `--timeout 600` |
 | `w` | One connector pin high at a time for a meter, then P5V_AUX off. Any key steps |
 | `i` | IMX-6 deep test, about 70 s. Keep the board still |
 | `s` | Live IMX-6 data |

@@ -1826,6 +1826,152 @@ static void test_eeprom_rw(void) {
           restored);
 }
 
+// ---- microSD card in SPI mode ----
+
+// Returns the R1 response, or 0xFF when the card stays silent. CS stays low.
+static uint8_t sd_cmd(uint8_t cmd, uint32_t arg, uint8_t crc) {
+    spi_select(&SPI_SD, false);
+    (void)spi_byte(&SPI_SD, 0xFF);
+    spi_select(&SPI_SD, true);
+    (void)spi_byte(&SPI_SD, 0xFF);
+    (void)spi_byte(&SPI_SD, 0x40u | cmd);
+    for (int s = 24; s >= 0; s -= 8) (void)spi_byte(&SPI_SD, (uint8_t)(arg >> s));
+    (void)spi_byte(&SPI_SD, crc);
+    uint8_t r = 0xFF;
+    for (int i = 0; i < 16 && (r & 0x80u); i++) r = spi_byte(&SPI_SD, 0xFF);
+    return r;
+}
+
+static void sd_open(void) {
+    spi_init(&SPI_SD);
+    pin_input(SPI_SD.miso, PullUp);  // the board has no pull-ups on the card lines
+    for (int i = 0; i < 10; i++) (void)spi_byte(&SPI_SD, 0xFF);
+}
+
+static void sd_close(void) {
+    spi_select(&SPI_SD, false);
+    pin_input(SPI_SD.sck, PullNone);
+    pin_input(SPI_SD.mosi, PullNone);
+    pin_input(SPI_SD.miso, PullNone);
+    pin_input(SPI_SD.cs, PullNone);
+}
+
+// The only way back from SPI mode. The lines are low meanwhile, or they would feed the card.
+static void sd_power_cycle(void) {
+    pin_output(SPI_SD.cs, false, false);
+    pin_output(SPI_SD.sck, false, false);
+    pin_output(SPI_SD.mosi, false, false);
+    pin_input(SPI_SD.miso, PullNone);
+    pin_output(SD_EN, false, false);
+    delay_ms(200);
+    pin_write(SD_EN, true);
+    delay_ms(1);
+    pin_input(SD_EN, PullNone);  // back to the R54 pull-up
+    delay_ms(10);
+}
+
+static void sd_init(void) {
+    uint8_t r = 0xFF;
+    uint32_t start = now_ms();
+    while (r != 0u && (uint32_t)(now_ms() - start) < 1000u) {
+        (void)sd_cmd(55, 0, 0x65);
+        r = sd_cmd(41, 0x40000000u, 0x77);
+    }
+    check(r == 0u, "microSD init", "ACMD41 0x%02x after %u ms", r, (uint32_t)(now_ms() - start));
+}
+
+static bool sd_data(uint8_t cmd, uint32_t arg, uint8_t *data, unsigned len) {
+    uint8_t token = 0xFF;
+    if (sd_cmd(cmd, arg, 0x01) != 0u) return false;
+    for (int i = 0; i < 10000 && token == 0xFFu; i++) token = spi_byte(&SPI_SD, 0xFF);
+    for (unsigned i = 0; i < len; i++) data[i] = spi_byte(&SPI_SD, 0xFF);
+    for (int i = 0; i < 2; i++) (void)spi_byte(&SPI_SD, 0xFF);  // CRC, or it reads as the next response
+    return token == 0xFEu;
+}
+
+// ---- 'f': format a microSD card that sensor-fw could not use ----
+
+static uint8_t sector[512];
+
+static bool sd_read(uint32_t lba) {
+    return sd_data(17, lba, sector, sizeof sector);
+}
+
+static bool sd_ready(void) {
+    uint32_t start = now_ms();
+    while (spi_byte(&SPI_SD, 0xFF) != 0xFFu) {
+        if ((uint32_t)(now_ms() - start) > 1000u) return false;
+    }
+    return true;
+}
+
+// spi_byte() without its delays: formatting writes some 16 MB
+static void sd_send(uint8_t out) {
+    for (int i = 7; i >= 0; i--) {
+        pin_write(SPI_SD.mosi, (out >> i) & 1u);
+        pin_write(SPI_SD.sck, true);
+        pin_write(SPI_SD.sck, false);
+    }
+}
+
+// Writes `sector` `count` times.
+static bool sd_write(uint32_t lba, uint32_t count) {
+    bool ok = sd_cmd(25, lba, 0x01) == 0u;
+    for (; ok && count; count--) {
+        sd_send(0xFF);
+        sd_send(0xFC);
+        for (unsigned i = 0; i < sizeof sector; i++) sd_send(sector[i]);
+        sd_send(0xFF);  // CRC, not checked in SPI mode
+        sd_send(0xFF);
+        ok = (spi_byte(&SPI_SD, 0xFF) & 0x1Fu) == 0x05u && sd_ready();
+    }
+    sd_send(0xFD);
+    sd_send(0xFF);
+    return sd_ready() && ok;
+}
+
+#include "fat32.h"
+
+static void sd_format_card(void) {
+    uint8_t csd[16];
+    bool found;
+    sd_init();
+    if (fails) return;
+    if (!sd_data(9, 0, csd, sizeof csd) || csd[0] >> 6 != 1u) {
+        fail("microSD card", "no size, or a card of 2 GB or less");
+        return;
+    }
+    uint32_t sectors = (((csd[7] & 0x3Fu) << 16 | (uint32_t)csd[8] << 8 | csd[9]) + 1u) * 1024u;
+    if (!fat32_find(&found)) {  // never erase what may only be a bad contact
+        fail("microSD card", "does not read");
+        return;
+    }
+    if (found) {
+        pass("microSD card", "%u MB, already FAT32: left as it is", sectors / 2048u);
+        return;
+    }
+    con_printf("[INFO] microSD card: formatting %u MB as FAT32\n", sectors / 2048u);
+    uint32_t start = now_ms();
+    bool ok = fat32_format(sectors) && fat32_find(&found) && found;
+    check(ok, "microSD card", "%u MB, formatted in %u ms", sectors / 2048u, (uint32_t)(now_ms() - start));
+}
+
+static void sd_format(void) {
+    passes = fails = warnings = 0;
+    sd_power_cycle();  // sensor-fw leaves it in SD mode
+    sd_open();
+    uint8_t idle = sd_cmd(0, 0, 0x95);
+    if (idle == 0xFFu) {
+        info("microSD card", "none");
+    } else {
+        check(idle == 0x01u && sd_cmd(8, 0x1AAu, 0x87) == 0x01u, "microSD answer", "CMD0 0x%02x", idle);
+        if (!fails) sd_format_card();
+    }
+    sd_power_cycle();
+    sd_close();
+    con_printf("=== %u passed, %u failed, %u warnings ===\n", passes, fails, warnings);
+}
+
 // ---- Connector and microSD pins: shorts to rails, ground or each other ----
 
 #ifndef STACKED_SAFE
@@ -1905,27 +2051,7 @@ static void connector_walk(void) {
     con_puts("=== walk done ===\n");
 }
 
-// ---- 'd': microSD card in SPI mode ----
-
-// Returns the R1 response, or 0xFF when the card stays silent. CS stays low.
-static uint8_t sd_cmd(uint8_t cmd, uint32_t arg, uint8_t crc) {
-    spi_select(&SPI_SD, false);
-    (void)spi_byte(&SPI_SD, 0xFF);
-    spi_select(&SPI_SD, true);
-    (void)spi_byte(&SPI_SD, 0xFF);
-    (void)spi_byte(&SPI_SD, 0x40u | cmd);
-    for (int s = 24; s >= 0; s -= 8) (void)spi_byte(&SPI_SD, (uint8_t)(arg >> s));
-    (void)spi_byte(&SPI_SD, crc);
-    uint8_t r = 0xFF;
-    for (int i = 0; i < 16 && (r & 0x80u); i++) r = spi_byte(&SPI_SD, 0xFF);
-    return r;
-}
-
-static void sd_open(void) {
-    spi_init(&SPI_SD);
-    pin_input(SPI_SD.miso, PullUp);  // the board has no pull-ups on the card lines
-    for (int i = 0; i < 10; i++) (void)spi_byte(&SPI_SD, 0xFF);
-}
+// ---- 'd': microSD card check ----
 
 static void sd_test(void) {
     passes = fails = warnings = 0;
@@ -1939,43 +2065,21 @@ static void sd_test(void) {
     check(idle == 0x01u && v2 == 0x01u && echo[3] == 0xAAu, "microSD card", "CMD0 0x%02x, CMD8 0x%02x echo 0x%02x (expect 0x01, 0x01, 0xaa)",
           idle, v2, echo[3]);
     if (!fails) {
-        uint8_t r = 0xFF;
-        uint32_t start = now_ms();
-        while (r != 0u && (uint32_t)(now_ms() - start) < 1000u) {
-            (void)sd_cmd(55, 0, 0x65);
-            r = sd_cmd(41, 0x40000000u, 0x77);
-        }
-        check(r == 0u, "microSD init", "ACMD41 0x%02x after %u ms", r, (uint32_t)(now_ms() - start));
-        uint8_t cid[16] = { 0 }, token = 0xFF;
-        if (sd_cmd(10, 0, 0x1B) == 0u) {
-            for (int i = 0; i < 1000 && token == 0xFFu; i++) token = spi_byte(&SPI_SD, 0xFF);
-            for (int i = 0; i < 16; i++) cid[i] = spi_byte(&SPI_SD, 0xFF);
-            for (int i = 0; i < 2; i++) (void)spi_byte(&SPI_SD, 0xFF);  // CRC, or it reads as the next response
-        }
-        check(token == 0xFEu, "microSD CID", "manufacturer 0x%02x, product %c%c%c%c%c", cid[0], cid[3], cid[4], cid[5], cid[6], cid[7]);
+        sd_init();
+        uint8_t cid[16] = { 0 };
+        bool read = sd_data(10, 0, cid, sizeof cid);
+        check(read, "microSD CID", "manufacturer 0x%02x, product %c%c%c%c%c", cid[0], cid[3], cid[4], cid[5], cid[6], cid[7]);
 
         // A card that really lost power is back in SD mode and ignores SPI
         // commands until CMD0. Its lines are low while the rail is off.
         uint8_t ready = sd_cmd(58, 0, 0xFD);
-        pin_write(SPI_SD.cs, false);
-        pin_write(SPI_SD.mosi, false);
-        pin_input(SPI_SD.miso, PullNone);
-        pin_output(SD_EN, false, false);
-        delay_ms(200);
-        pin_write(SD_EN, true);
-        delay_ms(1);
-        pin_input(SD_EN, PullNone);  // back to the R54 pull-up
-        delay_ms(10);
+        sd_power_cycle();
         sd_open();
         uint8_t silent = sd_cmd(58, 0, 0xFD), again = sd_cmd(0, 0, 0x95);
         check(ready == 0u && silent == 0xFFu && again == 0x01u, "SD rail (PB7)",
               "CMD58 0x%02x before, 0x%02x after a 200 ms off cycle, CMD0 0x%02x (expect 0x00, 0xff, 0x01)", ready, silent, again);
     }
-    spi_select(&SPI_SD, false);
-    pin_input(SPI_SD.sck, PullNone);
-    pin_input(SPI_SD.mosi, PullNone);
-    pin_input(SPI_SD.miso, PullNone);
-    pin_input(SPI_SD.cs, PullNone);
+    sd_close();
     con_printf("=== %u passed, %u failed, %u warnings ===\n", passes, fails, warnings);
 }
 
@@ -2191,6 +2295,7 @@ static void run(void) {
     con_puts("Not covered: USB, CAN bus traffic, microSD cards, P5V_AUX voltage, connector opens.\n");
 #endif
     con_puts("Press 'r' to run again, 'p' for ELRS flashing passthrough, 'c' for ELRS CRSF passthrough,\n");
+    con_puts("'f' to format a microSD card that is not FAT32, which erases it.\n");
 #ifndef STACKED_SAFE
     con_puts("'k' for the J2-J10 CAN cable test, 'd' for a microSD card, 'w' for the connector walk.\n");
 #endif
@@ -2228,6 +2333,7 @@ int main(void) {
         if (key >= 'a' && key <= 'z') con_printf("[CMD] %c\n", key);  // check.py waits for this
         if (key == 'r') run();
         if (key == 'p' || key == 'c') elrs_bridge(key == 'p');
+        if (key == 'f') sd_format();
 #ifndef STACKED_SAFE
         if (key == 'k') can_cable_test();
         if (key == 'd') sd_test();
