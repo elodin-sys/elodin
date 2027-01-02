@@ -54,7 +54,7 @@ Blue is the Orin carrier (EL0001 v4), orange the flight controller below it (EL0
 
 The pinouts are in the [setup guide](https://docs.elodin.systems/home/aleph/setup#connector-pinouts).
 
-There are four USB-C ports. Two of them sit right above each other at the front: USB-C3 on the carrier, and the flight controller's own. USB-C0 is also wired for DisplayPort, which has not been tested.
+There are four USB-C ports. Two of them sit right above each other at the front: USB-C3 on the carrier, and the flight controller's own. USB-C0 takes USB devices, up to USB 3 speed. A device that is already plugged in when the Orin boots runs at USB 2 speed, until you plug it in again. USB-C0 has no DisplayPort: the lanes are routed, but its USB power controller (TPS25751, U25) cannot negotiate DisplayPort.
 
 ### USB-C3: serial console
 

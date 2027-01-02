@@ -77,6 +77,23 @@ fn print_header(text: impl Display, color: Color) {
     );
 }
 
+/// Returns when the list of networks is up to date.
+async fn scan(station: &iwd::StationProxy<'_>) -> anyhow::Result<()> {
+    print_header("Looking for WiFi networks ...", Color::Blue);
+    match station.scan().await {
+        // iwd also scans on its own. That scan is as good as ours.
+        Err(zbus::Error::MethodError(name, ..)) if name == "net.connman.iwd.InProgress" => {}
+        result => result?,
+    }
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if !station.scanning().await? {
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn connect_to_wifi() -> anyhow::Result<()> {
     loop {
         let connection = zbus::Connection::system().await?;
@@ -85,8 +102,12 @@ async fn connect_to_wifi() -> anyhow::Result<()> {
             .station(&connection)
             .await
             .ok_or_else(|| anyhow!("no station found"))?;
-        station.scan().await?;
+        scan(&station).await?;
         let networks = station.networks(&connection).await?;
+        if networks.is_empty() {
+            print_header("No networks found. Trying again", Color::Yellow);
+            continue;
+        }
         let mut network_names = vec![];
         for network in &networks {
             network_names.push(network.name().await?);
@@ -132,11 +153,15 @@ async fn connect_to_wifi() -> anyhow::Result<()> {
         } else {
             network.connect().await
         };
-        if connection_result.is_ok() {
-            print_header(format!("Connected to {selected_network}"), Color::Green);
-            break;
-        } else {
-            print_header("Connection Error", Color::Red);
+        match connection_result {
+            Ok(()) => {
+                print_header(format!("Connected to {selected_network}"), Color::Green);
+                break;
+            }
+            Err(err) => print_header(
+                format!("Could not connect to {selected_network}: {err}. Is the password right?"),
+                Color::Red,
+            ),
         }
     }
 

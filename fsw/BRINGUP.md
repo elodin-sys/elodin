@@ -89,7 +89,7 @@ It runs on any Aleph, as root, with the stack lying still:
 - **Orin and carrier:** failed services, NVMe, temperatures, fan, Wi-Fi, Ethernet
   if it has a cable, supply rails, fault flags, and both USB PD controllers.
 
-It does not cover the cameras, USB-C0 and DisplayPort, the connector pins, GPS, or
+It does not cover the cameras, USB-C0, the connector pins, GPS, or
 radio range.
 
 ## Flight controller bench procedure

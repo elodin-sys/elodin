@@ -14,6 +14,8 @@
 - **(feat)** New Aleph databases open in the Editor with a view of attitude, sensors, power and the STM32 log. `elodin-db run --assets` can be repeated.
 - **(fix)** Flashing the STM32 from the Orin works on the new boards, whatever the STM32 is running, and no longer needs the GPIO expander.
 - **(feat)** The flight controller takes USB Power Delivery up to 20 V: its debug probe negotiates the highest fixed voltage the source has.
+- **(fix)** The Aleph setup wizard (`aleph-setup`) no longer quits when the WiFi card is already scanning, shows why a connection failed, and runs again at the next login if it did not finish.
+- **(fix)** Aleph always uses the `rtw88` driver for RTL8822CE WiFi cards. Which of two drivers took the card was up to chance.
 - **(fix)** Aleph reboots no longer hang for 90 s when `dhcpcd` ignores the stop request.
 - **(perf)** The Aleph initrd flash installs the default system, flight software included, so the first deploy no longer copies all of it.
 - **(fix)** The flight-controller debug probe no longer drops console bytes at high baud rates; the USART interrupt never had priority over USB.
