@@ -691,7 +691,7 @@
 </ul>
 <p>The active schematic is stored as an asset (default <code>schematics/main.kdl</code>) and pointed to by <code>schematic.active</code> metadata. Consumers fetch it over the DB Asset Server; there is no inline KDL mirror in DB metadata.</p>
 <h3 id="which-files-are-copied">Which files are copied</h3>
-<p>A new database records its source <code>assets/</code> folders (<code>$ELODIN_ASSETS</code> or <code>--assets</code>, otherwise <code>./assets</code>, the simulation's <code>assets/</code>, then the nearest <code>assets/</code> above it) and copies only what its schematics use:</p>
+<p>A new database records its source <code>assets/</code> folders (<code>$ELODIN_ASSETS</code> or <code>--assets</code>, which can be repeated, otherwise <code>./assets</code>, the simulation's <code>assets/</code>, then the nearest <code>assets/</code> above it) and copies only what its schematics use:</p>
 <ul>
 <li>every <code>.kdl</code> schematic in the source folders</li>
 <li>each file a stored schematic references: meshes, icons, map overlays, effect files and their sprite textures, the skybox manifest plus the active skybox's cubemap, and the whole directory of a <code>terrain path=</code> tileset</li>

@@ -4,9 +4,6 @@
         <loc>https://docs.elodin.systems/</loc>
     </url>
     <url>
-        <loc>https://docs.elodin.systems/ES01/</loc>
-    </url>
-    <url>
         <loc>https://docs.elodin.systems/home/</loc>
     </url>
     <url>
@@ -14,9 +11,6 @@
     </url>
     <url>
         <loc>https://docs.elodin.systems/home/aleph/</loc>
-    </url>
-    <url>
-        <loc>https://docs.elodin.systems/home/aleph/betaflight/</loc>
     </url>
     <url>
         <loc>https://docs.elodin.systems/home/aleph/fc-board-flash/</loc>

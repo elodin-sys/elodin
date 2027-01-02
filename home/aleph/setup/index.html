@@ -386,7 +386,7 @@
                 <a
                     class=" docs-link"
                     href="https://docs.elodin.systems/home/aleph/fc-board-flash/"
-                    >Flash Expansion Board</a
+                    >Flash the Flight Controller</a
                 >
             </li>
             
@@ -395,14 +395,6 @@
                     class=" docs-link"
                     href="https://docs.elodin.systems/home/aleph/reset/"
                     >Factory Reset</a
-                >
-            </li>
-            
-            <li>
-                <a
-                    class=" docs-link"
-                    href="https://docs.elodin.systems/home/aleph/betaflight/"
-                    >Betaflight Install</a
                 >
             </li>
             
@@ -511,27 +503,65 @@
                 </li>
                 
                 <li>
+                    <a href="https://docs.elodin.systems/home/aleph/setup/#ports">Ports</a>
+                    
+                    <ul>
+                        
+                        <li>
+                            <a href="https://docs.elodin.systems/home/aleph/setup/#connector-pinouts">Connector pinouts</a>
+                            
+                        </li>
+                        
+                    </ul>
+                    
+                </li>
+                
+                <li>
                     <a href="https://docs.elodin.systems/home/aleph/setup/#powering-on">Powering On</a>
                     
                     <ul>
                         
                         <li>
-                            <a href="https://docs.elodin.systems/home/aleph/setup/#connecting-via-serial-usb">Connecting via Serial USB</a>
+                            <a href="https://docs.elodin.systems/home/aleph/setup/#connecting-via-ssh">Connecting via SSH</a>
                             
                         </li>
                         
                         <li>
-                            <a href="https://docs.elodin.systems/home/aleph/setup/#accessing-sensor-data">Accessing Sensor Data</a>
-                            
-                        </li>
-                        
-                        <li>
-                            <a href="https://docs.elodin.systems/home/aleph/setup/#connecting-via-ssh-ethernet-usb">Connecting via SSH &#x2F; Ethernet USB</a>
+                            <a href="https://docs.elodin.systems/home/aleph/setup/#checking-aleph-and-its-sensors">Checking Aleph and its Sensors</a>
                             
                         </li>
                         
                         <li>
                             <a href="https://docs.elodin.systems/home/aleph/setup/#connect-via-elodin-editor">Connect via Elodin Editor</a>
+                            
+                        </li>
+                        
+                        <li>
+                            <a href="https://docs.elodin.systems/home/aleph/setup/#connecting-via-the-serial-console">Connecting via the Serial Console</a>
+                            
+                        </li>
+                        
+                    </ul>
+                    
+                </li>
+                
+                <li>
+                    <a href="https://docs.elodin.systems/home/aleph/setup/#working-on-aleph">Working on Aleph</a>
+                    
+                    <ul>
+                        
+                        <li>
+                            <a href="https://docs.elodin.systems/home/aleph/setup/#bringing-up-a-stack">Bringing up a stack</a>
+                            
+                        </li>
+                        
+                        <li>
+                            <a href="https://docs.elodin.systems/home/aleph/setup/#where-the-code-is">Where the code is</a>
+                            
+                        </li>
+                        
+                        <li>
+                            <a href="https://docs.elodin.systems/home/aleph/setup/#working-with-an-ai-agent">Working with an AI agent</a>
                             
                         </li>
                         
@@ -548,105 +578,96 @@
                   <h1>Aleph Setup</h1>
                   
                   <p class="lead">Unbox and setup your Aleph Flight Computer for development</p>
-                   <img src="/assets/aleph.jpg" alt="aleph"/>
+                   <img src="/assets/aleph-stack.jpg" alt="Aleph: the Orin carrier on top of the flight controller"/>
 <br></br>
 <p>Thanks for purchasing an Aleph Flight Computer! This guide will help you get started with your new device. We'll cover:</p>
 <ul>
-<li>Turning on and connecting to Aleph via (USB) serial or SSH</li>
-<li>General development workflow such as flashing custom firmware</li>
-<li>Accessing sensor data from the compute environment</li>
+<li>Assembling Aleph, and <a href="https://docs.elodin.systems/home/aleph/setup/#ports">which port is for what</a></li>
+<li>Turning it on and connecting over USB</li>
+<li>Seeing its sensor data, and checking that it is healthy</li>
+<li><a href="https://docs.elodin.systems/home/aleph/setup/#working-on-aleph">Updating it, bringing up new stacks, and where the code is</a></li>
 </ul>
-<p>For more detailed information on the hardware (including pinouts, sensor suite, connectors, etc.), please refer to the <a href="/ES01">ES01</a> datasheet.</p>
+<p>This guide is for the carrier EL0001 v4 and the flight controller EL0002 rev 7.</p>
 <h2 id="unboxing-assembly">Unboxing &amp; Assembly</h2>
-<img src="/assets/aleph-unboxing.jpg" alt="aleph-unboxing"/>
-<br></br>
-<p>Inside the box you'll find (from left to right):</p>
+<p>Inside the box you'll find:</p>
 <ul>
 <li>The Aleph "carrier board", an AI-capable computer including a pre-mounted Nvidia Orin NX SoM</li>
-<li>The Aleph "expansion board", an open-source flight controller based on the STM32H747 microcontroller</li>
+<li>The Aleph flight controller, an open-source board based on the STM32H747 microcontroller</li>
 <li>A XT60 to Molex Nano-Fit power cable for connecting a 4S LiPo battery</li>
 </ul>
+<img src="/assets/aleph-assembly.jpg" alt="The carrier with its four spacers, above the flight controller. The board-to-board connector is on the left."/>
+<br></br>
+<p>Let's go ahead and stack the boards. Align the board-to-board connector and gently press the boards together, until the flight controller rests on the spacers.
+Then secure it with the provided screws.</p>
+<h2 id="ports">Ports</h2>
+<p>Blue is the Orin carrier, orange the flight controller below it. Shaded labels are the ones you need for setup. Click a picture to enlarge it.</p>
+<p><a href="/assets/aleph-ports-front.jpg"><img src="/assets/aleph-ports-front.jpg" alt="Front and right side. Carrier: USB-C0, USB-C1, USB-C3, cameras. Flight controller: battery, USB-C, Ethernet, PWM, ExpressLRS antenna."/></a>
+<br></br></p>
+<p><a href="/assets/aleph-ports-rear.jpg"><img src="/assets/aleph-ports-rear.jpg" alt="Back and left side. Carrier: fan, reset and recovery buttons. Flight controller: CAN, GPIO, microSD, telemetry, I2C, RC receiver, GPS."/></a>
+<br></br></p>
+<p>There are four USB-C ports. At the front, USB-C3 on the carrier sits right above the flight controller's own USB-C:</p>
+<table><thead><tr><th>Port</th><th>Board</th><th>What it does</th></tr></thead><tbody>
+<tr><td><strong>USB-C1</strong></td><td>Carrier, right edge</td><td>SSH and the Editor. Start here</td></tr>
+<tr><td>USB-C3</td><td>Carrier, front</td><td>Serial console of the Orin</td></tr>
+<tr><td>USB-C0</td><td>Carrier, front</td><td>USB host port, for devices you plug into the Orin</td></tr>
+<tr><td>USB-C</td><td>Flight controller, front</td><td>Debug probe and serial consoles of the flight controller</td></tr>
+</tbody></table>
+<h3 id="connector-pinouts">Connector pinouts</h3>
+<p>The connectors of the flight controller are JST GH, listed from pin 1. Logic signals are 3.3 V. Every <code>5V</code> pin is a switched output, 3 A for all of them together.</p>
+<table><thead><tr><th>Connector</th><th>Port</th><th>Pins</th></tr></thead><tbody>
+<tr><td>J2</td><td>CAN 1 (FDCAN1, and the Orin's <code>can0</code>)</td><td>5V, L, H, GND</td></tr>
+<tr><td>J10</td><td>CAN 2 (FDCAN2)</td><td>5V, L, H, GND</td></tr>
+<tr><td>J4</td><td>GPS (UART7)</td><td>5V, TX <code>PF7</code>, RX <code>PF6</code>, GND</td></tr>
+<tr><td>J7</td><td>GPS compass (I2C4)</td><td>5V, SCL <code>PH11</code>, SDA <code>PH12</code>, GND</td></tr>
+<tr><td>J5</td><td>RC receiver (UART8)</td><td>5V, TX <code>PE1</code>, RX <code>PE0</code>, GND</td></tr>
+<tr><td>J14</td><td>Telemetry (UART2)</td><td>5V, TX <code>PD5</code>, RX <code>PD6</code>, CTS <code>PD3</code>, RTS <code>PD4</code>, GND</td></tr>
+<tr><td>J8</td><td>GPIO</td><td>5V, <code>PG3</code>, <code>PG2</code>, <code>PK2</code>, <code>PG4</code>, GND</td></tr>
+<tr><td>J6</td><td>PWM</td><td>5V, TIM1 CH1-4 <code>PE9</code> <code>PE11</code> <code>PE13</code> <code>PE14</code>, TIM4 CH1-4 <code>PD12</code> <code>PD13</code> <code>PD14</code> <code>PD15</code>, GND</td></tr>
+<tr><td>J9</td><td>PWM</td><td>5V, TIM2 CH1-4 <code>PA5</code> <code>PB3</code> <code>PA2</code> <code>PA3</code>, TIM8 CH1-4 <code>PI5</code> <code>PI6</code> <code>PI7</code> <code>PI2</code>, GND</td></tr>
+<tr><td>J3</td><td>Ethernet of the Orin</td><td>DA+, DA-, DB+, DB-, DC+, DC-, DD+, DD-</td></tr>
+</tbody></table>
 <div class="el-warning warning container-fluid">
     <div class="row g-0 align-items-center">
         <div class="col-1" style="padding: 4px">
             <i class="bx bx-error" style="font-size: 1.5rem"></i>
         </div>
-        <div class="col-15"><p>Aleph requires 12-18V DC power (minimum 30W) to operate.
-Do not connect a battery or any other power source exceeding 18V.</p>
+        <div class="col-15"><p>CAN has L on pin 2 and H on pin 3. Pixhawk and DroneCAN cables have them the other way round.</p>
 </div>
     </div>
 </div>
-<img src="/assets/aleph-assemble.jpg" alt="aleph-assemble"/>
-<br></br>
-<p>Let's go ahead and stack the boards. Align the board-to-board connector and gently press the boards together. The boards should be flush with each other.
-Use the provided screws to secure the boards together via the pre-mounted standoffs.</p>
+<p>TX and RX are named from the flight controller's side. Telemetry has the Pixhawk pinout. Ethernet needs an adapter from JST GH to RJ45, wired to the RJ45 pins 1, 2, 3, 6, 4, 5, 7, 8.</p>
 <h2 id="powering-on">Powering On</h2>
-<p>Both the carrier and expansion boards come with software pre-installed.
-During normal development, you'll use 2 USB-C cables: one to power the board, and the other to connect to your laptop:</p>
+<p>Both boards come with software pre-installed. You need a power source and one USB-C cable:</p>
 <ol>
-<li>Connect "USB-C Power" to a 30W+ USB-PD power supply.</li>
-<li>Either:
-<ul>
-<li>Connect "USB-C w/ Serial" to your laptop for serial console access.</li>
-<li><strong>OR</strong> Connect "USB-C w/ Ethernet" to your laptop for an ethernet connection to the carrier board, allowing SSH access</li>
-</ul>
-</li>
+<li>Connect a 4S LiPo battery to the battery input of the flight controller with the supplied cable. A lab supply works too: 12-16.8 V, 3 A or more. Aleph turns on by itself, and the fan starts.</li>
+<li>Connect <strong>USB-C1</strong> to your laptop.</li>
 </ol>
-<img src="/assets/aleph-usb-con.jpg" alt="aleph-usb-con"/>
-<br></br>
-<p>Go ahead and connect your USB-C cables now. Aleph will power on automatically when connected to power. If the fan doesn't spin, it may be in manual mode.
-There is a switch on the underside of the carrier board to toggle between manual and automatic power-on. Toggle to automatic and reconnect the power.</p>
+<div class="el-warning warning container-fluid">
+    <div class="row g-0 align-items-center">
+        <div class="col-1" style="padding: 4px">
+            <i class="bx bx-error" style="font-size: 1.5rem"></i>
+        </div>
+        <div class="col-15"><p>The battery input takes 12-16.8 V. Do not connect a 6S battery or any other source above that.
+If you make your own cable: with the battery input on the right edge of the board's top side, plus is the pin farther from the USB-C port, marked with a triangle.</p>
+</div>
+    </div>
+</div>
 <div class="el-info warning container-fluid">
     <div class="row g-0 align-items-center">
         <div class="col-1" style="padding: 4px">
             <i class="bx bx-info-circle" style="font-size: 1.5rem"></i>
         </div>
-        <div class="col-15"><p>Not all high wattage USB-C power supplies support USB-PD.
-For example, some USB-C laptop chargers provide 50W+ but use a proprietary protocol incompatible with USB-PD.
-Make sure to use a USB-C power supply that explicitly advertises USB-PD support.
-You can also use a lab power supply set to 12-18V DC (minimum 30W).</p>
+        <div class="col-15"><p>The laptop cannot power Aleph: the Orin does not start from the 5 V of a USB port.
+Running the stack from a USB-C charger instead of the battery input has not been verified on this revision.</p>
 </div>
     </div>
 </div>
-<div class="el-warning warning container-fluid">
-    <div class="row g-0 align-items-center">
-        <div class="col-1" style="padding: 4px">
-            <i class="bx bx-error" style="font-size: 1.5rem"></i>
-        </div>
-        <div class="col-15"><p>Make sure to connect the power cable first.
-Otherwise, the laptop will attempt to power the board over the data cable, but it cannot provide enough wattage
-for the Orin module to boot successfully. This will cause the board to power cycle repeatedly.</p>
-</div>
-    </div>
-</div>
-<h3 id="connecting-via-serial-usb">Connecting via Serial USB</h3>
-<p>You can connect to Aleph and observe the boot process by connecting a USB-C cable to the carrier board's USB-C port labeled "Serial". Once connected,
-open a terminal and run the following command to observe the boot process:</p>
-<p><strong>Linux/macOS</strong></p>
-<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> find the newly connected USB serial device</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">ls</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">l</span><span style="color: light-dark(#2AA198, #2AA198);"> /dev/tty</span><span style="color: light-dark(#268BD2, #268BD2);">*</span></span>
-<span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> connect to the device (for example)</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">screen</span><span style="color: light-dark(#2AA198, #2AA198);"> /dev/tty.usbserial-DK0FQC0Q</span><span style="color: light-dark(#D33682, #D33682);"> 115200</span></span></code></pre><div class="el-info warning container-fluid">
-    <div class="row g-0 align-items-center">
-        <div class="col-1" style="padding: 4px">
-            <i class="bx bx-info-circle" style="font-size: 1.5rem"></i>
-        </div>
-        <div class="col-15"><p>Sometimes, such as on Ubuntu you may need to grant permissions to the device before connecting with
-screen, i.e. <code>sudo chmod 666 /dev/ttyUSB0</code></p>
-</div>
-    </div>
-</div>
-<p><strong>Windows</strong></p>
-<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> find the newly connected USB serial device</span></span>
-<span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> open device manager and look for the new COM port</span></span>
-<span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> connect to the device (for example)</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">putty</span><span style="color: light-dark(#2AA198, #2AA198);"> COM3</span><span style="color: light-dark(#D33682, #D33682);"> 115200</span></span></code></pre>
-<p>After booting completes, you should see the login prompt.
-You can log in with the default credentials:</p>
-<ul>
-<li>Username: <code>root</code></li>
-<li>Password: <code>root</code></li>
-</ul>
+<h3 id="connecting-via-ssh">Connecting via SSH</h3>
+<p>Wait about 40 seconds for Aleph to start. Its USB-C1 port appears on your laptop as a network connection, where Aleph always has the same address:</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">ping</span><span style="color: light-dark(#2AA198, #2AA198);"> fde1:2240:a1ef::1</span></span>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">ssh</span><span style="color: light-dark(#2AA198, #2AA198);"> root@fde1:2240:a1ef::1</span></span></code></pre>
+<p>The password is <code>root</code>. On the first login, a setup guide helps you connect Aleph to WiFi and create a user. Afterwards you can also reach it over WiFi, as <code>aleph-&lt;suffix&gt;.local</code>.</p>
+<p>To log in without a password from now on, run <code>ssh-copy-id root@fde1:2240:a1ef::1</code>.</p>
 <div class="el-info warning container-fluid">
     <div class="row g-0 align-items-center">
         <div class="col-1" style="padding: 4px">
@@ -656,33 +677,103 @@ You can log in with the default credentials:</p>
 </div>
     </div>
 </div>
-<h3 id="accessing-sensor-data">Accessing Sensor Data</h3>
-<p>Aleph comes with a variety of sensors pre-installed. The simplest way to access them is through serial connecting to elodin-db using http</p>
-<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> stream accel data</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">curl</span><span style="color: light-dark(#2AA198, #2AA198);"> localhost:2248/component/stream/accel/1</span></span>
-<span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">curl</span><span style="color: light-dark(#2AA198, #2AA198);"> localhost:2248/component/stream/gyro/1</span></span>
-<span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> terminal 3</span></span>
-<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">curl</span><span style="color: light-dark(#2AA198, #2AA198);"> localhost:2248/component/stream/mag/1</span></span></code></pre><h3 id="connecting-via-ssh-ethernet-usb">Connecting via SSH / Ethernet USB</h3>
-<img src="/assets/aleph-power-on.jpg" alt="aleph-power-on"/>
+<h3 id="checking-aleph-and-its-sensors">Checking Aleph and its Sensors</h3>
+<p>To see what the sensors read, and the attitude computed from them, log in and run:</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">aleph-status</span></span></code></pre>
+<p>To test the whole stack, keep it still and run:</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">aleph-status</span><span style="color: light-dark(#CB4B16, #CB4B16);"> -</span><span style="color: light-dark(#CB4B16, #CB4B16);">-check</span></span></code></pre>
+<p>It checks the live sensor data, the links between the two boards, and the Orin's own hardware. The last line reads <code>STACK_CHECK=pass</code>, or lists what failed.</p>
+<h3 id="connect-via-elodin-editor">Connect via Elodin Editor</h3>
+<p>First install Elodin Editor using the instructions in <a href="/home/quickstart#install">Quick Start</a></p>
+<p>Next launch Elodin. You should be greeted with a startup window. You can connect to Aleph by selecting the "Connect to IP Address" option from the menu and entering <code>[fde1:2240:a1ef::1]:2240</code> in the IP address field.
+You should see Aleph's attitude follow as you move it, next to live graphs of its sensors.</p>
+<img src="/assets/aleph-connect.png" alt="screenshot of editor connecting to aleph"/>
 <br></br>
-<p>After connecting the USB-C cable to the carrier board's USB-C port labeled "Ethernet", you can connect to the carrier board via SSH.</p>
-<p>You can check for a successful connection by running this command in your terminal and pinging the well known IP address where Aleph will appear.</p>
-<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">ping</span><span style="color: light-dark(#2AA198, #2AA198);"> fde1:2240:a1ef::1</span></span></code></pre><div class="el-notice warning container-fluid">
+<p><a href="/assets/aleph-editor.jpg"><img src="/assets/aleph-editor.jpg" alt="The Editor connected to Aleph: two attitudes, and live graphs of the gyros and accelerometers"/></a>
+<br></br></p>
+<h3 id="connecting-via-the-serial-console">Connecting via the Serial Console</h3>
+<p><strong>USB-C3</strong> shows the Orin from the first boot loader to the login prompt. You need it to watch a boot, or to pick an older system in the boot menu.</p>
+<div class="el-notice warning container-fluid">
     <div class="row g-0 align-items-center">
         <div class="col-1" style="padding: 4px">
             <i class="bx bx-error-circle" style="font-size: 1.5rem"></i>
         </div>
-        <div class="col-15"><p>Wait approximately 30 seconds for the carrier board to boot up before attempting to connect via SSH.
-The Aleph connection will be a new local network connection broadcasting as <code>aleph-&lt;random suffix&gt;.local</code>.</p>
+        <div class="col-15"><p>Connect USB-C3 to a USB-A port of your laptop, or through a USB-A adapter. On a USB-C port the console does not appear.
+<a rel="external" href="https://github.com/elodin-sys/elodin/blob/main/aleph/README.md#usb-c3-serial-console">Why, and how to change it</a>.</p>
 </div>
     </div>
 </div>
-<p>The carrier board runs a custom Linux distribution with a pre-installed SSH server. You can connect to the carrier board via SSH using the following command:</p>
-<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">ssh</span><span style="color: light-dark(#2AA198, #2AA198);"> root@fde1:2240:a1ef::1</span></span></code></pre><h3 id="connect-via-elodin-editor">Connect via Elodin Editor</h3>
-<p>First install Elodin Editor using the instructions in <a href="/home/quickstart#install">Quick Start</a></p>
-<p>Next launch Elodin. You should be greeted with a startup window. You can connect to Aleph by selecting the "Connect to IP Address" option from the menu and entering <code>[fde1:2240:a1ef::1]:2240</code> in the IP address field.</p>
-<img src="/assets/aleph-connect.png" alt="screenshot of editor connecting to aleph"/>
+<p><strong>Linux/macOS</strong></p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> find the new serial device: /dev/ttyACM* on Linux, /dev/cu.usbmodem* on macOS</span></span>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">ls</span><span style="color: light-dark(#2AA198, #2AA198);"> /dev/ttyACM</span><span style="color: light-dark(#268BD2, #268BD2);">*</span><span style="color: light-dark(#2AA198, #2AA198);"> /dev/cu.usbmodem</span><span style="color: light-dark(#268BD2, #268BD2);">*</span></span>
+<span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> connect to it (for example)</span></span>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">screen</span><span style="color: light-dark(#2AA198, #2AA198);"> /dev/ttyACM0</span><span style="color: light-dark(#D33682, #D33682);"> 115200</span></span></code></pre><div class="el-info warning container-fluid">
+    <div class="row g-0 align-items-center">
+        <div class="col-1" style="padding: 4px">
+            <i class="bx bx-info-circle" style="font-size: 1.5rem"></i>
+        </div>
+        <div class="col-15"><p>Sometimes, such as on Ubuntu you may need to grant permissions to the device before connecting with
+screen, i.e. <code>sudo chmod 666 /dev/ttyACM0</code>. The flight controller's USB-C adds two serial devices of its own.</p>
+</div>
+    </div>
+</div>
+<p><strong>Windows</strong></p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> open device manager and look for the new COM port</span></span>
+<span class="giallo-l"><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;">#</span><span style="color: light-dark(#93A1A1, #586E75);font-style: italic;"> connect to the device (for example)</span></span>
+<span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">putty</span><span style="color: light-dark(#2AA198, #2AA198);"> COM3</span><span style="color: light-dark(#D33682, #D33682);"> 115200</span></span></code></pre>
+<p>Log in with the user <code>root</code> and the password <code>root</code>.</p>
+<h2 id="working-on-aleph">Working on Aleph</h2>
+<p>Aleph's software is open source, in the <a rel="external" href="https://github.com/elodin-sys/elodin">elodin repository</a>. Run these from its root folder, on a computer with <a rel="external" href="https://github.com/elodin-sys/elodin/blob/main/aleph/README.md#install-nix">Nix</a>:</p>
+<table><thead><tr><th>You want to</th><th>Use</th></tr></thead><tbody>
+<tr><td>Update AlephOS and the flight controller's firmware</td><td><code>cd aleph</code>, then <code>./deploy.sh root@fde1:2240:a1ef::1</code>. See <a rel="external" href="https://github.com/elodin-sys/elodin/blob/main/aleph/README.md#system-update">System Update</a></td></tr>
+<tr><td>Install AlephOS on an empty or broken SSD</td><td><a rel="external" href="https://github.com/elodin-sys/elodin/blob/main/aleph/README.md#fresh-install--recovery-initrd-flash-over-usb-c">Fresh Install</a>, from an x86-64 Linux computer</td></tr>
+<tr><td>Bring up and test new or repaired boards</td><td><code>./fsw/bringup-stacked.sh</code>, see below</td></tr>
+<tr><td>Change or debug the flight controller's firmware</td><td><a href="/home/aleph/fc-board-flash">Flash the Flight Controller</a></td></tr>
+</tbody></table>
+<h3 id="bringing-up-a-stack">Bringing up a stack</h3>
+<p>You don't need this for an Aleph that came assembled and tested. It is for new, repaired or reworked boards: one command flashes and tests everything that is connected, in about 6 minutes.</p>
+<div class="el-warning warning container-fluid">
+    <div class="row g-0 align-items-center">
+        <div class="col-1" style="padding: 4px">
+            <i class="bx bx-error" style="font-size: 1.5rem"></i>
+        </div>
+        <div class="col-15"><p>This puts a stack back to its default state. It replaces the software on both boards, unbinds the ExpressLRS receiver,
+and <strong>deletes all databases recorded on the Orin</strong>.</p>
+</div>
+    </div>
+</div>
+<p><a href="/assets/aleph-bench.jpg"><img src="/assets/aleph-bench.jpg" alt="A stack on the bench: battery input, flight controller USB-C, USB-C1, USB-C3 through a USB-A plug, Wi-Fi and ExpressLRS antennas, and a RadioMaster Nomad as bench transmitter."/></a>
+<br></br></p>
+<ol>
+<li>
+<p>If the SSD is empty, install AlephOS first (Fresh Install, above).</p>
+</li>
+<li>
+<p>Connect power, then the flight controller's USB-C and USB-C1 to your computer. Connect the Wi-Fi antennas too. Optional: USB-C3 for the console, and an ExpressLRS antenna and a bench transmitter for the radio test.</p>
+</li>
+<li>
+<p>Run it, and keep the stack still:</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#268BD2, #268BD2);">./fsw/bringup-stacked.sh</span></span></code></pre></li>
+<li>
+<p>Read the last line. It has to say <code>pass</code>, and name everything that your stack has. A missing IMX-6, radio test or Orin does not fail the run:</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#657B83, #839496); background-color: light-dark(#FDF6E3, #002B36);"><code data-lang="plain"><span class="giallo-l"><span>BRINGUP_HEALTH=pass ... imx6=fitted radio=pass orin=aleph-f861 ...</span></span></code></pre></li>
+</ol>
+<p><a rel="external" href="https://github.com/elodin-sys/elodin/blob/main/fsw/BRINGUP.md">fsw/BRINGUP.md</a> has the requirements, every step, troubleshooting, and the bench procedure for suspect boards.</p>
+<h3 id="where-the-code-is">Where the code is</h3>
+<table><thead><tr><th>Folder</th><th>What is in it</th></tr></thead><tbody>
+<tr><td><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/aleph">aleph</a></td><td>AlephOS: the NixOS configuration, <code>deploy.sh</code>, and the SSD installers</td></tr>
+<tr><td><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/fsw/sensor-fw">fsw/sensor-fw</a></td><td>Default firmware of the flight controller (STM32H747)</td></tr>
+<tr><td><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/fsw/serial-bridge">fsw/serial-bridge</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/fsw/mekf">fsw/mekf</a></td><td>On the Orin: flight controller data into Elodin-DB, and the attitude filter</td></tr>
+<tr><td><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/fsw/aleph-status">fsw/aleph-status</a></td><td><code>aleph-status</code> and its stack check</td></tr>
+<tr><td><a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/fsw/probe">fsw/probe</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/fsw/selftest">fsw/selftest</a>, <a rel="external" href="https://github.com/elodin-sys/elodin/tree/main/fsw/elrs">fsw/elrs</a></td><td>Debug probe firmware, hardware self-test, and ExpressLRS tools</td></tr>
+</tbody></table>
+<h3 id="working-with-an-ai-agent">Working with an AI agent</h3>
+<p>The repository has instructions for coding agents, in <code>.cursor/skills</code>. Open it in Cursor and ask, for example, "bring up this stack" or "deploy to my Aleph":</p>
+<ul>
+<li><a rel="external" href="https://github.com/elodin-sys/elodin/blob/main/.cursor/skills/aleph-stack-bringup/SKILL.md">aleph-stack-bringup</a>: bring up and check stacks, and find out why one failed</li>
+<li><a rel="external" href="https://github.com/elodin-sys/elodin/blob/main/.cursor/skills/elodin-aleph/SKILL.md">elodin-aleph</a>: deploys, NixOS modules, flight software services, and flashing the STM32</li>
+<li><a rel="external" href="https://github.com/elodin-sys/elodin/blob/main/.cursor/skills/elodin-db/SKILL.md">elodin-db</a>: recording, querying and replicating data</li>
+</ul>
 
                   
 <div class="footer-line-padding"></div>
@@ -694,10 +785,10 @@ The Aleph connection will be a new local network connection broadcasting as <cod
         
     <a href="https:&#x2F;&#x2F;docs.elodin.systems&#x2F;home&#x2F;aleph&#x2F;fc-board-flash&#x2F;">
         <div>
-            <div class="footer-card">Flash Expansion Board &rarr;</div>
+            <div class="footer-card">Flash the Flight Controller &rarr;</div>
         </div>
     </a>
-                                                   
+                                                
 </div>
 
               </main>
