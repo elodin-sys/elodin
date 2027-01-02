@@ -16,7 +16,7 @@ use bevy::material::AlphaMode;
 use bevy::{
     DefaultPlugins,
     asset::{UnapprovedPathMode, embedded_asset},
-    camera::RenderTarget,
+    camera::{RenderTarget, primitives::Aabb, visibility::RenderLayers},
     diagnostic::{DiagnosticsPlugin, FrameTimeDiagnosticsPlugin},
     ecs::observer::Observer,
     ecs::system::{NonSendMarker, SystemParam},
@@ -1453,6 +1453,133 @@ fn select_floating_origin_camera(
         .map(|(entity, ..)| entity)
 }
 
+/// How far a main view may shift, in pixels, when the floating origin moves
+/// away from it. A tenth of a pixel cannot be seen.
+const MAX_VIEW_SHIFT_PX: f32 = 0.1;
+
+/// Viewport height to assume before the first layout: a 4K screen, which has
+/// the smallest pixels and so the strictest limit.
+const FALLBACK_VIEWPORT_HEIGHT: u32 = 2160;
+
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+struct SensorOriginParams<'w, 's> {
+    visible_panes: sensor_camera::VisibleSensorPanes<'w, 's>,
+    sensor_cameras: Query<
+        'w,
+        's,
+        (
+            &'static sensor_camera::SensorCamera,
+            &'static GlobalTransform,
+            &'static Transform,
+            &'static GridCell,
+        ),
+        Without<FloatingOrigin>,
+    >,
+    views: Query<
+        'w,
+        's,
+        (
+            &'static GlobalTransform,
+            &'static Camera,
+            &'static Projection,
+            Option<&'static RenderLayers>,
+            Has<plugins::scene_environment::CinematicViewport>,
+        ),
+        (With<MainCamera>, With<EditorCam>),
+    >,
+    meshes: Query<
+        'w,
+        's,
+        (
+            &'static GlobalTransform,
+            Option<&'static Aabb>,
+            Option<&'static RenderLayers>,
+        ),
+        With<Mesh3d>,
+    >,
+    grids: Query<
+        'w,
+        's,
+        (&'static GlobalTransform, Option<&'static RenderLayers>),
+        With<bevy::dev_tools::infinite_grid::InfiniteGrid>,
+    >,
+    trails: Query<'w, 's, (), With<impeller_wkt::Line3d>>,
+}
+
+impl SensorOriginParams<'_, '_> {
+    /// Position of the visible sensor camera closest to the main views, if the
+    /// floating origin can move there without a visible change in any of them.
+    ///
+    /// Every position is rounded to f32 relative to the origin, so a view `d`
+    /// metres from it is off by up to about `d * f32::EPSILON`. That only shows
+    /// on things close to the view. The origin may move when, for every mesh and
+    /// grid the view draws, the error stays below [`MAX_VIEW_SHIFT_PX`]. Thruster
+    /// particles and body axes are not checked.
+    ///
+    /// Trails and meshes without bounds could be anywhere, so they count as
+    /// close. So does everything in a cinematic view, because the atmosphere
+    /// needs the origin at its camera.
+    fn position(&self, settings: &FloatingOriginSettings) -> Option<DVec3> {
+        if !self.trails.is_empty() {
+            return None;
+        }
+        let views = || self.views.iter().filter(|(_, camera, ..)| camera.is_active);
+        let distance_to_views = |sensor: &GlobalTransform| {
+            views()
+                .map(|(view, ..)| view.translation().distance(sensor.translation()))
+                .min_by(f32::total_cmp)
+        };
+        let (_, sensor, transform, cell) = self
+            .sensor_cameras
+            .iter()
+            .filter(|(camera, ..)| self.visible_panes.shows(camera))
+            .filter_map(|(_, sensor, transform, cell)| {
+                Some((distance_to_views(sensor)?, sensor, transform, cell))
+            })
+            .min_by(|(a, ..), (b, ..)| a.total_cmp(b))?;
+
+        let all_clear = views().all(|(view, camera, projection, layers, cinematic)| {
+            let Projection::Perspective(perspective) = projection else {
+                return false;
+            };
+            let height = camera
+                .physical_viewport_size()
+                .map_or(FALLBACK_VIEWPORT_HEIGHT, |size| size.y);
+            let pixels_per_radian = height as f32 / (2.0 * (perspective.fov / 2.0).tan());
+            let error = view.translation().distance(sensor.translation()) * f32::EPSILON;
+            let clearance = error * pixels_per_radian / MAX_VIEW_SHIFT_PX;
+            !cinematic && !self.draws_within(clearance, view.translation(), layers)
+        });
+        all_clear.then(|| settings.grid_position_double(cell, transform))
+    }
+
+    /// Whether a view at `eye` draws a mesh or grid closer than `clearance`.
+    fn draws_within(&self, clearance: f32, eye: Vec3, layers: Option<&RenderLayers>) -> bool {
+        let layers = layers.cloned().unwrap_or_default();
+        let visible =
+            |other: Option<&RenderLayers>| layers.intersects(&other.cloned().unwrap_or_default());
+        let within = |transform: &GlobalTransform, min: Vec3, max: Vec3| {
+            let local = transform.affine().inverse().transform_point3(eye);
+            eye.distance(transform.transform_point(local.clamp(min, max))) < clearance
+        };
+        // A grid is a plane without edges.
+        let edge = Vec3::new(f32::INFINITY, 0.0, f32::INFINITY);
+        self.grids
+            .iter()
+            .any(|(transform, layers)| visible(layers) && within(transform, -edge, edge))
+            || self.meshes.iter().any(|(transform, aabb, layers)| {
+                visible(layers)
+                    && aabb
+                        .is_none_or(|aabb| within(transform, aabb.min().into(), aabb.max().into()))
+            })
+    }
+}
+
+/// While the main views are far from every mesh and grid they draw, the origin
+/// moves to a visible sensor camera instead, see
+/// [`SensorOriginParams::position`]. There is still only one origin, so a sensor
+/// camera far from a main view that is close to something keeps its f32 error.
 #[allow(clippy::type_complexity)]
 fn set_floating_origin(
     query: Query<
@@ -1468,6 +1595,7 @@ fn set_floating_origin(
     parent_query: Query<(&Transform, &GridCell), (Without<MainCamera>, Without<FloatingOrigin>)>,
     mut floating_origin: Query<(&mut Transform, &mut GridCell), With<FloatingOrigin>>,
     floating_origin_settings: Res<FloatingOriginSettings>,
+    sensor_origin: SensorOriginParams,
 ) {
     let Some(camera_entity) = select_floating_origin_camera(
         query
@@ -1488,7 +1616,11 @@ fn set_floating_origin(
             )
         })
         .unwrap_or((*camera_transform, crate::spatial::GridCell::default()));
-    let absolute = floating_origin_settings.grid_position_double(&base_cell, &base_transform);
+    let absolute = sensor_origin
+        .position(&floating_origin_settings)
+        .unwrap_or_else(|| {
+            floating_origin_settings.grid_position_double(&base_cell, &base_transform)
+        });
     let (origin_cell, origin_translation) = floating_origin_settings.translation_to_grid(absolute);
     // Keep `FloatingOrigin` rotation at identity. Upstream big_space (post the
     // `no_prop_rot_v0.17` fork) propagates the floating origin's rotation to
@@ -3334,6 +3466,134 @@ mod tests {
         );
 
         assert_eq!(selected, Some(regular));
+    }
+
+    /// A sensor camera with a 10 degree, 600 pixel picture looks at a target
+    /// 100 m away while a main view stands `view_distance` away, with an object
+    /// `near_view` metres in front of it if given. With `hidden_sensor`, a second
+    /// sensor camera without a visible pane stands halfway to the main view.
+    ///
+    /// Returns how far the target is drawn from where it belongs, in pixels.
+    fn sensor_target_shift_px(
+        view_distance: f64,
+        near_view: Option<f32>,
+        hidden_sensor: bool,
+    ) -> f32 {
+        let mut app = App::new();
+        app.add_plugins((
+            bevy::app::TaskPoolPlugin::default(),
+            spatial::FloatingOriginPlugin::new(16_000., 100.),
+        ))
+        .add_systems(PreUpdate, set_floating_origin);
+        let config = |name: &str| sensor_camera::SensorCameraConfig {
+            camera_name: name.into(),
+            ..default()
+        };
+        app.insert_resource(sensor_camera::SensorCameraConfigs(vec![
+            config("visible"),
+            config("hidden"),
+        ]));
+        app.update();
+
+        let root = app.world().resource::<spatial::BigSpaceRootEntity>().0;
+        let place = |position: DVec3| {
+            let settings = app.world().resource::<FloatingOriginSettings>();
+            let (cell, translation) = settings.translation_to_grid(position);
+            (
+                Transform::from_translation(translation),
+                cell,
+                ChildOf(root),
+            )
+        };
+        // Positions that f32 cannot hold exactly.
+        let sensor_position = DVec3::new(1.234_567, 2.345_678, 3.456_789);
+        let target_offset = DVec3::new(1.111_111, -0.777_777, -100.0);
+        let direction = DVec3::new(-0.6, 0.48, 0.64);
+        let view_position = direction * view_distance + DVec3::new(0.3, 0.7, 0.1);
+        let sensor = place(sensor_position);
+        let target = place(sensor_position + target_offset);
+        let view = place(view_position);
+        let hidden =
+            hidden_sensor.then(|| place(sensor_position + direction * (view_distance / 2.0)));
+        let near_object =
+            near_view.map(|distance| place(view_position + DVec3::X * f64::from(distance)));
+
+        let bounds = || {
+            (
+                Mesh3d::default(),
+                Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5)),
+            )
+        };
+        let world = app.world_mut();
+        for (name, visible) in [("visible", true), ("hidden", false)] {
+            world.spawn((
+                ui::video_stream::VideoStream {
+                    render_local: true,
+                    msg_name: name.into(),
+                    ..default()
+                },
+                ui::video_stream::IsTileVisible(visible),
+            ));
+        }
+        let sensor = world
+            .spawn((sensor, sensor_camera::SensorCamera { config_index: 0 }))
+            .id();
+        if let Some(hidden) = hidden {
+            world.spawn((hidden, sensor_camera::SensorCamera { config_index: 1 }));
+        }
+        let target = world.spawn((target, bounds())).id();
+        if let Some(near_object) = near_object {
+            world.spawn((near_object, bounds()));
+        }
+        let viewport = world.spawn(view).id();
+        world.spawn((
+            Transform::IDENTITY,
+            Camera::default(),
+            Projection::default(),
+            MainCamera,
+            EditorCam::default(),
+            ChildOf(viewport),
+        ));
+        for _ in 0..3 {
+            app.update();
+        }
+
+        let translation = |entity| {
+            app.world()
+                .get::<GlobalTransform>(entity)
+                .unwrap()
+                .translation()
+        };
+        let drawn = translation(target) - translation(sensor);
+        let expected = target_offset.as_vec3();
+        let focal_length_px = 300.0 / 5_f32.to_radians().tan();
+        focal_length_px * (drawn.xy() / -drawn.z).distance(expected.xy() / -expected.z)
+    }
+
+    #[test]
+    fn sensor_camera_target_stays_put_when_main_view_is_far_away() {
+        for view_distance in [1e5, 1e6, 1e7, 1e8] {
+            let shift = sensor_target_shift_px(view_distance, None, false);
+            assert!(
+                shift < 0.01,
+                "main view {view_distance} m away moved the target by {shift} px"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_sensor_camera_does_not_take_the_origin() {
+        let shift = sensor_target_shift_px(1e7, None, true);
+        assert!(shift < 0.01, "target moved by {shift} px");
+    }
+
+    /// Known limitation, not wanted behavior: one origin cannot serve two far
+    /// apart views that are both close to something. The main view wins. Expect
+    /// the opposite here once every view has its own origin (#646).
+    #[test]
+    fn sensor_camera_still_drifts_when_far_main_view_is_close_to_an_object() {
+        let shift = sensor_target_shift_px(1e7, Some(10.0), false);
+        assert!(shift > 1.0, "target moved by only {shift} px");
     }
 
     /// Inserting a bare `WorldPos` must pull in the `Geo*` components
