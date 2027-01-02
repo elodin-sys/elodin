@@ -201,6 +201,7 @@ fn main() -> ! {
     let mut monitor = monitor::Monitor::new(
         dp.ADC1,
         dp.ADC3,
+        dp.ADC3_COMMON,
         dp.PWR,
         &dp.RCC,
         bsp::monitor::VIN_CHANNEL,
@@ -325,15 +326,14 @@ fn main() -> ! {
 
         let now = monotonic.now();
         let ts = now.duration_since_epoch();
-        match orin.poll() {
-            Some(orin_link::Received::Gpio(states)) => {
+        orin.poll(|received| match received {
+            orin_link::Received::Gpio(states) => {
                 for (pin, high) in gpio.iter_mut().zip(states) {
                     if high { pin.set_high() } else { pin.set_low() }
                 }
             }
-            Some(orin_link::Received::Soc(record)) => soc = record,
-            None => {}
-        }
+            orin_link::Received::Soc(record) => soc = record,
+        });
         orin_spi.poll();
 
         if now.checked_duration_since(last_elrs_update).unwrap() > ELRS_PERIOD {

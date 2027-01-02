@@ -478,9 +478,8 @@ async fn connect() -> anyhow::Result<()> {
                     .0?;
                     continue;
                 }
-                let expected = sequence.map(|last| last.wrapping_add(1));
-                if expected.is_some_and(|expected| expected != tag) {
-                    missed_frames += 1;
+                if let Some(last) = sequence {
+                    missed_frames += u32::from(tag.wrapping_sub(last).wrapping_sub(1));
                 }
                 sequence = Some(tag);
 

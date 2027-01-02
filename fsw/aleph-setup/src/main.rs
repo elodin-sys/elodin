@@ -105,8 +105,13 @@ async fn connect_to_wifi() -> anyhow::Result<()> {
         scan(&station).await?;
         let networks = station.networks(&connection).await?;
         if networks.is_empty() {
-            print_header("No networks found. Trying again", Color::Yellow);
-            continue;
+            let again = Confirm::new("No networks found. Scan again?")
+                .prompt()?
+                .run()?;
+            if again == "y" {
+                continue;
+            }
+            return Ok(());
         }
         let mut network_names = vec![];
         for network in &networks {
@@ -207,7 +212,8 @@ async fn create_user() -> anyhow::Result<String> {
         .status()
         .await?;
 
-    if !result.success() {
+    // 9: the user exists. A setup that failed after this step runs again.
+    if !result.success() && result.code() != Some(9) {
         print_header("Failed to create user", Color::Red);
         return Err(anyhow!("useradd command failed"));
     }

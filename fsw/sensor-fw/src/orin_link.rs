@@ -62,7 +62,7 @@ impl<'a> OrinLink<'a> {
     }
 
     /// Moves bytes both ways. Call it on every pass of the main loop.
-    pub fn poll(&mut self) -> Option<Received> {
+    pub fn poll(&mut self, mut on_received: impl FnMut(Received)) {
         self.usb.poll();
         if !self.usb.is_open() {
             self.tx.clear();
@@ -75,7 +75,6 @@ impl<'a> OrinLink<'a> {
             }
         }
 
-        let mut received = None;
         let mut buf = [0u8; 64];
         let n = self.usb.read(&mut buf).unwrap_or(0);
         for &byte in &buf[..n] {
@@ -85,10 +84,11 @@ impl<'a> OrinLink<'a> {
                 }
                 continue;
             }
-            received = decode(&mut self.rx).or(received);
+            if let Some(received) = decode(&mut self.rx) {
+                on_received(received);
+            }
             self.rx.clear();
         }
-        received
     }
 }
 

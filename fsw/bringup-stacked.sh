@@ -127,7 +127,7 @@ fi
 # sensor-fw can only use FAT32, and large cards are sold as exFAT.
 begin microsd
 python3 -u "$root/selftest/check.py" "$uart3" "$uart6" --key f --timeout 600 | tee "$tmp/card"
-if grep -q "microSD card: none" "$tmp/card"; then card=none; fi
+if grep -q "microSD card: none" "$tmp/card"; then card=none; else card=fat32; fi
 
 begin final-selftest
 python3 -u "$root/selftest/check.py" "$uart3" "$uart6" --stacked

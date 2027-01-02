@@ -20,6 +20,7 @@ const RTC_FULL: f32 = 3.1;
 pub struct Monitor {
     adc1: adc::Adc<pac::ADC1>,
     adc3: adc::Adc<pac::ADC3>,
+    adc3_common: pac::ADC3_COMMON,
     pwr: pac::PWR,
     vin_channel: u8,
     vbat_channel: u8,
@@ -59,6 +60,7 @@ impl Monitor {
     pub fn new(
         adc1: pac::ADC1,
         adc3: pac::ADC3,
+        adc3_common: pac::ADC3_COMMON,
         pwr: pac::PWR,
         rcc: &pac::RCC,
         vin_channel: u8,
@@ -78,6 +80,7 @@ impl Monitor {
         Self {
             adc1,
             adc3,
+            adc3_common,
             pwr,
             vin_channel,
             vbat_channel,
@@ -94,7 +97,7 @@ impl Monitor {
     /// Charges the RTC backup cell from VDD, through the STM32's 5 kOhm resistor.
     fn charge_rtc_cell(&mut self) {
         self.pwr.cr3.modify(|_, w| w.vbe().clear_bit());
-        self.data.rtc_vbat = self.adc3.read_vbat();
+        self.data.rtc_vbat = self.adc3.read_vbat(&self.adc3_common);
         let charge = self.data.rtc_vbat < RTC_FULL;
         self.pwr.cr3.modify(|_, w| w.vbe().bit(charge));
     }

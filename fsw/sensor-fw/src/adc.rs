@@ -226,8 +226,7 @@ impl Adc<pac::ADC3> {
     }
 
     /// RTC backup cell. The divider drains it, so it is connected only for the reading.
-    pub fn read_vbat(&mut self) -> f32 {
-        let common = unsafe { &*pac::ADC3_COMMON::ptr() };
+    pub fn read_vbat(&mut self, common: &pac::ADC3_COMMON) -> f32 {
         common.ccr.modify(|_, w| w.vbaten().set_bit());
         cortex_m::asm::delay(40_000); // 100 us
         let voltage = self.read(VBAT_CHANNEL) * 4.0;
